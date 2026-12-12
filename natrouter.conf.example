@@ -1,0 +1,49 @@
+# Example configuration of dpdk-nat-router. Start the router with
+#
+#     sudo build/natrouter -- --config natrouter.conf
+#
+# One setting per line: its name, then its value. The names are those of the
+# command line options without the dashes (natrouter -- --help lists them).
+# A '#' at the start of a line or after a space starts a comment.
+
+# EAL options: the lcores and the two ports. The first lcore prints the
+# statistics, the next ones are the workers, one more is the shaper.
+eal -l 0-5
+eal -a 0000:04:00.0 -a 0000:04:00.1
+
+lan-port 0                  # a port number, or a device name such as 0000:04:00.0
+wan-port 1
+workers 4
+
+lan-ip 192.168.10.1/24
+wan-ip 203.0.113.2/24
+wan-gw 203.0.113.1
+
+# More networks on the LAN port, each on its own VLAN: VLAN=ADDRESS/LEN[,IPV6/LEN]
+#lan-net 20=192.168.20.1/24
+#wan-vlan 832:6
+
+# Jumbo frames on the LAN (the WAN stays at 1500). Every packet buffer then
+# holds a jumbo frame: give the EAL hugepages, or fewer buffers with mbufs.
+#lan-mtu 9000
+#mbufs 20480
+
+# IPv6: forwarded without translation, behind a stateful firewall.
+#lan-ip6 2001:db8:1::1/64
+#wan-gw6 fe80::1
+#ra-dns 2001:db8::53
+
+# Shaping, in Mbit/s. Needs the extra lcore.
+shape-up 90
+shape-down 900
+
+# Ports of LAN hosts published on the public address, and the host that
+# receives every inbound packet nothing else claims.
+forward tcp:8080:192.168.10.5:80
+forward both:5000-5010:192.168.10.7
+dmz-host 192.168.10.9
+
+# Firewall rules: the first match decides.
+fw out deny tcp to any port 25
+fw in allow tcp from 198.51.100.0/24 to any port 22
+fw in deny tcp to any port 22

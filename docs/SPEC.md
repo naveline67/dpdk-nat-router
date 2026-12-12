@@ -1,0 +1,1095 @@
+# dpdk-nat-router: specification
+
+A two-port router on DPDK, written in C++20: NAT for IPv4, and forwarding
+behind a stateful firewall for IPv6. One port faces the LAN, one faces the
+WAN. Several worker cores each own a private NAT table and a private IPv6
+session table; an optional extra core shapes traffic. Port forwards, a DMZ
+host and firewall rules are settings read at start, from a configuration
+file or the command line. Each port may
+be on an 802.1Q VLAN, with a priority or two stacked tags, and the LAN port may
+carry several networks, each on its own VLAN with its own subnet.
+
+This document started from three design conversations (a single-core NAT
+starter with ARP, a multi-core RSS design for endpoint-independent mapping on
+an Intel X710, and a QoS/shaping design). Section 2 lists what was changed
+from those conversations and why. Section 8 says what is built and tested
+today and what is not.
+
+## 1. Target machine
+
+- DPDK 26.07 installed under `/usr/local` (`PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`).
+- One Intel X710 10GBASE-T card with two ports: `0000:04:00.0` and `0000:04:00.1`.
+  Both ports are on the same card. Since 2026-12-12 neither carries the
+  workstation's own uplink (a USB adapter does). Check `ip route show default`
+  before binding a port all the same: binding the uplink to DPDK cuts the
+  machine off the network.
+
+## 2. Amendments to the original design
+
+| # | Original design | This specification | Reason |
+|---|---|---|---|
+| 1 | The NIC steers each packet to its owner by hashing only the source on the LAN port and only the destination on the WAN port, configured as two different RSS *input sets*. | Same goal, reached with two different RSS *keys* (section 3). The NIC keeps hashing the usual four fields; each key is zero wherever an unwanted field could influence the queue. | On the X710 the hash input set is written to card-wide registers (`I40E_GLQF_HASH_INSET`, through `i40e_check_write_global_reg`), so two ports of one card cannot have different input sets. The key and the redirection table are per port (`I40E_PFQF_HKEY`, `I40E_PFQF_HLUT`). |
+| 2 | Software steering between cores as an optional fallback. | Kept, but only for what a NIC cannot place: ICMP, hairpinned packets, and ports without RSS (TAP devices in tests). TCP and UDP never use it on an RSS-capable NIC. | ICMP has no ports to hash, and a hairpinned packet's second owner is only known after the first translation. |
+| 3 | Public port pools built by replaying the NIC hash for every port. | Same, using the WAN key: port `p` belongs to the worker that the WAN port will deliver `(public address, p)` to. | Follows from 1. The pools depend on the key and the table, so neither may change while mappings are live. |
+| 4 | Hairpinning not covered. | LAN host to public address is translated twice, with a hand-off to the worker that owns the destination mapping. | Required by RFC 4787 (REQ-9); two LAN hosts that learned each other's public endpoint must be able to talk. |
+| 5 | Mapping behaviour specified, filtering left open. | Two modes: address-and-port-dependent filtering (default) and endpoint-independent filtering (`--filtering eif`). Mapping is endpoint-independent in both. | Mapping and filtering are separate choices. The default does not let arbitrary Internet hosts reach a mapped port. |
+| 6 | One table keyed by the full tuple or by the inside endpoint. | Two levels: a mapping per inside endpoint, and a session per remote endpoint under it. | TCP state and timers are per connection even when connections share one mapping. Filtering needs the remote endpoint; mapping must not include it. |
+| 7 | Checksums recomputed from scratch on every packet. | Incremental update (RFC 1624). A UDP checksum of zero is left at zero. | Cost independent of packet size; no need for the whole packet to be in one buffer. |
+| 8 | ARP: learn from any sender, answer only for the interface address, `std::unordered_map`, a request per dropped packet. | Learn only from senders inside the port's subnet; create an entry only when the frame is addressed to the router; also answer for the NAT address on the WAN side; shared table with lock-free readers; one request per second per target; entries refreshed while in use. | The original table could be poisoned by any host, did not answer for a NAT address different from the interface address, and was not safe with several workers. |
+| 9 | Routing through `rte_lpm` / `rte_lpm6`. | Two connected subnets and one default gateway, decided by two comparisons. | A two-port NAT router has exactly these routes. LPM returns when static routes are needed. |
+| 10 | Shaper: token bucket in front of a plain FIFO ring, using `rte_ring_peek()`; tokens refilled as `elapsed * rate / hz` with the clock reset every loop. | Token bucket in front of FQ-CoDel (RFC 8290). The bucket may go negative by one packet, so no peek is needed. The clock only advances by the time actually converted into tokens. | `rte_ring_peek()` does not exist. The refill loses the fraction of a byte earned per loop and the shaper starves at ordinary rates. A FIFO behind a rate limit adds as much delay as it has buffer; the point of shaping your own link is to keep latency low under load. |
+| 11 | "Only one subscriber, me" read as one subscriber among many. | By default all forwarded traffic is shaped; `--shape-host` restricts shaping to one LAN host. | Covers both readings. |
+| 12 | IPv6 forwarding with static next-hop MACs in the first version. | IPv6 added after IPv4, with neighbour discovery, router advertisements and a stateful firewall (sections 3 to 5). | Forwarding IPv6 without NDP only works in a lab with hand-set MACs, and a LAN whose hosts all have public addresses needs the filtering that NAT gave IPv4 as a side effect. |
+| 13 | "IPv6 needs its own key ranges", one key per direction as for IPv4. | The key bits that IPv4 leaves free are solved so that both ports select the same queue for the two directions of an IPv6 flow (section 3). | An IPv6 flow is not translated: its state belongs to the flow, not to an endpoint. Steering by endpoint is impossible anyway: the bits IPv4 fixes in the WAN key make the WAN queue depend on the remote IPv6 address. |
+| 14 | Port forwards and a DMZ host not covered; the natural way is a permanent mapping in the NAT table, with sessions. | A forward and the DMZ host are read-only rules, translated without any session (section 4). | The WAN port delivers public port P to the worker that owns P, the LAN port delivers the inside host's answers to the worker that owns that host's endpoint, and the two are different workers in general. A session would live on one of them and every packet of the other direction would cross cores. A rule that never changes can be read by both. |
+
+## 3. Threads and ownership
+
+```
+                 LAN port                          WAN port
+      RSS key A: queue = f(src ip, src port)   RSS key B: queue = f(dst ip, dst port)
+            RXq0 .. RXq(N-1)                  RXq0 .. RXq(N-1)
+                 |                                  |
+      worker 0 .. worker N-1   (one lcore each, own NAT table, own TXq on both ports)
+                 |
+                 +--> TX directly, or
+                 +--> shaper ring --> shaper lcore --> TXq N
+```
+
+Lcores: the number of workers N is fixed by `--workers` (default 4); it is
+never derived from the lcore list, so enabling the shaper cannot change it.
+The main lcore prints statistics, the next N lcores are the workers, and
+the one after them is the shaper when shaping is enabled. The router
+refuses to start with fewer lcores than that; further lcores stay idle.
+
+### Steering by the NIC
+
+The NIC must deliver every TCP and UDP packet to the worker that owns its NAT
+state, with no software step in between:
+
+- outbound, all packets of one inside endpoint to one worker, whatever the
+  destination (this is what endpoint-independent mapping needs);
+- inbound, all packets to one public endpoint to the worker that created the
+  mapping, whatever the sender.
+
+RSS picks the queue as `table[hash & (size - 1)]`, with a Toeplitz hash over
+(src ip, dst ip, src port, dst port). Toeplitz is linear: every input bit XORs
+a 32-bit window of the key into the hash, and input bit `i` puts key bit `k`
+at hash bit `i + 31 - k`. A key bit can therefore reach the low `b` bits
+(`b` = log2 of the table size, 9 on the X710) only for input bits
+`k - 31 .. k - 32 + b`. The keys are built from that rule:
+
+| Port | Key bits that may be non-zero (b = 9) | Queue depends on |
+|---|---|---|
+| LAN | 23..54 and 95..102 | source address, source port |
+| WAN | 63..86 and 111..126 | destination address, destination port |
+
+The other hash bits still depend on all four fields; only the bits that
+select the queue are constrained. The redirection table is filled in
+contiguous blocks, because the low-order bits of addresses and ports (the
+ones that differ between hosts and flows) end up in the high bits of the
+index. Both ends of each usable key range are set to 1 so that every bit of
+the steering fields takes part.
+
+Consequences:
+
+- A public port belongs to the worker the WAN port delivers it to. Each
+  worker's pool is computed at start from the WAN key; with 4 workers each
+  gets a quarter of the ports within 5 %.
+- Only the key and the table are programmed, and the key is read back at
+  start. Nothing card-wide is modified, with one exception: the type of
+  the outer tag when a network has stacked tags (VLANs, below).
+- The key, the table and the number of workers must not change while
+  mappings exist.
+- The workers run the same arithmetic. A packet that is not on its owner's
+  queue is passed over a single-producer/single-consumer ring (dropped and
+  counted if the ring is full; a worker never waits). On an RSS NIC this
+  happens for: ICMP echo replies (the NIC has only the addresses to hash, so
+  all of them arrive on one queue), ICMP errors, and hairpinned packets.
+  Outbound ICMP echo needs no hand-off: its owner is defined as the queue
+  the NIC picks from the addresses alone.
+- `rss_mismatch` counts TCP/UDP packets whose NIC hash would select another
+  queue than the software model. It must stay at 0; anything else means the
+  NIC does not hash as assumed.
+- A port forward and the DMZ host need no hand-off either, although their
+  two directions arrive on two different workers: neither worker keeps
+  state for them (amendment 14). The steering table therefore lists the
+  owner of all 65536 public ports, not only those of the NAT pool.
+
+What is verified:
+
+- The arithmetic, against DPDK's reference `rte_softrss`, for table sizes of
+  64, 128 and 512 entries and 2 to 16 workers (unit tests).
+- The whole path with a simulated NIC: 1280 flows, several remotes each,
+  replies and packets from strangers, zero hand-offs (unit tests).
+- Forwards and the DMZ host with the same simulated NIC and 4 workers:
+  inbound packets and their answers, TCP and UDP, zero hand-offs and
+  `rss_mismatch` 0; all inbound packets of one public port on one worker and
+  all answers of one inside endpoint on one worker (unit tests).
+- The X710's behaviour, on the live port under the kernel driver and without
+  changing it: `tests/nic-rss-check.py` predicted the RX queue of 18 UDP
+  flows from the key and table reported by `ethtool -x`; all 18 arrived on
+  the predicted queue. So this card hashes as the model says: standard
+  Toeplitz, 52-byte key, four-field input, low 9 bits into a 512-entry table.
+
+- The steering on the X710 itself, through DPDK: `build/hw-steer-test`
+  programs both ports as the router does (LAN key on port 0, WAN key on
+  port 1), switches them to internal loopback and sends UDP, TCP and ICMP
+  frames, each endpoint talking to 8 random peers. With 3, 4 and 8 workers
+  every frame arrived on the predicted queue, the hash reported by the NIC
+  equalled the model, and no endpoint was ever split over two queues
+  (24,000 frames in the 4-worker run).
+
+- The router itself on real traffic (2026-12-12, `tests/live-wan-test.sh`):
+  X710 port 1 as the WAN port on a home network at 1 Gbit/s, a TAP device
+  and a network namespace as the LAN side, 4 workers. Ping, DNS, 60 UDP
+  sockets with three remotes each, and 8 parallel HTTPS downloads (200 MB
+  in 1.8 s, 876 to 899 Mbit/s, against 883 Mbit/s measured without the
+  router). `rss_mismatch` stayed at 0 in every run, and the only hand-offs
+  from the WAN port were the 3 to 8 ICMP echo replies.
+
+Not verified yet: both physical ports at once (the LAN side above was
+virtual), and throughput above 1 Gbit/s (section 8).
+
+### Steering IPv6
+
+IPv6 packets are not translated, so there is no public endpoint to own.
+What a worker owns is a flow (the firewall session, section 4), and the NIC
+must deliver both directions of a flow to it.
+
+Each port has one RSS key for IPv4 and IPv6 alike, and its first 127 bits
+are fixed by the IPv4 rules above. On an IPv6 packet those same bits bring
+parts of the source address into the queue index: on the LAN port bits of
+the inside host, on the WAN port bits of the remote host. An IPv6 queue
+that depends on one endpoint only is therefore not available on the WAN
+port. A queue that is the same for both directions is:
+
+- An IPv6 tuple is 288 bits (source address, destination address, source
+  port, destination port). Input bit `i` contributes key bit `i + 31 - h` to
+  hash bit `h`.
+- "The LAN port's queue for a packet equals the WAN port's queue for the
+  same packet with source and destination exchanged" is then a list of
+  equalities between bits of the two keys: LAN key bit `i + 31 - h` equals
+  WAN key bit `mirror(i) + 31 - h`, for every input bit and every low hash
+  bit.
+- The equalities tie the key bits into groups. A group that reaches into
+  the first 127 bits takes the value IPv4 fixed there; no group contains two
+  such bits, so there is never a conflict. Every other group gets a
+  pseudo-random value, so all address and port bits take part.
+- Key bits from 127 on cannot bring any IPv4 field into the low hash bits
+  (an IPv4 tuple ends at input bit 95), so IPv4 steering is unchanged.
+
+Consequences:
+
+- `owner6(inside address, remote address, inside port, remote port)` is the
+  owner of an IPv6 flow. Flows of one host spread over the workers by remote
+  address and by port.
+- ICMPv6 has no ports; the NIC hashes the addresses only, and the equalities
+  hold for that shorter tuple as well. Echo requests and replies need no
+  hand-off in either direction (IPv4 echo replies do).
+- ICMPv6 errors are hashed on the address of the router that sent them and
+  are handed to the owner of the quoted flow.
+- The construction needs the same redirection table size on both ports.
+  With two different NICs only the LAN port follows `owner6`; packets from
+  the WAN port then use the hand-off ring.
+- With the firewall off there is no state and no owner: whichever worker
+  receives a packet forwards it.
+
+What is verified for IPv6:
+
+- The arithmetic: for 20,000 random flows per configuration, 2 to 16
+  workers, key lengths of 52 and 40 bytes, the LAN queue, the WAN queue of
+  the mirrored packet and `owner6` are equal, with and without ports; one
+  host's source ports, the hosts of a LAN and the servers one host talks to
+  each spread evenly over the workers; and all IPv4 checks still pass on
+  the same keys (unit tests).
+- The whole path with a simulated NIC: 1280 flows and their answers, echo
+  both ways, zero hand-offs, `rss_mismatch` 0 (unit tests).
+
+- The X710 itself, in loopback (`build/hw-steer-test`, 2026-12-12, 4
+  workers, 500 endpoints): UDP, TCP and ICMPv6 echo over IPv6 on both
+  ports, every frame that came back on the queue of `owner6` with the
+  predicted hash (port 0: 12,000 of 12,000; port 1: 11,976, the others did
+  not come back before the test moved on, section 8). So the card hashes
+  IPv6 the standard way, Toeplitz over the 36-byte tuple.
+
+Not verified yet: IPv6 through the router on the X710 (no live traffic).
+
+Nothing in a NAT table or in an IPv6 session table is shared. The only
+shared state is the two neighbour tables (seqlock, written on ARP and
+neighbour discovery traffic only). A packet that waits for a neighbour to
+be resolved waits on the worker that owns its flow (section 5).
+
+### VLANs and LAN networks
+
+A *network* is what the router has on one link: a subnet with the router's
+address in it, optionally an IPv6 prefix, and the tags its frames carry.
+The WAN port has one network. The LAN port has one or several, each on
+its own VLAN.
+
+```
+--wan-vlan VLAN      --lan-vlan VLAN      --lan-net VLAN=ADDR/LEN[,ADDR6/LEN]
+VLAN = [OUTER.]ID[:PRIO]
+```
+
+- `--lan-vlan` and `--wan-vlan` tag the networks of `--lan-ip` and
+  `--wan-ip`. Without them those networks use untagged frames.
+- `--lan-net` adds a network to the LAN port (up to 16 in all), always on
+  a VLAN: `--lan-net 20=192.168.20.1/24,fd00:20::1/64`.
+- `ID` is the VLAN, 1 to 4094. `PRIO`, 0 to 7, is the priority written in
+  the tags of every frame sent on that network (default 0).
+- `OUTER.ID` is two stacked tags, e.g. `--wan-vlan 100.832:6`: VLAN 100
+  outside, VLAN 832 inside, priority 6 in both. The inner tag has
+  EtherType 0x8100. The outer one has 0x88a8, or 0x8100 with
+  `--outer-tpid 8100`; this is one setting for the whole router.
+- Refused at start: two LAN networks with the same tags, networks whose
+  subnets or prefixes overlap (LAN with LAN, LAN with WAN).
+
+Reception:
+
+- The tags are the first thing looked at. A frame belongs to the network
+  of its port that uses exactly its tags: the same number of tags, the
+  same VLANs in the same order, the outer tag of a pair with the
+  configured type. An untagged network also takes priority-tagged frames
+  (one tag, VLAN 0). Priority bits are ignored.
+- A frame that matches no network is dropped and counted as `wrong_vlan`.
+  A frame with more tags than its network has (three, or a 0x88a8 tag when
+  the outer type is 0x8100) is dropped as `not_ip`.
+- A tag the NIC removed itself and reported beside the frame counts as the
+  first tag. The router does not ask a NIC to do that.
+
+Several networks on the LAN port:
+
+- Each has its own router address, answers ARP and neighbour
+  solicitations for it on its own VLAN only, and learns neighbours only
+  from senders inside its own subnet or prefix.
+- A source address is accepted only on the VLAN of its subnet (`spoof`
+  otherwise). This is what keeps a host of one VLAN from posing as a host
+  of another.
+- All of them go out through the same NAT, the same public address and
+  the same port pools. Inbound packets, forwards and the DMZ host reach a
+  host on whichever network its address belongs to.
+- **They are not routed to each other**: a packet from one LAN network to
+  an address of another is dropped (`not_for_us`), IPv4 and IPv6. The
+  public address is the one way across: a host reaches a forward, the DMZ
+  host or (with `eif`) a mapping of another network through it, like a
+  host outside would.
+- A ping to any LAN address of the router is answered on the network it
+  came from. Time Exceeded comes from the router's address on the sender's
+  network.
+- IPv6: a network with a prefix gets its own router advertisements, on its
+  VLAN, with its prefix. A network without one gets none and its IPv6
+  packets are dropped. The link-local address of the LAN port is the same
+  on all of them. IPv6 is on as soon as one LAN network has a prefix.
+- Firewall rules, forwards and the DMZ host name hosts by address; no
+  option names a network.
+
+How it is built:
+
+- Tags exist at the two edges only. `Worker::untag` takes them off as the
+  first step on a received frame; `Shared::tag` writes them as the last
+  step, in the worker, just before the frame is transmitted or handed to
+  the shaper. Everything between sees plain Ethernet frames, so NAT, IPv6
+  and the hand-off rings are the same code with and without VLANs.
+- Between the two edges the frame carries the index of its LAN network in
+  `m->vlan_tci`: the network it arrived on, then, once the next hop is
+  known, the network it leaves on (the one whose subnet holds the next
+  hop). A frame handed to another worker keeps it.
+- Steering: tags are not part of what RSS hashes. Keys, redirection
+  tables, port pools and the owner of every packet are the same with any
+  tags, and the LAN port's queue depends on the source address and port
+  whatever network the host is on.
+- Frame size: a 1500-byte packet makes a 1518-byte frame with one tag and
+  a 1522-byte one with two (FCS not counted). The MTU is not reduced by
+  the tags: 1500, or what `lan-mtu` says on the LAN.
+- Stacked tags and the X710. In its normal mode the card finds no IP
+  header behind two tags and computes no RSS hash: every frame arrives on
+  queue 0 (measured, both outer types). In double-VLAN mode
+  (`RTE_ETH_RX_OFFLOAD_VLAN_EXTEND`) with the outer type declared, it
+  hashes the packet as usual. The router therefore puts a port in that
+  mode when one of its networks has stacked tags, and says so at start.
+  On the X710 the outer type is written to the switch configuration, which
+  belongs to the whole card: this is the one card-wide setting the router
+  touches, and only with stacked tags. A NIC without that mode gets a
+  warning at start.
+
+What is verified:
+
+- Unit tests on the real worker code: NAT both ways with one tag, with a
+  tag on the WAN only, with priorities, with stacked tags of both outer
+  types; three LAN networks (untagged, single tag, stacked) with NAT, ARP,
+  pings, Time Exceeded, forwards, the DMZ host, hairpin from one network
+  to another, IPv6 forwarding, neighbour discovery and one advertisement
+  per prefix; refusal of every wrong combination of tags, of a source on
+  the wrong VLAN and of traffic between LAN networks; hand-off between
+  four workers keeping the network; with the simulated NIC, tagged flows
+  with zero hand-offs and `rss_mismatch` 0.
+- End to end through TAP devices, the hosts being kernel VLAN interfaces:
+  LAN on VLAN 10 and WAN on VLAN 832; then three LAN networks in three
+  namespaces (VLAN 10, VLAN 20, VLAN 30 inside 802.1ad VLAN 7) with the
+  WAN behind VLAN 832 inside 802.1ad VLAN 100: ping and a 20 MB download
+  from each, IPv6 addresses from each network's own advertisement, no
+  path from one LAN network to another, and the types, priorities and
+  VLANs of the tags read on the wire from the bare taps; then a tag on the
+  WAN only with the shaper, download and upload at the configured rate.
+- On the X710, `build/hw-steer-test` in loopback (2026-12-12), 4 workers:
+  - one tag (VLAN 832), 500 endpoints: every frame that came back was on
+    the predicted queue with the predicted hash, on both ports, IPv4 and
+    IPv6 (port 0: 24,000 of 24,000; port 1: 23,976, see the open point in
+    section 8 for the 24 others). The card leaves the tag in the frame.
+  - two tags (0x88a8 VLAN 100, then VLAN 832) in double-VLAN mode, 100
+    endpoints: the same, 4,800 of 4,800 on port 0 and 4,792 on port 1.
+  - port 0, without promiscuous mode: frames to its own address come back
+    200 of 200, untagged, with one tag and with two, at 64 bytes and at
+    full size (1518 and 1522 bytes with the tags).
+
+Not verified:
+
+- The router itself on the X710 with any VLAN: only the card's behaviour
+  was tested, with the test program.
+- Double-VLAN mode with outer type 0x8100.
+- A port in double-VLAN mode receiving single-tagged or untagged frames,
+  which is what a LAN port with a stacked network beside others does.
+  Whether the card still hashes those as the model says is unknown.
+- Reception without promiscuous mode on port 1 (the untagged control
+  frames did not all come back either).
+
+Not built: routing between the LAN networks; a priority taken from the
+packet (DSCP) instead of one per network; more than two tags; tag
+insertion, removal or filtering by the NIC; rules or forwards that name a
+network instead of addresses.
+
+### The packet path of a burst
+
+A worker takes up to 32 frames from a port at a time and goes over them
+twice (`Worker::burst`):
+
+1. **Look-ahead.** The headers of all the frames are fetched, then read, and
+   the tables are asked for the flows of all the TCP and UDP packets at
+   once: IPv4 from the LAN, the mapping of the source endpoint and then the
+   session; IPv4 from the WAN, the session (the mapping is an array entry,
+   which is fetched); IPv6, the firewall session. The hash table fetches the
+   memory of all the keys before it compares any, so the cache misses of a
+   burst overlap instead of following each other.
+2. **The packet path proper**, one packet after the other, unchanged, which
+   finds its lookups answered.
+
+- What the first pass finds is a guess and nothing more. The second pass
+  checks each guess against the entry it names (the mapping or the session
+  holds its own key) and makes the plain lookup when it does not fit. So
+  the first pass decides nothing and changes no packet; a frame it
+  misreads, a flow created or removed earlier in the same burst, a
+  hairpinned packet: each only costs a second lookup. A new flow costs one
+  lookup more than before.
+- A session entry is 32 bytes (IPv4) or 64 bytes (IPv6) and aligned, so
+  that it never crosses a cache line: one fetch per entry is enough. Per
+  worker that is 8 MB and 16 MB of ordinary memory for the default 262144
+  sessions.
+- The look-ahead only helps a worker that receives real bursts. Packets
+  handed over by another worker and held packets do not go through it.
+
+The IPv4 header checksum is verified (it was not before; RFC 1812, 5.2.2)
+and the NIC does the work:
+
+- The X710 verifies it on reception and marks each buffer. A buffer marked
+  "good" whose packet the NIC recognised as plain IPv4 is accepted without
+  computing anything. A tunnelled packet is not taken on that mark, which
+  is then about the inner header.
+- Everything else is computed by the worker, on 20 bytes: no mark (TAP, or
+  a device without the feature), and also "bad", so that a NIC that is
+  wrong about a packet cannot make the router drop it.
+- A wrong checksum drops the packet before it creates any state
+  (`bad_csum`). `csum_sw` counts the headers the worker had to compute: on
+  the X710 it should stay near zero.
+- Nothing is left to the NIC on transmission. NAT patches the checksums
+  incrementally (RFC 1624), a few additions per packet; preparing a packet
+  for the offload costs as much, and on the X710 any transmit offload
+  other than the one below moves the driver from its vector transmit path
+  to the slow one (`I40E_TX_VECTOR_OFFLOADS` in the driver).
+
+Two smaller things:
+
+- Sent buffers are returned to the pool in bulk (`MBUF_FAST_FREE`), when
+  the device offers it. The condition is the router's to keep: every
+  buffer comes from the one pool, is never shared and has one segment.
+  Jumbo frames keep to it by making every buffer larger ("Jumbo frames on
+  the LAN" below).
+- The clock is the TSC times a constant, shifted (as the Linux kernel does
+  it), in place of a 128-bit division: 5.3 ns per reading against 6.7 ns,
+  most of which is reading the TSC. It runs slow by less than one part in
+  10^9, 0.1 ms per day.
+
+Measured with `build/bench`: the worker code on one core of the w7-2595X,
+synthetic UDP packets of established flows picked at random, from
+`Worker::burst` to the end of `Worker::flush`, buffers in random order.
+Nanoseconds per packet, before and after this work:
+
+| Flows | IPv4 LAN to WAN | IPv4 WAN to LAN | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| 1,000 | 102 → 56 | 83 → 47 | 84 → 59 | 90 → 62 |
+| 60,000 | 174 → 61 | 119 → 52 | 112 → 63 | 111 → 66 |
+| 960,000 (60,000 mappings, 16 remotes each) | 246 → 67 | 192 → 56 | 216 → 75 | 200 → 76 |
+
+Where the gain comes from: fetching the headers of the burst first gives
+about 30 ns with few flows (102 to 73 for IPv4 out) and little with many;
+the lookups of the burst at once give the rest, and almost everything with
+many flows (246 to 73); aligning the entries takes IPv6 with 960,000 flows
+from 120 to 76. Without the NIC's mark the worker's own checksum adds
+1.5 ns.
+
+What these numbers are not: a throughput of the router. The benchmark has
+no NIC in it (no driver, no buffer recycling), it runs without hugepages,
+so the big tables also miss in the TLB, and its packets sit in the L2 or L3
+cache when the worker reaches them, about where a NIC leaves them. Not
+verified on the X710: that it marks the buffers as its driver's source says
+(`csum_sw` will tell), the bulk freeing, and any gain in packets per second
+(section 8, item 1).
+
+### Jumbo frames on the LAN
+
+`lan-mtu N` (1500 to 9000, default 1500) sets the largest IP packet of the
+LAN link, for all its networks. Above 1500 the LAN port takes jumbo frames.
+The WAN link stays at 1500 bytes, always.
+
+What it is for, and what it is not for:
+
+- It makes nothing faster towards the Internet: the WAN link and the path
+  behind it carry 1500 bytes. TCP sorts this out by itself, each end
+  announces the segment size its own link takes and the smaller one is
+  used, so a LAN host with an MTU of 9000 sends 1500-byte packets to an
+  Internet server whatever the router does.
+- It is for a LAN whose hosts use jumbo frames among themselves (a NAS and
+  the machines that read from it). That traffic does not pass through the
+  router, but every device on a link must agree on its MTU, the router
+  included. A router left at 1500 on such a LAN silently loses every long
+  packet a host sends it (its NIC drops the frame), and the host never
+  learns why. With `lan-mtu` the router receives the packet and does what a
+  router must: fragments it or answers with the size that passes.
+- Through the router, only what stays on the LAN keeps its size:
+  hairpinned packets and pings to the router. Routing between LAN networks
+  (section 8, item 6) would be the first real carrier of jumbo frames.
+
+The buffers:
+
+- One frame is still one buffer, from the one pool: the packet path reads
+  headers at fixed places in the first segment and the bulk freeing of
+  sent buffers needs it (above). So with `lan-mtu` above 1500 every buffer
+  of the pool grows to hold the longest frame, 9088 bytes for an MTU of
+  9000 against 2048, wherever the buffer is used. Two pools (large
+  buffers for the LAN port's reception only) would save memory and lose
+  the bulk freeing, since a transmit queue that frees in bulk takes
+  buffers of one pool; frames over several buffers would also take the
+  X710 off its vector transmit path.
+- The cost is memory: the default pool for 4 workers is 49152 buffers,
+  about 115 MB at 1500 and about 460 MB at 9000. With hugepages that is
+  nothing. Without them (`--no-huge` under VFIO allows about 250 MB in
+  all) the pool has to be made smaller: `mbufs N` sets the number of
+  buffers. The floor is what the rings of the two ports can hold (4096
+  per worker, 2048 more with the shaper) plus 2048; the router refuses
+  less.
+- At start the router checks that the driver does not split frames over
+  buffers after all, and prints the receive and transmit functions the
+  driver chose, so that a slower path would be seen.
+- The default, `lan-mtu 1500`, changes nothing: same buffers, same port
+  configuration as before the setting existed.
+
+A packet from the LAN that is longer than 1500 bytes and has to leave by
+the WAN port (the test is one comparison on the frame length; it is the IP
+length that decides, and bytes after the packet are cut off):
+
+- IPv4, "don't fragment" set (TCP and most UDP today): dropped and
+  answered with ICMP "fragmentation needed" carrying the MTU 1500 (RFC
+  1191). This is decided before NAT: the packet creates no mapping and no
+  session, and it is quoted as the host sent it, which the host needs to
+  recognise its own packet.
+- IPv4, "don't fragment" not set: translated as usual, then sent as
+  fragments, 1500 bytes each and a shorter last one (RFC 791). Each
+  fragment is a new buffer filled by copy. The identification field is the
+  sender's, unchanged: two LAN hosts that fragment towards the same remote
+  with the same identification at the same moment would collide; not
+  handled (RFC 6864 discusses it).
+- IPv4 with header options that would need fragmenting: dropped, counted,
+  no error unless "don't fragment" is set. Copying options into fragments
+  has rules of its own, and packets with options are not expected here.
+- IPv6: answered with Packet Too Big, MTU 1500, by whichever worker
+  received it and before the firewall creates any state. A router never
+  fragments IPv6.
+- These errors share the limit of 100 per second per worker with Time
+  Exceeded.
+- Whatever the path, nothing longer than 1500 bytes is ever given to the
+  WAN port: a last check sits where forwarded packets leave (`emit`).
+- Counters: `too_big` (not forwarded, with or without an error sent) and
+  `frag_out` (packets sent as fragments).
+
+Related, and not changed by this:
+
+- The answers to a fragmented packet may come back as fragments. They
+  pass (section 4, "Fragments").
+- No rewriting of the TCP segment size (MSS clamping). It would only
+  matter towards a server that itself announces more than 1460 bytes,
+  where the first long segment gets the "fragmentation needed" above.
+- The router advertisement announces `lan-mtu` as the MTU of the link. A
+  host whose interface is set to less ignores a larger value (RFC 4861,
+  6.3.4), so hosts left at 1500 are not disturbed.
+
+Verified:
+
+- Unit tests (`test_jumbo`): each case above, the fragments put together
+  again and compared byte for byte with a valid checksum, the sizes on
+  both sides of 1500, the rate limit, four workers with the simulated NIC
+  (no hand-off, the owner of the flow fragments), the advertisement, the
+  settings.
+- End-to-end test (TAP devices, the LAN host at MTU 9000): 8000-byte
+  pings to the router over IPv4 and IPv6, a 3000-byte datagram fragmented
+  by the router and put together by the far host, both errors as the
+  host's `ping` prints them, TCP downloads unchanged.
+- On the X710 (2026-12-12): the two-port live test with `--lan-mtu 9000
+  --workers 2 --mbufs 12288`, every check passed at the speed of the link
+  as with the default (926 and 909 Mbit/s), `rss_mismatch` 0, no drop
+  counter moved. The card took the MTU on the LAN port, kept one frame
+  per buffer and stayed on its "Vector AVX2" receive and transmit
+  functions on both ports. `build/bench` is unchanged (57, 47, 58 and
+  62 ns with 1,000 flows).
+- Not verified: a jumbo frame actually received or sent by the X710. The
+  LAN host of the live test sits on the workstation's uplink at MTU 1500,
+  and the switch (jumbo frames are a global setting of the SG300, off by
+  default) has not been set up for it.
+
+## 4. NAT behaviour
+
+- Protocols: TCP, UDP, ICMP echo. ICMP errors (types 3, 11, 12) are translated
+  in both directions, including the quoted packet. Anything else is dropped.
+  Their fragments are followed ("Fragments" below).
+- Mapping: endpoint-independent for all three protocols.
+  `(protocol, inside address, inside port)` maps to one public port for as
+  long as at least one session uses it.
+- Sessions: `(protocol, public port, remote address, remote port)`.
+- Filtering: `apdf` (default) accepts inbound packets only for an existing
+  session. `eif` accepts any inbound packet for an existing mapping and
+  creates the session. What neither accepts may still go to a port forward
+  or to the DMZ host (below).
+- TCP state from flags: transitory until both directions were seen;
+  established afterwards; transitory again after one FIN; closed after a
+  reset or both FINs. A new SYN on a closed session restarts it. A packet
+  without SYN and without session still creates one (connections survive a
+  router restart).
+- Idle timeouts (defaults): UDP 120 s, TCP established 7440 s, TCP transitory
+  240 s, TCP closed 10 s, ICMP 60 s. Both directions refresh a session.
+- ICMP errors never create or refresh state and must match an existing session.
+- Public ports are released to the tail of a FIFO, so a freed port is reused
+  as late as possible.
+- When a worker's pool is empty the packet is dropped and counted. Ports are
+  never borrowed from another worker: the NIC would deliver the replies to the
+  wrong core.
+- Hairpinning: see amendment 4. The second translation follows the configured
+  filtering mode.
+- The router answers pings to its own addresses and sends ICMP Time Exceeded
+  to LAN hosts (100 per second per worker). With jumbo frames on the LAN it
+  also sends "fragmentation needed", within the same limit (section 3,
+  "Jumbo frames on the LAN").
+- Dropped on purpose: packets whose IPv4 header checksum is wrong (section
+  3, "The packet path of a burst"), packets from the LAN whose source is outside
+  the subnet of the LAN network (the VLAN) they arrive on, packets from one
+  LAN network to another, packets not addressed to the router's MAC, frames
+  whose tags are not those of a network of their port (section 3).
+
+### Fragments
+
+IPv4 fragments are translated and forwarded in both directions, without
+being reassembled (`src/frag.hpp`, `Worker::frag_in`).
+
+- Only the first fragment of a datagram has the ports, and the checksum of
+  the whole datagram is in it too. So the first fragment is an ordinary
+  packet: it finds or creates the mapping and the session, the rules judge
+  it, its ports and its checksum are rewritten, and that one correction of
+  the checksum covers the translation of the whole datagram. A later
+  fragment needs nothing but the new address and a new IP header checksum.
+- What was decided for the first fragment is remembered for 3 seconds
+  under what all fragments of the datagram share: source, destination,
+  protocol and identification (and the port they came in by). The later
+  fragments get the same address and leave the same way. Those of a
+  datagram whose first fragment was refused are dropped.
+- Fragments may come in any order. One that comes before the first
+  fragment is held, up to 128 per worker and for 1 second, and leaves
+  right behind the first one when it comes; otherwise it is dropped.
+- The table is private to the worker, like the NAT tables: 4096 entries in
+  1024 groups of four. When a group is full of datagrams still remembered,
+  the oldest makes room.
+
+Which core:
+
+- The NIC cannot steer a fragment to the owner of its flow. The X710
+  hashes every fragment by its two addresses alone, the first one
+  included, although that one has the ports (packet type "IPv4 fragment").
+  So all the fragments of a datagram arrive on one worker: the one the
+  port selects for a packet without ports, which is the worker of the
+  host's address on the LAN port (the same as for its pings) and one fixed
+  worker on the WAN port, since the destination is always the public
+  address.
+- That worker reads the ports of the first fragment, hands it to the
+  worker that owns the flow when that is another one, and remembers which
+  one it was; the later fragments follow through the same ring, so they
+  stay in order behind it. The owner translates the first fragment and
+  remembers the translation. Both memories are the same table, used in
+  two roles; no state is shared between workers.
+- So fragments are one more kind of traffic that uses the hand-off rings,
+  with ICMP replies and hairpinned packets: about (workers - 1) out of
+  workers fragments cross once. Nothing else could be done short of a
+  shared table: the card gives no way to hash a later fragment by ports it
+  does not carry.
+- `rss_mismatch` also counts a fragment the card put on another queue than
+  this model says, with or without a hash attached to it.
+
+Limits:
+
+- Followed: fragments of TCP, UDP and echo. An ICMP error that arrives in
+  fragments is dropped.
+- The router reassembles nothing for itself: a ping to one of its own
+  addresses that arrives in fragments gets no answer.
+- A hairpinned datagram in fragments works (each fragment is translated
+  twice, like any hairpinned packet).
+- A fragment longer than the WAN link takes, from a LAN with jumbo frames,
+  is cut further (section 3, "Jumbo frames on the LAN").
+- The identification is not rewritten. Two LAN hosts sending fragments to
+  the same remote with the same identification within the reassembly time
+  of that remote would be mixed up there (RFC 6864); the router's own
+  table keeps them apart, their sources differ.
+- A session is refreshed by first fragments only.
+- IPv6 fragments are a different matter (section 8, item 3): with the
+  firewall on they are dropped, with it off they are forwarded like any
+  packet.
+- Counters: `frag_fwd` (fragments translated and forwarded, first and
+  later ones), `frag_wait` (held for their first fragment), `frag`
+  (dropped: no first fragment within a second, first fragment refused or
+  forgotten, no room to hold).
+
+Verified:
+
+- Unit tests (`test_fragments`): both directions, every order, mixed
+  datagrams, refused and lost first fragments, the time limits, a rule,
+  echo with its identifier, forwards, hairpin, TTL, the limit of held
+  fragments, jumbo fragments cut again, and four workers behind the
+  simulated NIC with the count of hand-offs. The fragments sent are put
+  together again as the receiver would and the checksum of the datagram
+  verified.
+- End-to-end test: 4000-byte pings, and datagrams of 5000 and 65000 bytes
+  (44 fragments) sent back whole by the far host, also with VLAN tags, the
+  shaper, and a jumbo LAN.
+- On the X710 (2026-12-12, two-port live test): 4000-byte pings to the
+  outside host and to the gateway; 128 datagrams of 4000 bytes from 16
+  addresses and 32 of 60000 bytes (41 fragments each), all back whole;
+  `rss_mismatch` 0, which is the proof of the hashing described above
+  (all the fragments from the WAN reached one worker, those from the LAN
+  were spread by source address); TCP at the same speed as before. In a
+  longer run of fragments only, the two hosts' own counters agreed with
+  the router's: 8528 fragments sent, 8525 received, the 3 missing being
+  one frame the card received damaged and the 2 fragments that waited for
+  it.
+
+### Port forwards and the DMZ host
+
+- `--forward tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT]` publishes ports of a LAN
+  host on the public address. A range keeps its offsets: public port
+  `PUBLIC + k` is inside port `PORT + k`. Without `PORT` the numbers are the
+  same on both sides.
+- `--dmz-host` names the LAN host that receives every inbound TCP or UDP
+  packet, and every ICMP echo reply or error, that nothing else claims. Its
+  port numbers (and echo identifiers) are the same on both sides.
+- Order for an inbound packet: a session of a dynamic mapping; with `eif`,
+  a new session on a mapped port; a forward; the DMZ host. With `apdf`, a
+  packet for a mapped port that matches no session goes to the DMZ host
+  when there is one.
+- Neither has sessions (amendment 14). Outbound, a packet from the inside
+  endpoint of a forward always leaves from the forward's public port, and a
+  packet from the DMZ host from its own port number, whether it answers
+  something or starts something. Inbound, the destination is rewritten from
+  the rule. Nothing is created, counted against `--max-sessions` or expired.
+- A forwarded public port is removed from every worker's pool for its
+  protocol, so it is never given to a dynamic mapping. It may be any port,
+  inside the `--nat-ports` range or not.
+- Refused at start: two forwards for one public port; two forwards that
+  publish the same inside endpoint (without a session nothing could tell
+  which public port its answers leave from); a host outside the LAN subnet.
+- Two packets are dropped (`filtered`) because their answer could not be
+  translated back: an inbound packet for a port of the DMZ host that a
+  forward publishes under another number, and a packet the DMZ host sends
+  from a port number that a forward gives to another host.
+- ICMP errors about such a flow are translated like the others. With no
+  session to check them against, they are accepted when the firewall rules
+  would accept a packet of the quoted flow coming the same way.
+- Hairpinning works for both: a LAN host reaches a forward or the DMZ host
+  through the public address.
+- Pings to the public address are still answered by the router.
+- Limit of the DMZ host. It shares the public ports with the dynamic
+  mappings, and the worker that owns a public port cannot know that the DMZ
+  host is using the same number (that packet left through another worker).
+  If the DMZ host sends from port `p` to a remote endpoint while another
+  host's mapping on public port `p` has a session with that same endpoint,
+  the answers go to the other host. With `eif` the remote does not need to
+  be the same: every packet for a mapped port goes to the mapping's host.
+  To rule this out, keep the pool away from the ports the DMZ host sends
+  from, e.g. `--nat-ports 1024-32767` for a Linux DMZ host (which picks its
+  source ports from 32768 up). Forwards have no such limit.
+
+### Firewall rules
+
+`--fw "out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port N[-M]]] [to ADDR[/LEN] [port N[-M]]]"`,
+as many as needed. `ADDR` is an IPv4 or IPv6 address or `any`.
+
+- `out` rules judge what comes from the LAN, `in` rules what comes from the
+  WAN. In each list the first rule that matches decides.
+- A rule sees a packet as the LAN host sends or receives it: the inside
+  address and port on one end, the remote ones on the other. An `in` rule
+  for a forward of public port 8080 to port 80 of a host matches
+  `to HOST port 80`.
+- A rule with an IPv4 address applies to IPv4 only, one with an IPv6
+  address to IPv6 only, one with no address to both. `port` matches TCP and
+  UDP only; `icmp` means echo, of either family.
+- Rules judge what would start a flow. Packets of an existing session pass
+  without being judged, in both directions: this is what keeps the cost of
+  a long rule list off established flows.
+- IPv4, when no rule matches, the packet is accepted:
+  - from the LAN, each new session is judged (a new destination on an
+    existing mapping is a new session). A refused packet creates no mapping
+    and uses no port;
+  - from the WAN, only three things can start a flow at all, and each is
+    judged: a new session under `eif`, a forward, the DMZ host;
+  - a forward and the DMZ host have no session, so every one of their
+    packets is judged, `in` rules inbound and `out` rules outbound. A rule
+    that refuses what the host sends also refuses its answers.
+- IPv6, when no rule matches, a LAN host may open a flow and the outside
+  may not (as before the rules existed). An `in allow` rule lets the
+  outside open a TCP or UDP flow to a LAN host; the flow then has a session
+  like any other. Both directions of an IPv6 flow reach the same worker
+  whoever opened it (section 3), so this needs no hand-off. Echo requests
+  from outside to LAN hosts stay closed whatever the rules say.
+- A ping from the WAN to the router itself is judged by the `in` rules as
+  an `icmp` packet, and answered when no rule matches.
+- With `--ip6-firewall off` IPv6 has no sessions and the rules are not
+  applied to it; the router says so at start.
+- Refused packets are counted in `firewall drops out` / `in`. Nothing is
+  sent back to the sender.
+- A packet hairpinned to a forward or to the DMZ host is judged by the `in`
+  rules like one from outside; its source is the public address.
+
+### IPv6: forwarding and firewall
+
+IPv6 is off unless `--lan-ip6` is given. It is never translated: the LAN
+hosts use addresses of the LAN prefix end to end, and a forwarded packet
+changes only in its hop limit.
+
+- Routes: the LAN prefix on the LAN port; everything else on the WAN port,
+  directly when the destination is inside the `--wan-ip6` prefix, through
+  `--wan-gw6` otherwise. The gateway may be a link-local address, and
+  `--wan-ip6` is optional (the router then has only its link-local address
+  on the WAN, and the provider must route the LAN prefix to it).
+- Addresses are static. Each port also has the link-local address derived
+  from its MAC.
+- Firewall (on by default, `--ip6-firewall off` disables it): a session
+  `(protocol, inside address, inside port, remote address, remote port)` is
+  created by a packet from the LAN, or by one from the WAN that an
+  `in allow` rule accepts (firewall rules, above). Any other packet from
+  the WAN is forwarded only if its session exists. TCP states and all idle
+  timeouts are those of IPv4; `--max-sessions` is the size of each worker's
+  IPv6 table too.
+- Protocols through the firewall: TCP, UDP, ICMPv6 echo (the identifier
+  plays the role of the inside port). ICMPv6 errors (types 1 to 4, which
+  includes Packet Too Big) pass in both directions when the packet they
+  quote belongs to a session; they never create or refresh one.
+- With the firewall on, dropped on purpose: fragments, packets with
+  extension headers, other protocols, and echo requests from the WAN to LAN
+  hosts. With the firewall off everything routable is forwarded.
+- Dropped always: packets from the LAN whose source is outside the LAN
+  prefix (which includes link-local sources), packets from the WAN whose
+  source is inside it or whose destination is outside it, multicast other
+  than neighbour discovery.
+- The router answers pings to its own addresses (from the LAN: both global
+  addresses and the LAN link-local one; from the WAN: the WAN addresses) and
+  sends ICMPv6 Time Exceeded to LAN hosts, within the same limit of 100 per
+  second per worker as IPv4. It sends no other error: filtered packets are
+  dropped silently.
+- Packet Too Big comes from the router itself only with jumbo frames on the
+  LAN (section 3, "Jumbo frames on the LAN"); by default both ports have
+  the same MTU (1500) and none is ever needed.
+
+## 5. Neighbours (ARP)
+
+- Entry usable for 20 minutes after its last confirmation. When an entry
+  older than 30 s is used, a request is sent and the entry stays in use.
+- No usable entry: a request is sent and the packet waits for the answer
+  (below). Worker 0 resolves the gateway at start.
+- Requests are padded to 60 bytes.
+
+Packets waiting for a neighbour (IPv4 and IPv6 alike):
+
+- The packet waits on the worker that owns its flow, finished except for
+  its Ethernet addresses (translated, TTL decremented, LAN network chosen),
+  and that worker sends it on its own TX queue, through the shaper when its
+  direction is shaped. Nothing is passed to another core.
+- A worker holds at most 64 packets, and at most 8 for one neighbour. Over
+  either limit the new packet is dropped: the first packets of an exchange
+  are the ones kept, and traffic to an address that never answers cannot
+  take the places of the others.
+- A packet is held for 3 s at most. Meanwhile the request is repeated once
+  per second; then the packet is dropped.
+- The answer usually arrives on another worker (the NIC gives ARP to queue
+  0). Each table has a counter that moves when an address is learnt. A
+  worker that holds packets reads it once per loop and looks its packets up
+  again when it has moved, or after 100 ms without it moving (this is what
+  repeats the request). A worker that holds nothing pays one comparison per
+  loop.
+- Order is kept. The held packets of a neighbour leave in the order they
+  came, and before any later packet for it: a worker that finds a usable
+  entry while it holds packets sends those first when the counter has moved.
+- Counters: `neigh_wait`, packets that were held; `neigh_miss`, packets
+  dropped for want of a neighbour, at once (no room) or after 3 s.
+
+IPv6 neighbour discovery (RFC 4861) uses a second table with the same
+rules and timers:
+
+- Solicitations for the router's addresses (global and link-local, unicast
+  or to the solicited-node group) are answered. A solicitation from the
+  unspecified address, which is a host checking that an address is free, is
+  answered to all nodes.
+- Learning: from the source link-layer option of a solicitation, only when
+  the sender can be a neighbour on that port (link-local, inside the port's
+  prefix, or the gateway), and a new entry only when it asked for one of the
+  router's addresses. From an advertisement, only for an address the router
+  is itself resolving.
+- Messages with a hop limit other than 255, a non-zero code or a wrong
+  checksum are dropped.
+- The router solicits with its link-local address as source. Worker 0
+  resolves the IPv6 gateway at start.
+- Both ports are put in all-multicast mode when IPv6 is on.
+
+Router advertisements (LAN only, `--ra off` disables them):
+
+- One per LAN network that has a prefix, sent on that network (section 3).
+- Content: this router as default router (lifetime 1800 s), hop limit 64,
+  the MTU of the LAN link (`lan-mtu`, 1500 by default), the prefix of the network as on-link and, when it is a /64, usable for
+  address autoconfiguration (valid 30 days, preferred 7 days), and the DNS
+  server given with `--ra-dns` (RFC 8106).
+- Sent by worker 0: three in the first 32 seconds, then one every
+  `--ra-interval` seconds (default 200). A router solicitation is answered
+  at once by the worker that received it, at most once per second on each
+  network.
+- At shutdown a last advertisement with lifetime 0 tells the hosts to stop
+  using the router.
+- Advertisements of other routers are ignored.
+
+## 6. Shaper
+
+- Enabled per direction with `--shape-up` / `--shape-down` (Mbit/s).
+- Workers classify and rewrite the packet completely, then enqueue it with a
+  flow hash. The shaper core only queues and transmits.
+- FQ-CoDel: 1024 flow queues, quantum 1514 bytes, target 5 ms, interval
+  100 ms, hard limit 10240 packets (the packet is taken from the fattest flow).
+- Token bucket: burst of 4 ms of traffic (minimum 3200 bytes), per-packet
+  overhead configurable (default 24 bytes: preamble, inter-frame gap, FCS).
+  VLAN tags are written before the shaper, so they are part of the size it
+  counts.
+- Download shaping acts on packets already received; it controls the rate
+  only through the senders' congestion control.
+- IPv4 and IPv6 share the shaper and its rate. `--shape-host` names an IPv4
+  host: when it is given, IPv6 is not shaped.
+
+## 7. Configuration
+
+See `natrouter -- --help` or the README for the settings. Required:
+`lan-ip`, `wan-ip` (both with prefix length) and `wan-gw`.
+
+- The router is configured from a file, `natrouter -- --config FILE`: one
+  setting per line, a name and its value up to the end of the line, `#`
+  for comments. Every setting is also a command line option of the same
+  name (`--lan-ip` for `lan-ip`).
+- There is one list of settings and one function that applies a value
+  (`src/config.cpp`), used for both, so the file and the command line
+  cannot drift apart: a new setting is added once. The format has no
+  sections and no quoting because no setting needs them; a firewall rule
+  is simply the rest of its line.
+- Settings apply in the order they are read, the file at the place where
+  `--config` stands. An option after it overrides the file, a repeatable
+  one (`forward`, `fw`, `lan-net`) adds to it, and `--config` may be given
+  more than once. A file cannot name another file. The checks that need
+  the whole configuration (overlapping networks, a forward to a host of
+  no LAN network) run once at the end, whatever the source.
+- Lines named `eal` carry EAL options (lcores, devices, memory), so that
+  one file describes a whole run. The EAL must start before the settings
+  can be applied (a port given by device name is looked up in it), so
+  the file is read twice: once before `rte_eal_init`, for these lines
+  only, and once after. They are put in front of the EAL options of the
+  command line. The EAL of DPDK 26.07 refuses some options given twice
+  (`-l`, `-m`), so the command line does not override the file there.
+- A value that is not valid stops the start; in a file the message names
+  the file and the line. Numbers are checked strictly (`30s` is refused,
+  it used to be read as 30), and so is an argument that is not an option.
+- The file is read at start only. Changing forwards or rules still means
+  a restart (section 8, item 5).
+- Two settings size the packet buffers: `lan-mtu` (how long a frame is)
+  and `mbufs` (how many buffers); section 3, "Jumbo frames on the LAN".
+
+## 8. Status
+
+Built and covered by tests (unit tests on the real worker code, plus an
+end-to-end test through kernel network namespaces and TAP devices):
+
+- port forwards, the DMZ host and the firewall rules (section 4). In the
+  end-to-end test a host outside reaches a forwarded TCP port and a
+  forwarded UDP port, reaches the DMZ host on an arbitrary port, and is
+  refused where an `in` rule says so; an `out` rule stops one LAN host and
+  not the other; an IPv6 `in allow` rule opens one port of the LAN host
+  from outside. On the X710 (two-port live test, item 1 below): a TCP and
+  a UDP forward, the DMZ host, one `in deny` rule and hairpinning to a
+  forward; the other rule kinds have only seen TAP devices and the
+  simulated NIC of the unit tests.
+- everything in sections 3 to 6, IPv6 included. In the end-to-end test the
+  LAN host takes its IPv6 address and default route from the router's
+  advertisement, then pings, downloads over TCP (alone and 40 in parallel),
+  exchanges UDP, is refused an unsolicited inbound connection, and accepts
+  one with the firewall off; the shaper limits an IPv6 download as it does
+  an IPv4 one.
+
+- VLANs with priorities and stacked tags, and several networks on the LAN
+  port (section 3), in the unit tests and in three runs of the end-to-end
+  test.
+
+- the configuration file (section 7), in the unit tests (the format, the
+  order of file and options, every kind of refused line, the EAL lines,
+  and the example file of the repository). The end-to-end test starts
+  every router from a file that also holds the EAL options, with the
+  settings of each run added as options.
+
+- the queue of packets waiting for ARP or neighbour discovery (section 5).
+  Unit tests: release in order on the answer, on the worker that holds the
+  packet whichever worker received the answer, with no hand-off; the
+  request repeated and the packet dropped after 3 s; both limits; the right
+  VLAN; the shaper. In the end-to-end test a single ping to a neighbour the
+  router has never heard of is answered, IPv4 and IPv6, with and without
+  the shaper. On the X710: the two-port live test was repeated with it on
+  2026-12-12, twice; 44 packets were held for a neighbour each time
+  (`neigh_wait`), none was lost (`neigh_miss` 0), and all 512 UDP flows
+  of each family were answered at the first try.
+
+- the fast path (section 3, "The packet path of a burst"): look-ahead and
+  bulk lookups, the NIC's verdict on the IPv4 header checksum, bulk
+  freeing of sent buffers, the cheaper clock. Unit tests: 6400 random
+  packets of every kind give the same frames and the same counters taken
+  one by one and in bursts of 32, in three configurations; guesses that
+  went stale or name another flow's entry are not used; each case of the
+  checksum rule; the clock against the division. Every other unit test and
+  the end-to-end test now run through the burst path as well. The gain is
+  measured by `build/bench` only. On the X710: the two-port live test was
+  repeated with it on 2026-12-12, every check passed at the speed of the
+  link as before (927 Mbit/s both ways), the card marked every IPv4 header
+  (`csum_sw` 0, `bad_csum` 0) and nothing was lost with the bulk freeing
+  (2.47 million packets, `tx_drop` 0, no buffer shortage). What is still
+  not measured is a gain in packets per second: the link is the limit
+  (item 1 below).
+
+- IPv4 fragments (section 4, "Fragments", with what was verified, on the
+  X710 too).
+
+- jumbo frames on the LAN (section 3, "Jumbo frames on the LAN", with what
+  was verified and what was not): `lan-mtu`, buffers that hold a whole
+  frame, fragmentation and the "too big" errors towards the 1500-byte WAN
+  link.
+
+On the X710, IPv6 has been through the loopback test of the steering
+(section 3) and through the router with live traffic between two private
+prefixes (two-port live test, item 1 below; no IPv6 from the Internet, see
+item 3). VLAN tags have only been through the loopback test: no live
+traffic through the router.
+
+Not built yet, in the order I would do them:
+
+1. **A load test above 1 Gbit/s, and a second machine.** Both X710 ports
+   have now carried real traffic together (2026-12-12,
+   `tests/live-two-port-test.sh`, twice, every check passed): the two
+   ports and the workstation's uplink on one 1 Gbit/s switch, a LAN host
+   and an outside host as two isolated macvlan interfaces on the uplink,
+   each in its own namespace, so every packet crosses the wire and both
+   ports. Through the router: 512 UDP flows from 16 LAN addresses, each
+   with its own public port; TCP with 16 streams at 925 Mbit/s in each
+   direction (IPv4) and 910 Mbit/s (IPv6), which is what the switch and
+   the USB uplink give; 200 MB from the Internet at 811 Mbit/s; a TCP and
+   a UDP port forward, the DMZ host, an `in deny` rule, hairpinning to a
+   forward; IPv6 between private prefixes with the firewall, one port
+   opened by a rule. `rss_mismatch` 0, no drop counter moved, the four
+   workers each handled between 21 % and 29 % of 2.4 million packets, and
+   hand-offs stayed at the hairpinned packets and a few ICMP replies.
+   What this does not show: more than 1 Gbit/s (needs hugepages and a
+   faster path than this switch), and hosts that are separate machines.
+   The first runs failed for reasons outside the router, worth knowing
+   before the next one: port 0's cable was in a switch port of another
+   VLAN (the switch, a Cisco SG300-10, announced port gi9 with native
+   VLAN 836 by CDP, against VLAN 1 for the uplink); the workstation's own
+   firewall drops inbound connections, hence the outside host in a
+   namespace; and a Python echo server loses most of a burst of 512
+   datagrams in its socket buffer, hence the paced sending.
+   Open points on port 1 (`0000:04:00.1`):
+   - On 2026-12-12 port 1 stopped initialising under DPDK (`Failed to
+     reset pf: -15`, the driver's `PF reset polling failed to complete`)
+     right after the first `hw-steer-test` run in double-VLAN mode, in
+     which port 1 itself had passed; port 0 went through the same run and
+     kept working. After a reboot of the machine the port initialises
+     again and passed the loopback test (untagged and VLAN 832) and the
+     live WAN test. The cause is not known and the double-VLAN run has not
+     been repeated: until it is understood, a run of the router with
+     stacked tags on the X710 may leave a port in that state until the
+     next reboot.
+   - In loopback, port 1 holds back some frames until later ones are sent
+     (seen with the IPv6 frames of the steering part and with every kind
+     of frame in the reception check, never with the IPv4 frames of the
+     steering part; with and without tags; whichever key the port has). The card's counters show every frame received, and every
+     frame that came back was on the predicted queue. `hw-steer-test`
+     counts the ones still held when a part ends as missing (8 of 4000 in
+     each IPv6 part on 2026-12-12) and prints FAIL for port 1; port 0
+     never does this.
+   - Port 0 (`0000:04:00.0`) receives damaged frames now and then
+     (`rx_crc_errors`, 0 to 8 per live test on 2026-12-12; port 1 none).
+     They are lost before the router sees them. In the three runs with
+     fragments, 4 of 8, 1 of 1 and 4 of 5 of them were the first fragment
+     of a datagram sent after a pause of 3 ms (counted from the fragments
+     left waiting for it), while more than a million frames of continuous
+     TCP on the same port gave at most one. A first frame after the line
+     was idle is what Energy Efficient Ethernet problems between a card
+     and a switch look like; not verified, and the cable has not been
+     changed either.
+   The `rx_length_errors` both ports count, about one every 2 s whatever
+   the traffic, are explained: they are the switch's spanning-tree frames
+   (802.3 frames with a length field of 39, padded to 60 bytes, one every
+   2 s, seen with a capture on the uplink). The card counts and drops them;
+   nothing is lost.
+   Then, with VLANs: the router itself on the card, a port in double-VLAN
+   mode that also receives single-tagged and untagged frames, and outer
+   type 0x8100 (section 3, "Not verified").
+2. **IPv4 fragments, what remains** (they are forwarded now: section 4,
+   "Fragments"). A ping to the router itself in fragments, which needs
+   reassembly; ICMP errors that arrive in fragments; rewriting the
+   identification so that two LAN hosts cannot collide at a remote.
+3. **IPv6, what remains.** A live IPv6 test needs a prefix routed to
+   the router, which the home network does not provide without prefix
+   delegation. Then: the prefix by DHCPv6 prefix delegation and the WAN
+   address by autoconfiguration (today both are static); extension headers,
+   fragments and other protocols (ESP) through the firewall; echo requests
+   from outside.
+4. **Several public addresses**, port parity, per-host session limits.
+5. **WAN address by DHCP or PPPoE**, a control socket (forwards and rules
+   are fixed at start today).
+6. A jumbo frame through the X710 itself (section 3: the setting is built
+   and the card accepts it, but no long frame has crossed it; it needs the
+   switch and a LAN host set to the same MTU). **Routing between the LAN
+   networks**, which are isolated from each other today: stateless
+   forwarding is easy, but rules that let one network open flows to
+   another and not the reverse need sessions, and the two directions of
+   such a flow arrive on the LAN port on two different workers. Priority
+   taken from DSCP.
+7. **A DMZ host with sessions**, which would remove the limit described in
+   section 4. It needs both directions of the DMZ host's traffic on one
+   worker, that is `inside(DMZ host, p)` equal to the owner of public port
+   `p` for every `p`. The two keys can probably be built for that: give the
+   port the same key window on both ports, and solve the LAN key's address
+   bits for the DMZ host's address. Not attempted: it changes keys that
+   were verified on the card. Forwards cannot be helped the same way, since
+   their two port numbers differ.
+8. Rules by interface or by time, logging of refused packets, rate limits.

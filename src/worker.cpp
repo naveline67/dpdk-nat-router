@@ -1,0 +1,1043 @@
+#include "worker.hpp"
+
+#include <rte_arp.h>
+#include <rte_ethdev.h>
+#include <rte_ip.h>
+#include <rte_prefetch.h>
+#include <rte_ring.h>
+
+namespace nr {
+
+namespace {
+constexpr unsigned ETH = sizeof(rte_ether_hdr);
+constexpr rte_be16_t BE_IPV4 = RTE_BE16(RTE_ETHER_TYPE_IPV4);
+constexpr rte_be16_t BE_ARP = RTE_BE16(RTE_ETHER_TYPE_ARP);
+constexpr rte_be16_t BE_IPV6 = RTE_BE16(RTE_ETHER_TYPE_IPV6);
+constexpr rte_be16_t BE_VLAN = RTE_BE16(RTE_ETHER_TYPE_VLAN);
+
+// Rewrites the source (dst == false) or destination address and port of a
+// packet and patches the checksums. avail is how many L4 bytes are present:
+// a packet quoted inside an ICMP error may stop before its checksum field.
+void rewrite(uint8_t* ip, uint8_t* l4, unsigned avail, Proto pr, bool dst, rte_be32_t nip, rte_be16_t nport) {
+    uint8_t* addr = ip + (dst ? IPH_DST : IPH_SRC);
+    rte_be32_t oip = ld32(addr);
+    csum_replace32(ip + IPH_CSUM, oip, nip);
+    put(addr, nip);
+    if (pr == P_ICMP) {  // echo: the identifier plays the role of the port
+        csum_replace16(l4 + ICMP_CSUM, ld16(l4 + ICMP_ID), nport);
+        put(l4 + ICMP_ID, nport);
+        return;
+    }
+    uint8_t* pp = l4 + (dst ? 2 : 0);
+    rte_be16_t oport = ld16(pp);
+    put(pp, nport);
+    unsigned co = pr == P_TCP ? TCP_CSUM : UDP_CSUM;
+    if (avail < co + 2) return;
+    if (pr == P_UDP && ld16(l4 + co) == 0) return;  // sender did not use a checksum
+    csum_replace32(l4 + co, oip, nip);
+    csum_replace16(l4 + co, oport, nport);
+    if (pr == P_UDP && ld16(l4 + co) == 0) put<uint16_t>(l4 + co, 0xffff);
+}
+
+// The IPv4 header checksum (RFC 1812, 5.2.2). A NIC that verifies it says so
+// in the buffer, and then nothing is computed here. Its word is taken only
+// when it is "good" and the NIC saw the same thing as the router: a plain
+// IPv4 packet, not a tunnel, where the flag would be about the inner header.
+// Everything else is computed: no verdict (TAP without the offload, a packet
+// the NIC could not parse), and "bad" as well, so that a NIC that is wrong
+// about a packet cannot make the router drop it.
+bool nic_says_good(const rte_mbuf* m) {
+    return (m->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD &&
+           RTE_ETH_IS_IPV4_HDR(m->packet_type) && !(m->packet_type & RTE_PTYPE_TUNNEL_MASK);
+}
+
+uint32_t flow_hash(const uint8_t* ip) {
+    uint32_t h = ld32(ip + IPH_SRC) * 0x9E3779B1u ^ ld32(ip + IPH_DST) * 0x85EBCA6Bu ^ ip[IPH_PROTO];
+    if (ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP)
+        h ^= ld32(ip + (ip[0] & 0xf) * 4) * 0xC2B2AE35u;
+    return h ^ (h >> 15);
+}
+
+uint32_t flow_hash6(const uint8_t* ip) {
+    uint32_t h = ip[V6_NH];
+    for (unsigned o = V6_SRC; o < V6_HDR; o += 4) h = (h ^ ld32(ip + o)) * 0x9E3779B1u;
+    if (ip[V6_NH] == IPPROTO_TCP || ip[V6_NH] == IPPROTO_UDP) h ^= ld32(ip + V6_HDR) * 0xC2B2AE35u;
+    return h ^ (h >> 15);
+}
+}  // namespace
+
+Worker::Worker(unsigned id_, Shared& sh, int socket)
+    : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), id(id_), sh_(sh) {}
+
+Worker::~Worker() {
+    for (unsigned i = 0; i < nwait_; i++) rte_pktmbuf_free(wait_[i].m);
+    for (unsigned i = 0; i < nfheld_; i++) rte_pktmbuf_free(fheld_[i].m);
+}
+
+// VLANs are handled at the two edges only: the tags are taken off a frame as
+// it comes in (Worker::untag) and written as it goes out (Shared::tag), so
+// everything between sees plain Ethernet frames. What travels with the frame
+// in between is the index of its LAN network, kept in m->vlan_tci: untag()
+// puts the network of arrival there, and whoever sends a frame to the LAN
+// puts the network of its next hop there.
+namespace {
+// Takes the first tag off; the caller checked that the frame is long enough.
+uint16_t pop_tag(rte_mbuf* m) {
+    auto* d = rte_pktmbuf_mtod(m, uint8_t*);
+    uint16_t tci = rte_be_to_cpu_16(ld16(d + 2 * RTE_ETHER_ADDR_LEN + 2));
+    std::memmove(d + sizeof(rte_vlan_hdr), d, 2 * RTE_ETHER_ADDR_LEN);
+    rte_pktmbuf_adj(m, sizeof(rte_vlan_hdr));
+    return tci;
+}
+bool push_tag(rte_mbuf* m, rte_be16_t type, uint16_t tci) {
+    auto* old = rte_pktmbuf_mtod(m, uint8_t*);
+    auto* d = reinterpret_cast<uint8_t*>(rte_pktmbuf_prepend(m, sizeof(rte_vlan_hdr)));
+    if (!d) return false;
+    std::memmove(d, old, 2 * RTE_ETHER_ADDR_LEN);
+    put(d + 2 * RTE_ETHER_ADDR_LEN, type);
+    put(d + 2 * RTE_ETHER_ADDR_LEN + 2, rte_cpu_to_be_16(tci));
+    return true;
+}
+}  // namespace
+
+uint16_t Shared::tag(Side side, rte_mbuf** pkts, uint16_t n) const {
+    if (!cfg.tagged(side)) return n;
+    const rte_be16_t outer_type = rte_cpu_to_be_16(cfg.outer_tpid);
+    uint16_t k = 0;
+    for (uint16_t i = 0; i < n; i++) {
+        rte_mbuf* m = pkts[i];
+        bool ok = side == WAN || m->vlan_tci < cfg.nlan;
+        if (ok) {
+            const Tag& t = cfg.net(side, m->vlan_tci).tag;
+            const uint16_t prio = static_cast<uint16_t>(t.prio << 13);
+            if (t.vid) ok = push_tag(m, BE_VLAN, prio | t.vid);
+            if (ok && t.outer) ok = push_tag(m, outer_type, prio | t.outer);
+        }
+        if (ok) pkts[k++] = m;
+        else rte_pktmbuf_free(m);
+    }
+    return k;
+}
+
+// Takes the tags off a received frame (one, or two stacked; the first may
+// already have been removed by the NIC) and finds the network of its side
+// that uses exactly these tags. Leaves the index of that network in
+// m->vlan_tci. False when there is none: the frame is not for this router.
+//   - a network without a VLAN takes untagged frames and priority-tagged
+//     ones (VLAN 0);
+//   - a single tag has EtherType 0x8100; of two tags the outer one has the
+//     configured outer type and the inner one 0x8100;
+//   - the priority bits of received tags are ignored.
+bool Worker::untag(rte_mbuf* m, Side side) const {
+    const Config& c = sh_.cfg;
+    const rte_be16_t outer_type = rte_cpu_to_be_16(c.outer_tpid);
+    uint16_t vid = 0, outer = 0;
+    unsigned n = 0;
+    rte_be16_t first = BE_VLAN;  // EtherType of the first tag
+    bool first_known = true;
+    if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {  // the NIC does not say which type it removed
+        vid = m->vlan_tci & 0xfff;
+        first_known = false;
+        n = 1;
+    }
+    for (; n < 2; n++) {
+        rte_be16_t type = rte_pktmbuf_mtod(m, rte_ether_hdr*)->ether_type;
+        if (type != BE_VLAN && (n || type != outer_type)) break;
+        if (rte_pktmbuf_data_len(m) < ETH + sizeof(rte_vlan_hdr)) return false;
+        uint16_t v = pop_tag(m) & 0xfff;
+        if (n == 0) { vid = v; first = type; }
+        else { outer = vid; vid = v; }
+    }
+    if (n == 2 ? (!outer || (first_known && first != outer_type)) : (n == 1 && first != BE_VLAN)) return false;
+    if (side == WAN) {
+        m->vlan_tci = 0;
+        return c.wan.tag.carries(vid, outer);
+    }
+    for (unsigned i = 0; i < c.nlan; i++)
+        if (c.lan[i].tag.carries(vid, outer)) {
+            m->vlan_tci = static_cast<uint16_t>(i);
+            return true;
+        }
+    return false;
+}
+
+bool Worker::parse(rte_mbuf* m, Pkt& p) const {
+    unsigned dl = rte_pktmbuf_data_len(m);
+    if (dl < ETH + 20) return false;
+    p.ip = rte_pktmbuf_mtod_offset(m, uint8_t*, ETH);
+    if ((p.ip[0] >> 4) != 4) return false;
+    unsigned ihl = (p.ip[0] & 0xf) * 4;
+    unsigned tot = rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN));
+    if (ihl < 20 || tot < ihl || ETH + tot > rte_pktmbuf_pkt_len(m)) return false;
+    unsigned have = RTE_MIN(tot, dl - ETH);
+    if (have < ihl) return false;
+    p.l4 = p.ip + ihl;
+    p.l4_len = have - ihl;
+    return true;
+}
+
+// Extracts the protocol and the steering key. For a packet quoted in an ICMP
+// error the key comes from the quoted headers, which describe the flow the
+// error is about.
+bool Worker::flow_of(const Pkt& p, Side side, Flow& f) const {
+    const uint8_t* l4 = p.l4;
+    f.err = false;
+    f.key_ip = ld32(p.ip + IPH_SRC);
+    switch (p.ip[IPH_PROTO]) {
+    case IPPROTO_TCP:
+        if (p.l4_len < 20) return false;
+        f.proto = P_TCP;
+        f.key_port = ld16(l4 + (side == LAN ? 0 : 2));
+        return true;
+    case IPPROTO_UDP:
+        if (p.l4_len < 8) return false;
+        f.proto = P_UDP;
+        f.key_port = ld16(l4 + (side == LAN ? 0 : 2));
+        return true;
+    case IPPROTO_ICMP: {
+        if (p.l4_len < 8) return false;
+        uint8_t type = l4[ICMP_TYPE];
+        if (type == (side == LAN ? 8 : 0)) {  // echo request out, echo reply in
+            f.proto = P_ICMP;
+            f.key_port = ld16(l4 + ICMP_ID);
+            return true;
+        }
+        if (type != 3 && type != 11 && type != 12) return false;
+        if (p.l4_len < 8 + 20) return false;
+        const uint8_t* in = l4 + 8;
+        unsigned iihl = (in[0] & 0xf) * 4;
+        if ((in[0] >> 4) != 4 || iihl < 20 || p.l4_len < 8 + iihl + 8) return false;
+        const uint8_t* il4 = in + iihl;
+        if (in[IPH_PROTO] == IPPROTO_TCP) f.proto = P_TCP;
+        else if (in[IPH_PROTO] == IPPROTO_UDP) f.proto = P_UDP;
+        else if (in[IPH_PROTO] == IPPROTO_ICMP && (il4[ICMP_TYPE] == 0 || il4[ICMP_TYPE] == 8)) f.proto = P_ICMP;
+        else return false;
+        f.err = true;
+        if (side == LAN) {  // quoted packet is one we delivered: its destination is the inside endpoint
+            f.key_ip = ld32(in + IPH_DST);
+            f.key_port = f.proto == P_ICMP ? ld16(il4 + ICMP_ID) : ld16(il4 + 2);
+        } else {            // quoted packet is one we sent: its source is the public endpoint
+            if (ld32(in + IPH_SRC) != sh_.cfg.nat_ip) return false;
+            f.key_port = f.proto == P_ICMP ? ld16(il4 + ICMP_ID) : ld16(il4);
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+void Worker::ingress(rte_mbuf* m, uint64_t now) {
+    now_ = now;
+    st.rx++;
+    Side side = m->port == sh_.cfg.port[WAN] ? WAN : LAN;
+    if (rte_pktmbuf_data_len(m) < ETH) return drop(m, st.bad_ip);
+    if (!untag(m, side)) return drop(m, st.wrong_vlan);
+    auto* eth = rte_pktmbuf_mtod(m, rte_ether_hdr*);
+    if (eth->ether_type == BE_ARP) return arp_in(m, side);
+    if (eth->ether_type == BE_IPV6 && sh_.cfg.v6) return ip6_in(m, side, true);
+    if (eth->ether_type != BE_IPV4) return drop(m, st.not_ip);
+    if (!rte_is_same_ether_addr(&eth->dst_addr, &sh_.mac[side])) return drop(m, st.not_for_us);
+    ip4_in(m, side, true);
+}
+
+// A burst is processed in two passes, so that the memory a packet needs is on
+// its way while other packets are looked at. The first pass (look_ahead)
+// reads the headers and asks the tables for the flows of all the packets at
+// once. The second is the packet path proper, one packet after the other,
+// which finds its lookups already answered.
+void Worker::burst(rte_mbuf** pk, unsigned n, uint64_t now) {
+    for (; n > BURST; pk += BURST, n -= BURST) burst(pk, BURST, now);
+    if (!n) return;
+    for (unsigned i = 0; i < n; i++) rte_prefetch0(rte_pktmbuf_mtod(pk[i], void*));
+    Hint hint[BURST];
+    look_ahead(pk, n, hint);
+    for (unsigned i = 0; i < n; i++) {
+        hint_ = &hint[i];
+        ingress(pk[i], now);
+    }
+    hint_ = &no_hint_;
+}
+
+// Finds, for the TCP and UDP packets of a burst, the table entries they will
+// need: IPv4 from the LAN, the mapping of the source and then the session;
+// IPv4 from the WAN, the session (the mapping is an array entry, fetched);
+// IPv6, the firewall session. Nothing is decided here and no packet is
+// changed: a frame this pass misreads only gets a guess that does not fit,
+// and the packet path makes its own lookup.
+void Worker::look_ahead(rte_mbuf** pk, unsigned n, Hint* hint) {
+    const Config& c = sh_.cfg;
+    const rte_be16_t outer_type = rte_cpu_to_be_16(c.outer_tpid);
+    const bool fw6_on = c.v6 && c.fw6;
+    MapKey mk[BURST];
+    SesKey sk[BURST];
+    Flow6Key k6[BURST];
+    const uint8_t* lan_ip[BURST];  // per mapping key: the IPv4 header, for the session key that follows
+    uint8_t mi[BURST], si[BURST], i6[BURST];  // per key: the frame it belongs to
+    unsigned nm = 0, ns = 0, n6 = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const rte_mbuf* m = pk[i];
+        const uint8_t* d = rte_pktmbuf_mtod(m, const uint8_t*);
+        unsigned dl = rte_pktmbuf_data_len(m), off = ETH;
+        if (dl < ETH) continue;
+        rte_be16_t type = ld16(d + 2 * RTE_ETHER_ADDR_LEN);
+        for (unsigned t = 0; t < 2 && (type == BE_VLAN || type == outer_type) && dl >= off + sizeof(rte_vlan_hdr); t++) {
+            type = ld16(d + off + 2);  // behind a tag the NIC left in the frame
+            off += sizeof(rte_vlan_hdr);
+        }
+        const Side side = m->port == c.port[WAN] ? WAN : LAN;
+        const uint8_t* ip = d + off;
+        if (type == BE_IPV4) {
+            if (dl < off + 20 + 4) continue;
+            unsigned ihl = (ip[0] & 0xf) * 4;
+            if ((ip[0] >> 4) != 4 || ihl < 20 || dl < off + ihl + 4 || (ld16(ip + IPH_FRAG) & RTE_BE16(0x3fff))) continue;
+            Proto pr;
+            if (ip[IPH_PROTO] == IPPROTO_TCP) pr = P_TCP;
+            else if (ip[IPH_PROTO] == IPPROTO_UDP) pr = P_UDP;
+            else continue;
+            const uint8_t* l4 = ip + ihl;
+            if (side == LAN) {
+                mk[nm] = MapKey{ld32(ip + IPH_SRC), ld16(l4), pr, 0};
+                lan_ip[nm] = ip;
+                mi[nm++] = static_cast<uint8_t>(i);
+            } else {
+                uint16_t pp = rte_be_to_cpu_16(ld16(l4 + 2));
+                nat.prefetch_mapping(pr, pp);
+                sk[ns] = SesKey{ld32(ip + IPH_SRC), ld16(l4), pp, pr, {0, 0, 0}};
+                si[ns++] = static_cast<uint8_t>(i);
+            }
+        } else if (type == BE_IPV6 && fw6_on) {
+            if (dl < off + V6_HDR + 4 || (ip[V6_NH] != IPPROTO_TCP && ip[V6_NH] != IPPROTO_UDP)) continue;
+            const uint8_t* l4 = ip + V6_HDR;
+            Flow6Key& k = k6[n6];
+            std::memset(&k, 0, sizeof k);
+            k.inside = ld6(ip + (side == LAN ? V6_SRC : V6_DST));
+            k.remote = ld6(ip + (side == LAN ? V6_DST : V6_SRC));
+            k.inside_port = ld16(l4 + (side == LAN ? 0 : 2));
+            k.remote_port = ld16(l4 + (side == LAN ? 2 : 0));
+            k.proto = ip[V6_NH] == IPPROTO_TCP ? P_TCP : P_UDP;
+            i6[n6++] = static_cast<uint8_t>(i);
+        }
+    }
+    if (nm) {
+        uint16_t pp[BURST];
+        nat.guess_out(mk, nm, pp);
+        for (unsigned j = 0; j < nm; j++) {
+            if (!pp[j]) continue;
+            hint[mi[j]].pp = pp[j];
+            const uint8_t* ip = lan_ip[j];
+            sk[ns] = SesKey{ld32(ip + IPH_DST), ld16(ip + (ip[0] & 0xf) * 4 + 2), pp[j], mk[j].proto, {0, 0, 0}};
+            si[ns++] = mi[j];
+        }
+    }
+    if (ns) {
+        const Session* s[BURST];
+        nat.guess_sessions(sk, ns, s);
+        for (unsigned j = 0; j < ns; j++) hint[si[j]].s = s[j];
+    }
+    if (n6) {
+        const Session6* s[BURST];
+        fw6.guess(k6, n6, s);
+        for (unsigned j = 0; j < n6; j++) hint[i6[j]].s6 = s[j];
+    }
+}
+
+void Worker::arp_in(rte_mbuf* m, Side side) {
+    st.arp_rx++;
+    const Config& c = sh_.cfg;
+    if (rte_pktmbuf_data_len(m) < ETH + sizeof(rte_arp_hdr)) return drop(m, st.bad_ip);
+    auto* eth = rte_pktmbuf_mtod(m, rte_ether_hdr*);
+    auto* arp = reinterpret_cast<rte_arp_hdr*>(eth + 1);
+    if (arp->arp_hardware != RTE_BE16(RTE_ARP_HRD_ETHER) || arp->arp_protocol != BE_IPV4 ||
+        arp->arp_hlen != RTE_ETHER_ADDR_LEN || arp->arp_plen != 4)
+        return drop(m, st.bad_ip);
+    rte_be32_t sip = ld32(&arp->arp_data.arp_sip), tip = ld32(&arp->arp_data.arp_tip);
+    const Net& net = net_of(m, side);
+    bool ours = tip == net.ip || (side == WAN && tip == c.nat_ip);
+    // Learn only from senders inside the subnet of the network the frame came
+    // in on, and create a new entry only when the frame was addressed to us
+    // (RFC 826).
+    if (sip && sip != net.ip && net.has(sip))
+        sh_.neigh.learn(side, sip, arp->arp_data.arp_sha, now_, ours);
+    if (arp->arp_opcode != RTE_BE16(RTE_ARP_OP_REQUEST) || !ours) return rte_pktmbuf_free(m);
+
+    arp->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
+    arp->arp_data.arp_tha = arp->arp_data.arp_sha;
+    put(&arp->arp_data.arp_tip, sip);
+    arp->arp_data.arp_sha = sh_.mac[side];
+    put(&arp->arp_data.arp_sip, tip);
+    eth->dst_addr = arp->arp_data.arp_tha;
+    eth->src_addr = sh_.mac[side];
+    tx(side, m);
+}
+
+void Worker::send_arp_req(Side side, rte_be32_t target) {
+    int net = side == LAN ? sh_.cfg.lan_of(target) : 0;
+    if (net < 0) return;
+    rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
+    if (!m) return;
+    m->vlan_tci = static_cast<uint16_t>(net);
+    auto* data = reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, 60));  // minimum Ethernet frame
+    if (!data) return rte_pktmbuf_free(m);
+    std::memset(data, 0, 60);
+    auto* eth = reinterpret_cast<rte_ether_hdr*>(data);
+    auto* arp = reinterpret_cast<rte_arp_hdr*>(eth + 1);
+    std::memset(&eth->dst_addr, 0xff, RTE_ETHER_ADDR_LEN);
+    eth->src_addr = sh_.mac[side];
+    eth->ether_type = BE_ARP;
+    arp->arp_hardware = RTE_BE16(RTE_ARP_HRD_ETHER);
+    arp->arp_protocol = BE_IPV4;
+    arp->arp_hlen = RTE_ETHER_ADDR_LEN;
+    arp->arp_plen = 4;
+    arp->arp_opcode = RTE_BE16(RTE_ARP_OP_REQUEST);
+    arp->arp_data.arp_sha = sh_.mac[side];
+    put(&arp->arp_data.arp_sip, sh_.cfg.net(side, net).ip);
+    put(&arp->arp_data.arp_tip, target);
+    st.arp_req_tx++;
+    tx(side, m);
+}
+
+void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
+    const Config& c = sh_.cfg;
+    Pkt p;
+    if (!parse(m, p)) return drop(m, st.bad_ip);
+    // A packet handed over or hairpinned has been through this already.
+    if (from_nic && unlikely(!nic_says_good(m))) {
+        st.csum_sw++;
+        if (!ip_hdr_csum_ok(p.ip)) return drop(m, st.bad_csum);
+    }
+    // More fragments to come, or not the first one: a fragment (frag_in).
+    const bool frag = ld16(p.ip + IPH_FRAG) & RTE_BE16(0x3fff);
+    rte_be32_t src = ld32(p.ip + IPH_SRC), dst = ld32(p.ip + IPH_DST);
+    bool icmp = p.ip[IPH_PROTO] == IPPROTO_ICMP;
+    // The router reassembles nothing: a ping to itself that comes in fragments gets no answer.
+    bool echo_req = icmp && !frag && p.l4_len >= 8 && p.l4[ICMP_TYPE] == 8;
+
+    if (side == LAN) {
+        // The source must belong to the network (the VLAN) the frame came in on.
+        const Net& net = net_of(m, LAN);
+        if (!net.has(src) || src == net.ip) return drop(m, st.spoof);
+        if (c.lan_ip(dst) || dst == c.wan.ip || dst == c.nat_ip) {
+            if (echo_req) return local_echo(m, p, side);
+            // TCP/UDP to the public address is hairpinned; nothing else is served.
+            if (dst != c.nat_ip || icmp) return drop(m, st.not_for_us);
+        } else if (c.in_subnet(LAN, dst) || (rte_be_to_cpu_32(dst) >> 28) >= 14) {
+            // Also what one LAN network sends to another: they are not routed to each other.
+            return drop(m, st.not_for_us);
+        }
+    } else {
+        if (dst == c.wan.ip && echo_req) {  // a ping to the router: the rules may refuse it
+            if (!fw_pass(FW_IN, P_ICMP, src, 0, dst, 0)) return rte_pktmbuf_free(m);
+            return local_echo(m, p, side);
+        }
+        if (dst != c.nat_ip) return drop(m, st.not_for_us);
+    }
+    if (unlikely(frag)) return frag_in(m, p, side, from_nic);
+    route4(m, p, side, from_nic);
+}
+
+// A packet that is to be translated and forwarded: finds its flow and the
+// worker that owns it, and translates it there.
+void Worker::route4(rte_mbuf* m, const Pkt& p, Side side, bool from_nic) {
+    Flow f;
+    if (!flow_of(p, side, f)) return drop(m, st.unsupported);
+    // ICMP has no ports for the NIC to hash: on the LAN side the owner is the
+    // queue the NIC picks from the addresses alone, so no hand-off is needed.
+    unsigned owner = side == LAN ? sh_.steer.inside(f.key_ip, f.proto == P_ICMP ? 0 : f.key_port)
+                                 : sh_.steer.pub[rte_be_to_cpu_16(f.key_port)];
+    if (unlikely(first_frag_)) {
+        // The first fragment of a datagram. An ICMP error in fragments is not
+        // followed. The NIC hashed it as a fragment (frag_in), not by its
+        // ports, so the check below does not apply; and this worker now
+        // knows where the fragments that follow have to go.
+        if (f.err) return drop(m, st.unsupported);
+        frags_.first(*first_frag_, now_).owner = static_cast<uint8_t>(owner);
+    } else if (from_nic && !f.err && f.proto != P_ICMP && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
+               sh_.steer.queue_of(side, m->hash.rss) != owner) {
+        st.rss_mismatch++;
+    }
+    if (owner != id) return pass(owner, m, side, from_nic);
+    if (p.ip[IPH_TTL] <= 1) {
+        if (side == LAN) icmp_reply(m, p, side, 11, 0, 0);  // Time Exceeded: what makes the router show up in a traceroute
+        return drop(m, st.ttl);
+    }
+    if (f.err) icmp_err(m, p, f, side);
+    else if (side == LAN) nat_out(m, p, f);
+    else nat_in(m, p, f);
+}
+
+void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
+    const Config& c = sh_.cfg;
+    rte_be32_t inside_ip = f.key_ip, dst = ld32(p.ip + IPH_DST);
+    // With jumbo frames on the LAN, a packet may be longer than the WAN link
+    // takes. One whose sender forbids fragmenting is refused here, before it
+    // creates any state and while it can still be quoted as it was sent
+    // (RFC 1191); so is one that cannot be cut by copying its 20-byte header.
+    // Any other is translated first and then sent as fragments. A hairpinned
+    // packet stays on the LAN and is left alone.
+    const bool big = unlikely(rte_pktmbuf_pkt_len(m) > ETH + WAN_MTU) && dst != c.nat_ip &&
+                     !fits_wan(m, rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN)));
+    if (big && ((ld16(p.ip + IPH_FRAG) & RTE_BE16(0x4000)) || p.l4 - p.ip != 20 || m->nb_segs != 1)) {
+        if (ld16(p.ip + IPH_FRAG) & RTE_BE16(0x4000)) icmp_reply(m, p, LAN, 3, 4, WAN_MTU);  // fragmentation needed
+        return drop(m, st.too_big);
+    }
+    rte_be16_t rport = f.proto == P_ICMP ? 0 : ld16(p.l4 + 2);
+    uint16_t pp = 0;
+    StaticNat::Kind fixed = c.snat.active() ? c.snat.out(f.proto, inside_ip, rte_be_to_cpu_16(f.key_port), pp)
+                                            : StaticNat::NONE;
+    if (fixed == StaticNat::CLASH) return drop(m, st.filtered);
+    if (fixed != StaticNat::NONE) {
+        // The endpoint of a forward, or the DMZ host: its public port is
+        // fixed, so there is no session and the rules judge every packet.
+        if (!fw_pass(FW_OUT, f.proto, inside_ip, f.key_port, dst, rport)) return rte_pktmbuf_free(m);
+        count_static(fixed);
+    } else {
+        pp = nat.find_out(f.proto, inside_ip, f.key_port, hint_->pp);
+        Session* s = pp ? nat.session(f.proto, pp, dst, rport, false, now_, hint_->s) : nullptr;
+        if (!s) {  // a new flow: the rules decide, then it gets its state
+            if (!fw_pass(FW_OUT, f.proto, inside_ip, f.key_port, dst, rport)) return rte_pktmbuf_free(m);
+            if (!pp && !(pp = nat.map_out(f.proto, inside_ip, f.key_port))) return drop(m, st.no_port);
+            s = nat.session(f.proto, pp, dst, rport, true, now_);
+            if (!s) {
+                nat.drop_if_idle(f.proto, pp);
+                return drop(m, st.no_session);
+            }
+        }
+        nat.touch(*s, true, f.proto == P_TCP ? p.l4[TCP_FLAGS] : 0, now_);
+    }
+    if (unlikely(first_frag_)) frag_translated(c.nat_ip);
+    rewrite(p.ip, p.l4, p.l4_len, f.proto, false, c.nat_ip, rte_cpu_to_be_16(pp));
+    ip_dec_ttl(p.ip);
+    if (dst == c.nat_ip) {  // hairpin: continue as if it had arrived from outside
+        st.hairpin++;
+        m->port = c.port[WAN];
+        return ip4_in(m, WAN);
+    }
+    rte_be32_t hop = c.in_subnet(WAN, dst) ? dst : c.wan_gw;
+    if (unlikely(big)) return fragment_out(m, p, hop, inside_ip);
+    emit(m, WAN, hop, inside_ip);
+}
+
+// True when the IP packet in a frame that is longer than the WAN link takes
+// does fit: the frame is long only by bytes after the packet, which are cut
+// off here.
+bool Worker::fits_wan(rte_mbuf* m, unsigned ip_len) {
+    return ip_len <= WAN_MTU && rte_pktmbuf_trim(m, static_cast<uint16_t>(rte_pktmbuf_pkt_len(m) - ETH - ip_len)) == 0;
+}
+
+// Sends a translated packet to the WAN, as fragments when it is longer than
+// the link takes and may be cut.
+void Worker::wan_out(rte_mbuf* m, const Pkt& p, rte_be32_t next_hop, rte_be32_t inside_ip) {
+    if (unlikely(rte_pktmbuf_pkt_len(m) > ETH + WAN_MTU) && !fits_wan(m, rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN)))) {
+        if ((ld16(p.ip + IPH_FRAG) & RTE_BE16(0x4000)) || p.l4 - p.ip != 20 || m->nb_segs != 1) return drop(m, st.too_big);
+        return fragment_out(m, p, next_hop, inside_ip);
+    }
+    emit(m, WAN, next_hop, inside_ip);
+}
+
+// Sends a translated packet that is longer than the WAN link takes as
+// fragments (RFC 791): as many 1500-byte packets as needed and a last, shorter
+// one. Each is a buffer of its own, filled by copy, so the rule of one frame
+// in one unshared buffer holds for them too. The identification is the
+// sender's. A packet that is itself a fragment (of a datagram a jumbo LAN
+// host cut at its own MTU) is cut further: its pieces continue at its offset,
+// and the last one says "more fragments" when it did. The caller checked:
+// one segment, a header without options.
+void Worker::fragment_out(rte_mbuf* m, const Pkt& p, rte_be32_t next_hop, rte_be32_t inside_ip) {
+    const unsigned payload = rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN)) - 20, step = (WAN_MTU - 20) & ~7u;
+    const unsigned was = rte_be_to_cpu_16(ld16(p.ip + IPH_FRAG)), base = was & 0x1fff, more = was & 0x2000;
+    st.frag_out++;
+    for (unsigned off = 0; off < payload; off += step) {
+        const unsigned len = RTE_MIN(step, payload - off), frame = RTE_MAX(ETH + 20 + len, 60u);
+        rte_mbuf* f = rte_pktmbuf_alloc(sh_.pool);
+        auto* d = f ? reinterpret_cast<uint8_t*>(rte_pktmbuf_append(f, static_cast<uint16_t>(frame))) : nullptr;
+        if (!d) {  // the fragments already sent are of no use to the receiver without this one
+            rte_pktmbuf_free(f);
+            st.tx_drop++;
+            break;
+        }
+        std::memcpy(d, rte_pktmbuf_mtod(m, const uint8_t*), ETH + 20);
+        uint8_t* ip = d + ETH;
+        put<uint16_t>(ip + IPH_TOTLEN, rte_cpu_to_be_16(static_cast<uint16_t>(20 + len)));
+        put<uint16_t>(ip + IPH_FRAG,
+                      rte_cpu_to_be_16(static_cast<uint16_t>((base + (off >> 3)) | (off + len < payload ? 0x2000 : more))));
+        put<uint16_t>(ip + IPH_CSUM, 0);
+        put<uint16_t>(ip + IPH_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ip, 20)));
+        std::memcpy(ip + 20, p.ip + 20 + off, len);
+        std::memset(ip + 20 + len, 0, frame - (ETH + 20 + len));  // a last fragment may be shorter than the smallest frame
+        f->port = m->port;
+        emit(f, WAN, next_hop, inside_ip);
+    }
+    rte_pktmbuf_free(m);
+}
+
+// A fragment that passed the address checks of ip4_in (frag.hpp).
+//
+// The NIC cannot steer fragments to the owner of their flow: only the first
+// one has the ports, and the X710 hashes every fragment, the first included,
+// by its addresses alone. So all the fragments of a datagram arrive on one
+// worker, the one the NIC picks for a packet without ports: the same as for
+// ICMP on the LAN port, and the queue of the public address on the WAN port.
+// `rss_mismatch` counts a fragment the NIC put anywhere else.
+//
+// The first fragment is an ordinary packet from there on (route4): handed
+// to its owner when that is another worker, translated, forwarded. The later
+// ones follow it (frag_later). Fragments of TCP, UDP and echo are followed;
+// the first fragment of anything else is refused by route4.
+void Worker::frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic) {
+    const FragKey k{ld32(p.ip + IPH_SRC), ld32(p.ip + IPH_DST), ld16(p.ip + 4), p.ip[IPH_PROTO], static_cast<uint8_t>(side)};
+    if (from_nic) {
+        // With the hash, the queue the model derives from it; without one, on
+        // a port that steers, the queue the fragment was in fact found on.
+        const unsigned want = side == LAN ? sh_.steer.inside(k.src, 0) : sh_.steer.pub[0];
+        if ((m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) ? sh_.steer.queue_of(side, m->hash.rss) != want
+                                                   : sh_.steer.nic[side] && id != want)
+            st.rss_mismatch++;
+    }
+    if (ld16(p.ip + IPH_FRAG) & RTE_BE16(0x1fff)) return frag_later(m, p, k, side, from_nic);
+    first_frag_ = &k;
+    route4(m, p, side, from_nic);  // a hairpinned one comes through here a second time, from within
+    first_frag_ = nullptr;
+    if (unlikely(nfheld_)) frag_release(k);  // the fragments that came before it go right behind it
+}
+
+void Worker::frag_translated(rte_be32_t addr) {
+    FragEntry* e = frags_.find(*first_frag_, now_);
+    if (!e) return;
+    e->addr = addr;
+    e->translated = true;
+    st.frag_fwd++;
+}
+
+// A fragment other than the first. It has no ports and no checksum of its
+// own beyond the IP header's: the checksum of the datagram is in the first
+// fragment and was corrected there for the whole translation. So all it
+// needs is the new address.
+//   - This worker translated the first fragment: same address, same way out.
+//   - Another worker owns the datagram: handed to it.
+//   - The first fragment has not come yet (possible only where the NIC
+//     delivers, not for a fragment handed over): held for it.
+//   - The first fragment was refused here, or came too long ago: dropped.
+void Worker::frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, bool from_nic) {
+    const Config& c = sh_.cfg;
+    FragEntry* e = frags_.find(k, now_);
+    if (e && e->translated) {
+        if (p.ip[IPH_TTL] <= 1) return drop(m, st.ttl);
+        st.frag_fwd++;
+        const rte_be32_t to = e->addr;  // e is not used past this point: the calls below may reuse its place
+        csum_replace32(p.ip + IPH_CSUM, side == LAN ? k.src : k.dst, to);
+        put(p.ip + (side == LAN ? IPH_SRC : IPH_DST), to);
+        ip_dec_ttl(p.ip);
+        if (side == WAN) return emit(m, LAN, to, to);
+        if (k.dst == c.nat_ip) {  // hairpin, as nat_out does
+            st.hairpin++;
+            m->port = c.port[WAN];
+            return ip4_in(m, WAN);
+        }
+        return wan_out(m, p, c.in_subnet(WAN, k.dst) ? k.dst : c.wan_gw, k.src);
+    }
+    if (e && e->owner != id) return pass(e->owner, m, side, from_nic);
+    if (e || !from_nic || nfheld_ == FRAG_HOLD) return drop(m, st.frag);
+    if (!nfheld_) fheld_next_ = now_ + 100;
+    fheld_[nfheld_++] = HeldFrag{m, k, now_};
+    st.frag_wait++;
+}
+
+// The first fragment of a datagram has been dealt with: the fragments of it
+// that were held go the same way now, in the order they came.
+void Worker::frag_release(const FragKey& k) {
+    rte_mbuf* go[FRAG_HOLD];
+    unsigned n = 0, keep = 0;
+    for (unsigned i = 0; i < nfheld_; i++) {
+        if (fheld_[i].k == k) go[n++] = fheld_[i].m;
+        else fheld_[keep++] = fheld_[i];
+    }
+    nfheld_ = keep;
+    for (unsigned i = 0; i < n; i++) {
+        Pkt p;
+        if (!parse(go[i], p)) drop(go[i], st.bad_ip);
+        else frag_later(go[i], p, k, static_cast<Side>(k.side), false);
+    }
+}
+
+void Worker::frag_expire(uint64_t now) {
+    if (!nfheld_ || now < fheld_next_) return;
+    fheld_next_ = now + 100;
+    unsigned keep = 0;
+    for (unsigned i = 0; i < nfheld_; i++) {
+        if (now - fheld_[i].since >= FRAG_HOLD_MS) drop(fheld_[i].m, st.frag);
+        else fheld_[keep++] = fheld_[i];
+    }
+    nfheld_ = keep;
+}
+
+// Inbound, in this order: a session of a dynamic mapping; a new session on a
+// mapping when filtering is endpoint-independent; a port forward; the DMZ
+// host. Forwarded ports are never in a pool, so the first two and the third
+// cannot both apply.
+void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
+    const Config& c = sh_.cfg;
+    uint16_t pp = rte_be_to_cpu_16(f.key_port);
+    rte_be32_t rip = ld32(p.ip + IPH_SRC);
+    rte_be16_t rport = f.proto == P_ICMP ? 0 : ld16(p.l4);
+    const Mapping* map = nat.mapping(f.proto, pp);
+    if (map) {
+        Session* s = nat.session(f.proto, pp, rip, rport, false, now_, hint_->s);
+        if (!s && c.eif) {  // a new flow from outside: the rules decide
+            if (!fw_pass(FW_IN, f.proto, rip, rport, map->inside_ip, map->inside_port)) return rte_pktmbuf_free(m);
+            if (!(s = nat.session(f.proto, pp, rip, rport, true, now_))) return drop(m, st.filtered);
+        }
+        if (s) {
+            nat.touch(*s, false, f.proto == P_TCP ? p.l4[TCP_FLAGS] : 0, now_);
+            rte_be32_t inside_ip = map->inside_ip;
+            if (unlikely(first_frag_)) frag_translated(inside_ip);
+            rewrite(p.ip, p.l4, p.l4_len, f.proto, true, inside_ip, map->inside_port);
+            ip_dec_ttl(p.ip);
+            return emit(m, LAN, inside_ip, inside_ip);
+        }
+    }
+    rte_be32_t host;
+    uint16_t port;
+    StaticNat::Kind fixed = c.snat.active() ? c.snat.in(f.proto, pp, host, port) : StaticNat::NONE;
+    if (fixed == StaticNat::NONE || fixed == StaticNat::CLASH) return drop(m, map || fixed ? st.filtered : st.no_mapping);
+    if (!fw_pass(FW_IN, f.proto, rip, rport, host, rte_cpu_to_be_16(port))) return rte_pktmbuf_free(m);
+    count_static(fixed);
+    if (unlikely(first_frag_)) frag_translated(host);
+    rewrite(p.ip, p.l4, p.l4_len, f.proto, true, host, rte_cpu_to_be_16(port));
+    ip_dec_ttl(p.ip);
+    emit(m, LAN, host, host);
+}
+
+// Translates an ICMP error: the outer header and the quoted packet inside it.
+// Errors never create state and never refresh timers. One about a dynamic
+// mapping is accepted only when it refers to an existing session. A forward
+// and the DMZ host have no sessions: an error about one of their flows is
+// accepted when the rules would accept a packet of that flow coming the same
+// way as the error.
+void Worker::icmp_err(rte_mbuf* m, const Pkt& p, const Flow& f, Side side) {
+    const Config& c = sh_.cfg;
+    unsigned tot = rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN));
+    unsigned icmp_len = tot - static_cast<unsigned>(p.l4 - p.ip);
+    if (icmp_len > p.l4_len) return drop(m, st.unsupported);  // not in one segment
+    uint8_t* in = p.l4 + 8;
+    uint8_t* il4 = in + (in[0] & 0xf) * 4;
+    unsigned avail = p.l4_len - static_cast<unsigned>(il4 - p.l4);
+    // The quoted packet travelled the other way: on the WAN side we sent it
+    // (public source, remote destination), on the LAN side we delivered it.
+    rte_be32_t rip = ld32(in + (side == WAN ? IPH_DST : IPH_SRC));
+    rte_be16_t rport = f.proto == P_ICMP ? 0 : ld16(il4 + (side == WAN ? 2 : 0));
+    StaticNat::Kind fixed = StaticNat::NONE;
+
+    if (side == WAN) {
+        uint16_t pp = rte_be_to_cpu_16(f.key_port);
+        const Mapping* map = nat.mapping(f.proto, pp);
+        rte_be32_t inside_ip;
+        rte_be16_t inside_port;
+        if (map && nat.session(f.proto, pp, rip, rport, false, now_)) {
+            inside_ip = map->inside_ip;
+            inside_port = map->inside_port;
+        } else {
+            uint16_t port;
+            if (c.snat.active()) fixed = c.snat.in(f.proto, pp, inside_ip, port);
+            if (fixed == StaticNat::NONE || fixed == StaticNat::CLASH)
+                return drop(m, map || fixed ? st.filtered : st.no_mapping);
+            inside_port = rte_cpu_to_be_16(port);
+            if (!fw_pass(FW_IN, f.proto, rip, rport, inside_ip, inside_port)) return rte_pktmbuf_free(m);
+            count_static(fixed);
+        }
+        rewrite(in, il4, avail, f.proto, false, inside_ip, inside_port);
+        csum_replace32(p.ip + IPH_CSUM, ld32(p.ip + IPH_DST), inside_ip);
+        put(p.ip + IPH_DST, inside_ip);
+        ip_dec_ttl(p.ip);
+        put<uint16_t>(p.l4 + ICMP_CSUM, 0);
+        put<uint16_t>(p.l4 + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(p.l4, icmp_len)));
+        st.icmp_err++;
+        return emit(m, LAN, inside_ip, inside_ip);
+    }
+    uint16_t pp = 0;
+    if (c.snat.active()) fixed = c.snat.out(f.proto, f.key_ip, rte_be_to_cpu_16(f.key_port), pp);
+    if (fixed == StaticNat::CLASH) return drop(m, st.filtered);
+    if (fixed != StaticNat::NONE) {
+        if (!fw_pass(FW_OUT, f.proto, f.key_ip, f.key_port, rip, rport)) return rte_pktmbuf_free(m);
+        count_static(fixed);
+    } else {
+        pp = nat.find_out(f.proto, f.key_ip, f.key_port);
+        if (!pp) return drop(m, st.no_mapping);
+        if (!nat.session(f.proto, pp, rip, rport, false, now_)) return drop(m, st.filtered);
+    }
+    rewrite(in, il4, avail, f.proto, true, c.nat_ip, rte_cpu_to_be_16(pp));
+    csum_replace32(p.ip + IPH_CSUM, ld32(p.ip + IPH_SRC), c.nat_ip);
+    put(p.ip + IPH_SRC, c.nat_ip);
+    ip_dec_ttl(p.ip);
+    put<uint16_t>(p.l4 + ICMP_CSUM, 0);
+    put<uint16_t>(p.l4 + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(p.l4, icmp_len)));
+    st.icmp_err++;
+    rte_be32_t dst = ld32(p.ip + IPH_DST);
+    emit(m, WAN, c.in_subnet(WAN, dst) ? dst : c.wan_gw, f.key_ip);
+}
+
+// Answers a ping addressed to the router itself, in place.
+void Worker::local_echo(rte_mbuf* m, const Pkt& p, Side side) {
+    uint16_t o = ld16(p.l4);
+    p.l4[ICMP_TYPE] = 0;
+    csum_replace16(p.l4 + ICMP_CSUM, o, ld16(p.l4));
+    rte_be32_t src = ld32(p.ip + IPH_SRC), dst = ld32(p.ip + IPH_DST);
+    put(p.ip + IPH_SRC, dst);
+    put(p.ip + IPH_DST, src);
+    o = ld16(p.ip + IPH_TTL);
+    p.ip[IPH_TTL] = 64;
+    csum_replace16(p.ip + IPH_CSUM, o, ld16(p.ip + IPH_TTL));
+    auto* eth = rte_pktmbuf_mtod(m, rte_ether_hdr*);
+    eth->dst_addr = eth->src_addr;
+    eth->src_addr = sh_.mac[side];
+    st.local_echo++;
+    tx(side, m);
+}
+
+// The ICMP errors the router sends of its own are limited to 100 per second
+// per worker, IPv4 and IPv6 together.
+bool Worker::icmp_allowed() {
+    if (now_ - te_window_ >= 1000) { te_window_ = now_; te_count_ = 0; }
+    return te_count_++ < 100;
+}
+
+// An ICMP error about a packet, back to its sender, with the header of the
+// packet and the first 8 bytes behind it: Time Exceeded (type 11), or
+// "fragmentation needed" (type 3 code 4) with the MTU of the link the packet
+// did not fit.
+void Worker::icmp_reply(rte_mbuf* orig, const Pkt& p, Side side, uint8_t type, uint8_t code, uint16_t mtu) {
+    if (!icmp_allowed()) return;
+    unsigned quote = static_cast<unsigned>(p.l4 - p.ip) + RTE_MIN(p.l4_len, 8u);
+    unsigned len = ETH + 20 + 8 + quote;
+    rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
+    if (!m) return;
+    m->vlan_tci = orig->vlan_tci;  // back on the network it came from
+    auto* d = reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, static_cast<uint16_t>(RTE_MAX(len, 60u))));
+    if (!d) return rte_pktmbuf_free(m);
+    std::memset(d, 0, RTE_MAX(len, 60u));
+    auto* eth = reinterpret_cast<rte_ether_hdr*>(d);
+    eth->dst_addr = rte_pktmbuf_mtod(orig, rte_ether_hdr*)->src_addr;
+    eth->src_addr = sh_.mac[side];
+    eth->ether_type = BE_IPV4;
+    uint8_t* ip = d + ETH;
+    ip[0] = 0x45;
+    put<uint16_t>(ip + IPH_TOTLEN, rte_cpu_to_be_16(static_cast<uint16_t>(20 + 8 + quote)));
+    ip[IPH_TTL] = 64;
+    ip[IPH_PROTO] = IPPROTO_ICMP;
+    put(ip + IPH_SRC, net_of(orig, side).ip);
+    put(ip + IPH_DST, ld32(p.ip + IPH_SRC));
+    put<uint16_t>(ip + IPH_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ip, 20)));
+    uint8_t* ic = ip + 20;
+    ic[ICMP_TYPE] = type;
+    ic[1] = code;
+    put<uint16_t>(ic + 6, rte_cpu_to_be_16(mtu));
+    std::memcpy(ic + 8, p.ip, quote);
+    put<uint16_t>(ic + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ic, 8 + quote)));
+    tx(side, m);
+}
+
+// Last step for a forwarded packet: resolve the next hop, write the Ethernet
+// header, then either transmit or pass to the shaper. A packet whose next hop
+// is not resolved yet is held (hold) and sent when the answer comes.
+void Worker::emit(rte_mbuf* m, Side side, rte_be32_t next_hop, rte_be32_t inside_ip) {
+    if (side == LAN) {  // the LAN network of the next hop decides the tag
+        int net = sh_.cfg.lan_of(next_hop);
+        if (net < 0) return drop(m, st.not_for_us);
+        m->vlan_tci = static_cast<uint16_t>(net);
+    } else if (unlikely(rte_pktmbuf_pkt_len(m) > ETH + WAN_MTU)) {
+        // Nothing longer than the WAN link takes is ever given to the WAN
+        // port. What nat_out did not see: a long ICMP error from a LAN host.
+        return drop(m, st.too_big);
+    }
+    bool shape = sh_.shape[id][side] && (!sh_.cfg.shape_host || sh_.cfg.shape_host == inside_ip);
+    rte_ether_addr mac;
+    bool want_req;
+    bool ok = sh_.neigh.lookup(side, next_hop, mac, now_, want_req);
+    if (want_req) send_arp_req(side, next_hop);
+    if (!ok) {
+        In6 hop{};
+        put(hop.b, next_hop);
+        return hold(m, side, hop, false, shape);
+    }
+    // The packets that waited for this neighbour leave before this one.
+    if (nwait_ && sh_.neigh_version() != wait_seen_) release_waiting();
+    finish(m, side, mac, false, shape);
+}
+
+// Writes the Ethernet addresses of a forwarded packet and sends it, through
+// the shaper when its direction is shaped.
+void Worker::finish(rte_mbuf* m, Side side, const rte_ether_addr& mac, bool v6, bool shape) {
+    auto* eth = rte_pktmbuf_mtod(m, rte_ether_hdr*);
+    eth->dst_addr = mac;
+    eth->src_addr = sh_.mac[side];
+    if (!shape) return tx(side, m);
+    const auto* ip = reinterpret_cast<const uint8_t*>(eth + 1);
+    m->hash.usr = v6 ? flow_hash6(ip) : flow_hash(ip);
+    Buf& b = shb_[side];
+    b.p[b.n++] = m;
+    if (b.n == RTE_DIM(b.p)) flush_shape(side);
+}
+
+// Keeps a packet whose next hop has no usable neighbour entry; the request
+// for it has just been sent. The packets stay with the worker that owns their
+// flow, which sends them itself: nothing crosses to another core. When there
+// is no room, in all or for that neighbour, the new packet is the one
+// dropped, so the first packets of an exchange are the ones kept and a
+// stream to an address that never answers cannot take the place of others.
+void Worker::hold(rte_mbuf* m, Side side, const In6& hop, bool v6, bool shape) {
+    unsigned same = 0;
+    for (unsigned i = 0; i < nwait_ && same < WAIT_PER_HOP; i++)
+        same += wait_[i].v6 == v6 && wait_[i].side == side && wait_[i].hop == hop;
+    if (nwait_ == WAIT_SLOTS || same == WAIT_PER_HOP) return drop(m, st.neigh_miss);
+    // wait_seen_ is left as it is: it is older than the lookup that just
+    // failed, so an answer that arrives from now on cannot be missed.
+    if (!nwait_) wait_next_ = now_ + WAIT_CHECK_MS;
+    wait_[nwait_++] = Wait{m, now_, hop, side, v6, shape};
+    st.neigh_wait++;
+}
+
+// Looks up the neighbour of every held packet again: those whose neighbour
+// has answered are sent, in the order they came; those held for WAIT_MS are
+// dropped. The lookup is also what repeats the request, once per second.
+void Worker::release_waiting() {
+    wait_seen_ = sh_.neigh_version();  // read before the lookups: an answer that comes during them is seen next time
+    wait_next_ = now_ + WAIT_CHECK_MS;
+    unsigned keep = 0;
+    for (unsigned i = 0; i < nwait_; i++) {
+        const Wait w = wait_[i];
+        rte_ether_addr mac;
+        bool want_req, ok;
+        if (w.v6) {
+            ok = sh_.neigh6.lookup(w.side, w.hop, mac, now_, want_req);
+            if (want_req) send_ns(w.side, w.hop);
+        } else {
+            ok = sh_.neigh.lookup(w.side, ld32(w.hop.b), mac, now_, want_req);
+            if (want_req) send_arp_req(w.side, ld32(w.hop.b));
+        }
+        if (ok) finish(w.m, w.side, mac, w.v6, w.shape);
+        else if (now_ - w.since >= WAIT_MS) drop(w.m, st.neigh_miss);
+        else wait_[keep++] = w;
+    }
+    nwait_ = keep;
+}
+
+// Called once per loop. Costs one comparison while nothing is held; while
+// something is, the tables are read again only when one of them has learnt
+// an address or WAIT_CHECK_MS have passed.
+void Worker::retry_waiting(uint64_t now) {
+    if (!nwait_ || (now < wait_next_ && sh_.neigh_version() == wait_seen_)) return;
+    now_ = now;
+    release_waiting();
+}
+
+void Worker::pass(unsigned owner, rte_mbuf* m, Side side, bool from_nic) {
+    st.handoff++;
+    if (side == WAN && from_nic) st.handoff_wan++;
+    Buf& b = hob_[owner];
+    b.p[b.n++] = m;
+    if (b.n == RTE_DIM(b.p)) flush_handoff(owner);
+}
+
+void Worker::tx(Side side, rte_mbuf* m) {
+    Buf& b = txb_[side];
+    b.p[b.n++] = m;
+    if (b.n == RTE_DIM(b.p)) flush_tx(side);
+}
+
+void Worker::flush_tx(Side side) {
+    Buf& b = txb_[side];
+    if (!b.n) return;
+    uint16_t n = sh_.tag(side, b.p, static_cast<uint16_t>(b.n));
+    uint16_t sent = sh_.tx(sh_.tx_ctx, sh_.cfg.port[side], static_cast<uint16_t>(id), b.p, n);
+    st.tx += sent;
+    st.tx_drop += b.n - sent;
+    if (sent < n) rte_pktmbuf_free_bulk(b.p + sent, n - sent);
+    b.n = 0;
+}
+
+// The worker never waits for the shaper or for another worker: what does not
+// fit in the ring is dropped, so one slow consumer cannot stall RX.
+void Worker::flush_shape(Side side) {
+    Buf& b = shb_[side];
+    if (!b.n) return;
+    // Tagged here, not after the shaper: the shaper then measures the frame as it is sent.
+    unsigned n = sh_.tag(side, b.p, static_cast<uint16_t>(b.n));
+    unsigned q = rte_ring_sp_enqueue_burst(sh_.shape[id][side], reinterpret_cast<void**>(b.p), n, nullptr);
+    st.shaped += q;
+    st.shape_drop += b.n - q;
+    if (q < n) rte_pktmbuf_free_bulk(b.p + q, n - q);
+    b.n = 0;
+}
+
+void Worker::flush_handoff(unsigned to) {
+    Buf& b = hob_[to];
+    if (!b.n) return;
+    unsigned q = rte_ring_sp_enqueue_burst(sh_.handoff[id][to], reinterpret_cast<void**>(b.p), b.n, nullptr);
+    if (q < b.n) {
+        st.handoff_drop += b.n - q;
+        rte_pktmbuf_free_bulk(b.p + q, b.n - q);
+    }
+    b.n = 0;
+}
+
+void Worker::drain_handoff(uint64_t now) {
+    now_ = now;
+    rte_mbuf* pk[BURST];
+    for (unsigned from = 0; from < sh_.nworkers; from++) {
+        if (from == id) continue;
+        unsigned n = rte_ring_sc_dequeue_burst(sh_.handoff[from][id], reinterpret_cast<void**>(pk), BURST, nullptr);
+        for (unsigned i = 0; i < n; i++) {
+            Side side = pk[i]->port == sh_.cfg.port[WAN] ? WAN : LAN;
+            if (rte_pktmbuf_mtod(pk[i], rte_ether_hdr*)->ether_type == BE_IPV6) ip6_in(pk[i], side);
+            else ip4_in(pk[i], side);
+        }
+    }
+}
+
+void Worker::flush() {
+    for (unsigned w = 0; w < sh_.nworkers; w++) flush_handoff(w);
+    for (Side s : {LAN, WAN}) {
+        flush_shape(s);
+        flush_tx(s);
+    }
+}
+
+void Worker::poll(uint64_t now) {
+    rte_mbuf* pk[BURST];
+    for (Side s : {LAN, WAN}) {
+        burst(pk, rte_eth_rx_burst(sh_.cfg.port[s], static_cast<uint16_t>(id), pk, BURST), now);
+        if (id == 0 && sh_.rx_extra[s])
+            burst(pk, rte_eth_rx_burst(sh_.cfg.port[s], static_cast<uint16_t>(sh_.nworkers), pk, BURST), now);
+    }
+    drain_handoff(now);
+    retry_waiting(now);
+    frag_expire(now);
+    tick(now);
+    flush();
+    nat.expire(now);
+    fw6.expire(now);
+}
+
+int Worker::run() {
+    now_ = clock_ms();
+    if (id == 0) {  // resolve the gateway before the first packet needs it
+        rte_ether_addr mac;
+        bool want;
+        sh_.neigh.lookup(WAN, sh_.cfg.wan_gw, mac, now_, want);
+        if (want) send_arp_req(WAN, sh_.cfg.wan_gw);
+    }
+    if (id == 0 && sh_.cfg.v6) {
+        rte_ether_addr mac;
+        bool want;
+        sh_.neigh6.lookup(WAN, sh_.cfg.gw6, mac, now_, want);
+        if (want) send_ns(WAN, sh_.cfg.gw6);
+    }
+    while (!sh_.stop.load(std::memory_order_relaxed)) poll(clock_ms());
+    if (id == 0 && sh_.cfg.v6 && sh_.cfg.ra) {  // tell the LAN hosts this router is going away
+        for (unsigned n = 0; n < sh_.cfg.nlan; n++) send_ra(n, 0);
+        flush();
+    }
+    return 0;
+}
+
+}  // namespace nr
