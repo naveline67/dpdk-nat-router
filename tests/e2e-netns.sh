@@ -27,6 +27,7 @@ stop_router() {
 cleanup() {
     stop_router
     [ -n "${HTTP_PID:-}" ] && kill $HTTP_PID 2>/dev/null
+    [ -n "${OTLP_PID:-}" ] && kill $OTLP_PID 2>/dev/null
     for ns in nr-lan nr-lan2 nr-lan3 nr-wan; do ip netns del $ns 2>/dev/null; done
     rm -rf "$TMP"
 }
@@ -364,6 +365,112 @@ PY
 stop_router
 echo "-- router statistics --"; grep -A5 '^workers rx' "$TMP/router.log" | tail -6
 
+echo "== port mappings a LAN host asks for: NAT-PMP, PCP, and a torrent library =="
+# The LAN namespace plays two hosts again: .10 may ask, .11 may not.
+start_router --portmap 192.168.77.10
+ip -n nr-lan addr add 192.168.77.11/24 dev $LDEV
+# One NAT-PMP request of a LAN host to the router; prints "result public-port
+# seconds". Usage: natpmp OPCODE INSIDE-PORT SUGGESTED-PORT SECONDS [SOURCE]
+natpmp() {
+    ip netns exec nr-lan python3 - "$@" <<'PY'
+import socket, struct, sys
+op, iport, eport, life = map(int, sys.argv[1:5])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+s.bind((sys.argv[5] if len(sys.argv) > 5 else "192.168.77.10", 0))
+s.sendto(struct.pack("!BBHHHI", 0, op, 0, iport, eport, life), ("192.168.77.1", 5351))
+d, a = s.recvfrom(64)
+if a != ("192.168.77.1", 5351) or len(d) != 16: sys.exit(1)
+v, rop, res, epoch, iport2, ep, lt = struct.unpack("!BBHIHHI", d)
+if v != 0 or rop != 128 + op or iport2 != iport: sys.exit(1)
+print(res, ep, lt)
+PY
+}
+# UDP from the outside to port $1 of the public address, which a socket bound
+# to port $2 of host .10 should get; the answer must come from where the
+# datagram was sent to.
+udp_inbound() {
+    ip netns exec nr-wan python3 - "$1" "$2" <<'PY'
+import socket, subprocess, sys, time
+srv = subprocess.Popen(["ip", "netns", "exec", "nr-lan", "python3", "-c",
+    "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('192.168.77.10', %d)); s.settimeout(3)\n"
+    "try:\n    d, a = s.recvfrom(2048); s.sendto(d + b'|' + a[0].encode(), a)\nexcept OSError: pass" % int(sys.argv[2])])
+time.sleep(0.5)
+c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); c.settimeout(2)
+c.connect(("198.51.100.2", int(sys.argv[1])))
+c.send(b"hello")
+try: d = c.recv(2048)
+except OSError: d = b""
+srv.wait(timeout=5)
+sys.exit(0 if d == b"hello|198.51.100.1" else 1)
+PY
+}
+expect "NAT-PMP: the router tells its public address" "0 198.51.100.2" ip netns exec nr-lan python3 -c "
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2); s.bind(('192.168.77.10', 0))
+s.sendto(bytes(2), ('192.168.77.1', 5351))
+d = s.recv(64); v, op, res, epoch = struct.unpack('!BBHI', d[:8])
+assert len(d) == 12 and v == 0 and op == 128 and epoch < 60
+print(res, socket.inet_ntoa(d[8:]))"
+refused "nothing from outside reaches port 6881 of the host yet" inbound 198.51.100.2 6881 192.168.77.10 6881
+read -r RES TCPP LIFE <<<"$(natpmp 2 6881 6881 600)"
+if [ "$RES" = 0 ] && [ "$LIFE" = 600 ] && [ "${TCPP:-0}" -ge 1024 ]; then ok "NAT-PMP: the host is given public TCP port $TCPP for its port 6881"
+else fail "NAT-PMP: a public TCP port for port 6881 of the host (got '$RES $TCPP $LIFE')"; fi
+expect "that port reaches port 6881 of the host from outside, source address kept" \
+    "198.51.100.1 192.168.77.10" inbound 198.51.100.2 "$TCPP" 192.168.77.10 6881
+expect "NAT-PMP: asked again, the same port" "0 $TCPP 900" natpmp 2 6881 0 900
+expect "NAT-PMP: the same number in UDP" "0 $TCPP 600" natpmp 1 6881 0 600
+check "UDP from outside reaches the host, and the answer leaves from the public port" udp_inbound "$TCPP" 6881
+expect "NAT-PMP: a host that is not in the list is refused" "2 0 0" natpmp 1 6881 0 600 192.168.77.11
+expect "NAT-PMP: an inside port below 1024 is refused" "2 0 0" natpmp 2 22 22 600
+expect "NAT-PMP: the host removes its TCP mapping" "0 0 0" natpmp 2 6881 0 0
+refused "the TCP port is closed again" inbound 198.51.100.2 "$TCPP" 192.168.77.10 6881
+check "the UDP port is still open" udp_inbound "$TCPP" 6881
+expect "PCP: a UDP port; another nonce may not remove it, its own may" "0 198.51.100.2 2 0" ip netns exec nr-lan python3 -c "
+import os, socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2); s.bind(('192.168.77.10', 0))
+me = bytes(10) + b'\xff\xff' + socket.inet_aton('192.168.77.10')
+def ask(nonce, life):
+    s.sendto(struct.pack('!BBHI', 2, 1, 0, life) + me + nonce + struct.pack('!B3xHH', 17, 6882, 0) + bytes(16), ('192.168.77.1', 5351))
+    d = s.recv(1100)
+    assert len(d) == 60 and d[0] == 2 and d[1] == 0x81 and d[24:36] == nonce and d[36] == 17
+    return d[3], struct.unpack('!I', d[4:8])[0], struct.unpack('!HH', d[40:44]), d[44:60]
+n1, n2 = os.urandom(12), os.urandom(12)
+res, life, (iport, eport), ext = ask(n1, 3600)
+assert life == 3600 and iport == 6882 and eport >= 1024 and ext[:12] == bytes(10) + b'\xff\xff'
+print(res, socket.inet_ntoa(ext[12:]), ask(n2, 0)[0], ask(n1, 0)[0])"
+# libtorrent, the library of qBittorrent and others, as the client: it finds
+# the router by the default route and asks for its listening port by itself
+# (by PCP). With this configuration the port it is given is not the number it
+# listens on, which is the usual case.
+if ip netns exec nr-lan python3 -c "import libtorrent" 2>/dev/null; then
+    check "libtorrent has its listening port mapped, TCP and UDP, and is reached on it from outside" \
+        ip netns exec nr-lan python3 - <<'PY'
+import libtorrent as lt, subprocess, sys, time
+s = lt.session({"listen_interfaces": "192.168.77.10:6890", "enable_natpmp": True, "enable_upnp": False,
+                "enable_lsd": False, "enable_dht": False,
+                "alert_mask": lt.alert.category_t.port_mapping_notification | lt.alert.category_t.error_notification})
+got, end = {}, time.time() + 20
+while time.time() < end and len(got) < 2:
+    s.wait_for_alert(500)
+    for a in s.pop_alerts():
+        if isinstance(a, lt.portmap_alert): got[str(a.map_protocol)] = a.external_port
+        elif isinstance(a, lt.portmap_error_alert): print("error:", a.message())
+print("mapped:", got)
+if len(got) != 2 or len(set(got.values())) != 1: sys.exit(1)
+port = next(iter(got.values()))
+# The session listens on TCP: a connection from outside that completes was accepted by it.
+sys.exit(subprocess.call(["ip", "netns", "exec", "nr-wan", "python3", "-c",
+    "import socket; s = socket.socket(); s.settimeout(3); s.connect(('198.51.100.2', %d))" % port]))
+PY
+else
+    echo "  skip  libtorrent's Python module is not installed"
+fi
+kill -USR1 "$ROUTER_PID"; sleep 0.3
+if grep -q 'port mappings on request: granted [1-9][0-9]* refused [1-9][0-9]* dropped 0 ' "$TMP/router.log"; then
+    ok "the router counted the requests"; else fail "the router counted the requests"; fi
+stop_router
+echo "-- router statistics --"; grep -A6 '^workers rx' "$TMP/router.log" | tail -7
+
 echo "== VLANs: LAN on VLAN 10, WAN on VLAN 832 =="
 # Each namespace reaches the router through a VLAN interface on its tap, so
 # it only sees frames carrying that tag, and everything it sends carries it.
@@ -542,6 +649,110 @@ FRAGS=$(sed -n 's/.* frag_out \([0-9]*\).*/\1/p' "$TMP/router.log" | tail -1)
 if [ "${TOOBIG:-0}" -ge 2 ] && [ "${FRAGS:-0}" -ge 1 ]; then ok "counted: too_big $TOOBIG, frag_out $FRAGS"
 else fail "counted: too_big ${TOOBIG:-none}, frag_out ${FRAGS:-none}"; fi
 echo "-- router statistics --"; grep -A4 '^workers rx' "$TMP/router.log" | tail -5
+
+echo "== telemetry: OpenTelemetry metrics over HTTP, statistics on a signal, a worker that hangs =="
+# The receiver and the router talk over the loopback of the namespace the
+# router runs in (this one).
+ip link set lo up 2>/dev/null
+OTLP_URL=http://127.0.0.1:14318/v1/metrics
+otlp_receiver() {  # keeps the last request: its body in otlp.json, its content type in otlp.type
+    python3 - "$TMP" <<'PY' &
+import http.server, os, sys
+d = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        for name, data in (("otlp.json", body), ("otlp.type", (self.path + " " + self.headers.get("Content-Type", "")).encode())):
+            with open(os.path.join(d, name + ".tmp"), "wb") as f: f.write(data)
+            os.rename(os.path.join(d, name + ".tmp"), os.path.join(d, name))
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 14318), H).serve_forever()
+PY
+    OTLP_PID=$!
+}
+# Sum of the points of metric NAME in the last request whose attributes include all of KEY=VALUE...
+otlp_sum() {  # NAME [KEY=VALUE...]
+    python3 - "$TMP/otlp.json" "$@" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+want = dict(a.split("=", 1) for a in sys.argv[3:])
+total, found = 0, False
+for rm in doc["resourceMetrics"]:
+    for sm in rm["scopeMetrics"]:
+        for m in sm["metrics"]:
+            if m["name"] != sys.argv[2]: continue
+            for p in (m.get("sum") or m.get("gauge"))["dataPoints"]:
+                attrs = {a["key"]: a["value"]["stringValue"] for a in p["attributes"]}
+                if all(attrs.get(k) == v for k, v in want.items()):
+                    total += int(p["asInt"]); found = True
+print(total if found else -1)
+PY
+}
+otlp_receiver
+start_router --shape-up 20 --otlp-endpoint $OTLP_URL --otlp-interval 1 --otlp-attr service.instance.id=e2e
+check "ping through the router" ip netns exec nr-lan ping -c 3 -i 0.2 -W 2 100.64.9.9
+check "TCP download 20 MB" ip netns exec nr-lan curl -sS --max-time 60 -o "$TMP/got10" http://100.64.9.9:8080/blob
+sleep 2.5
+if grep -q "telemetry: first export accepted (HTTP 200" "$TMP/router.log"; then ok "the receiver accepted the export"
+else fail "the receiver accepted the export"; grep telemetry "$TMP/router.log" | sed 's/^/        /'; fi
+if [ "$(cat "$TMP/otlp.type" 2>/dev/null)" = "/v1/metrics application/json" ]; then ok "sent as JSON to the path of the endpoint"
+else fail "sent as JSON to the path of the endpoint: $(cat "$TMP/otlp.type" 2>/dev/null)"; fi
+RXM=$(otlp_sum natrouter.packets.received); WANB=$(otlp_sum natrouter.port.io port=wan direction=receive)
+SESS=$(otlp_sum natrouter.nat.sessions); MISM=$(otlp_sum natrouter.rss.mismatches)
+SHP=$(otlp_sum natrouter.shaper.packets direction=up); LINK=$(otlp_sum natrouter.port.link.up)
+INST=$(python3 -c "
+import json, sys
+r = json.load(open('$TMP/otlp.json'))['resourceMetrics'][0]['resource']['attributes']
+a = {x['key']: x['value']['stringValue'] for x in r}
+print(a.get('service.name'), a.get('service.instance.id'))")
+if [ "${RXM:-0}" -ge 1000 ] && [ "${WANB:-0}" -ge 20000000 ]; then ok "metrics follow the traffic: $RXM packets received, $WANB bytes in on the WAN port"
+else fail "metrics follow the traffic: packets ${RXM:-none}, WAN bytes ${WANB:-none}"; fi
+if [ "${SESS:-0}" -ge 1 ] && [ "$MISM" = 0 ] && [ "${SHP:-0}" -ge 1 ] && [ "$LINK" = 2 ]; then
+    ok "sessions $SESS, rss mismatches $MISM, shaper packets $SHP, both links up"
+else fail "sessions ${SESS:-none}, rss mismatches ${MISM:-none}, shaper packets ${SHP:-none}, links up ${LINK:-none}"; fi
+if [ "$INST" = "natrouter e2e" ]; then ok "resource: service natrouter, instance from otlp-attr"; else fail "resource attributes: $INST"; fi
+# The counters of the document are those of the printed statistics.
+kill -USR1 "$ROUTER_PID"; sleep 0.5
+if [ "$(grep -c '^workers rx' "$TMP/router.log")" = 1 ]; then ok "SIGUSR1 prints the statistics once"
+else fail "SIGUSR1 prints the statistics once: $(grep -c '^workers rx' "$TMP/router.log") time(s)"; fi
+# A receiver that goes away is one line in the log, not one per attempt, and one more when it is back.
+kill $OTLP_PID; wait $OTLP_PID 2>/dev/null; OTLP_PID=
+sleep 3.5
+if [ "$(grep -c 'telemetry: export failed' "$TMP/router.log")" = 1 ]; then ok "receiver gone: said once"
+else fail "receiver gone: said $(grep -c 'telemetry: export failed' "$TMP/router.log") time(s)"; fi
+check "the router forwards with the receiver gone" ip netns exec nr-lan ping -c 2 -i 0.2 -W 2 100.64.9.9
+otlp_receiver
+sleep 2.5
+if grep -q "telemetry: export works again" "$TMP/router.log"; then ok "receiver back: export works again"
+else fail "receiver back: export works again"; fi
+# One worker thread is stopped for 4 s (ptrace), as a worker caught in an
+# endless loop would be: the main lcore says so, and says when it is over.
+python3 - "$ROUTER_PID" 4 >"$TMP/stall.log" 2>&1 <<'PY'
+import ctypes, os, sys, time
+pid, secs = int(sys.argv[1]), float(sys.argv[2])
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+tids = [int(t) for t in os.listdir("/proc/%d/task" % pid)
+        if open("/proc/%d/task/%s/comm" % (pid, t)).read().startswith("dpdk-worker")]
+tid = sorted(tids)[1]                                   # the second worker lcore
+if libc.ptrace(0x4206, tid, None, None) != 0:           # PTRACE_SEIZE
+    sys.exit("ptrace seize: " + os.strerror(ctypes.get_errno()))
+libc.ptrace(0x4207, tid, None, None)                    # PTRACE_INTERRUPT: this thread only
+os.waitpid(tid, 0x40000000)                             # __WALL
+time.sleep(secs)
+libc.ptrace(17, tid, None, None)                        # PTRACE_DETACH: it runs again
+PY
+sleep 1.5
+if grep -q "^worker 1 has not gone round its loop for [0-9]* ms" "$TMP/router.log"; then ok "a worker that hangs is reported"
+else fail "a worker that hangs is reported"; sed 's/^/        /' "$TMP/stall.log"; fi
+if grep -q "^every lcore is going round its loop again" "$TMP/router.log"; then ok "and reported running again"
+else fail "and reported running again"; fi
+check "the router forwards after it" ip netns exec nr-lan ping -c 2 -i 0.2 -W 2 100.64.9.9
+stop_router
+kill $OTLP_PID 2>/dev/null; wait $OTLP_PID 2>/dev/null; OTLP_PID=
 
 echo
 [ "$FAILS" -eq 0 ] && echo "all end-to-end checks passed" || echo "$FAILS end-to-end check(s) failed"

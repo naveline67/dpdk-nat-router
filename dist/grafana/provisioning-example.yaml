@@ -1,0 +1,11 @@
+# Loads the dashboard from a directory, for a Grafana that is provisioned
+# from files. Copy to Grafana's provisioning/dashboards directory and adjust
+# the path. Otherwise import natrouter-dashboard.json by hand (Dashboards,
+# New, Import) and pick the Prometheus data source.
+apiVersion: 1
+providers:
+  - name: natrouter
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /usr/local/share/natrouter/grafana

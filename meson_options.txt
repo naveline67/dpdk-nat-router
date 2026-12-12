@@ -1,0 +1,2 @@
+option('march', type : 'string', value : 'native',
+  description : 'Value of -march: native for this machine, a level such as x86-64-v2 for a portable build, empty for none')

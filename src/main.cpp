@@ -12,15 +12,25 @@
 #include <rte_lcore.h>
 #include <rte_mempool.h>
 #include <rte_ring.h>
+#include <rte_version.h>
 
+#include "sdnotify.hpp"
 #include "shaper.hpp"
+#include "telemetry.hpp"
 #include "worker.hpp"
+
+#ifndef NR_VERSION
+#define NR_VERSION "0"
+#endif
 
 using namespace nr;
 
 static Shared g_sh;
 
+static std::atomic<bool> g_print_stats{false};
+
 static void on_signal(int) { g_sh.stop.store(true); }
+static void on_usr1(int) { g_print_stats.store(true); }
 
 static uint16_t eth_tx(void*, uint16_t port, uint16_t queue, rte_mbuf** pkts, uint16_t n) {
     return rte_eth_tx_burst(port, queue, pkts, n);
@@ -196,7 +206,7 @@ static rte_ring* make_ring(const char* kind, unsigned a, unsigned b, unsigned si
 
 static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[2]) {
     WorkerStats t;
-    uint64_t sessions = 0, mappings = 0, sessions6 = 0;
+    uint64_t sessions = 0, mappings = 0, sessions6 = 0, pinned = 0;
     std::printf("workers rx:");
     for (auto& w : ws) {
         const WorkerStats& s = w->st;
@@ -215,6 +225,8 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         sessions6 += w->fw6.sessions_in_use();
         t.v6_fwd += s.v6_fwd; t.nd_rx += s.nd_rx; t.ns_tx += s.ns_tx; t.ra_tx += s.ra_tx;
         t.fwd += s.fwd; t.dmz += s.dmz; t.fw_out += s.fw_out; t.fw_in += s.fw_in;
+        t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
+        pinned += w->nat.pins_in_use();
     }
     std::printf("\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
                 t.rx, t.tx, t.tx_drop, t.handoff, t.handoff_wan, t.handoff_drop, t.rss_mismatch, t.hairpin, sessions, mappings);
@@ -228,6 +240,9 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
     if (g_sh.cfg.snat.active() || !g_sh.cfg.fw.empty())
         std::printf("  rules: port forwards %lu dmz host %lu | firewall drops out %lu in %lu\n", t.fwd, t.dmz, t.fw_out,
                     t.fw_in);
+    if (!g_sh.cfg.portmap.empty())
+        std::printf("  port mappings on request: granted %lu refused %lu dropped %lu | pinned %lu\n", t.portmap,
+                    t.portmap_refused, t.portmap_drop, pinned);
     if (g_sh.cfg.v6)
         std::printf("  ipv6: forwarded %lu sessions %lu | nd rx %lu ns_tx %lu ra_tx %lu\n", t.v6_fwd, sessions6, t.nd_rx,
                     t.ns_tx, t.ra_tx);
@@ -261,7 +276,65 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
     std::fflush(stdout);
 }
 
+// The periodic export of the metrics, and what is said about it: a line when
+// it starts to work and a line when it stops working, not one per attempt.
+struct Exporter {
+    OtlpEndpoint to;
+    std::vector<std::pair<std::string, std::string>> resource;
+    uint64_t start_ns = unix_ns();
+    uint64_t failed = 0;  // attempts since the last one that worked
+    bool worked = false;
+
+    void run(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[2], const int link_up[2],
+             const uint32_t link_mbps[2]) {
+        MetricsInput in;
+        in.cfg = &g_sh.cfg;
+        for (auto& w : ws) in.workers.push_back(w.get());
+        for (Side s : {LAN, WAN}) {
+            in.shaper[s] = shapers[s];
+            in.port[s].valid = rte_eth_stats_get(g_sh.cfg.port[s], &in.port[s].st) == 0;
+            in.port[s].link_up = link_up[s] == 1;
+            in.port[s].speed_mbps = link_mbps[s];
+        }
+        in.mbufs_in_use = rte_mempool_in_use_count(g_sh.pool);
+        in.mbufs_total = g_sh.pool->size;
+        in.resource = resource;
+        in.start_ns = start_ns;
+        in.now_ns = unix_ns();
+        std::string body = otlp_metrics_json(in), err;
+        int status = otlp_post(to, body, 1000, err);
+        if (status >= 200 && status <= 299) {
+            if (!worked) std::printf("telemetry: first export accepted (HTTP %d, %zu bytes)\n", status, body.size());
+            else if (failed) std::printf("telemetry: export works again, after %lu failed attempt(s)\n", failed);
+            worked = true;
+            failed = 0;
+        } else if (!failed++) {
+            if (status < 0) std::printf("telemetry: export failed (%s); trying again every %u s\n", err.c_str(),
+                                        g_sh.cfg.otlp_interval_s);
+            else std::printf("telemetry: export refused (HTTP %d%s%s); trying again every %u s\n", status,
+                             err.empty() ? "" : ": ", err.c_str(), g_sh.cfg.otlp_interval_s);
+        }
+    }
+};
+
+// What `systemctl status` shows under the service.
+static void notify_status(unsigned nw, const int link_up[2], const uint32_t link_mbps[2]) {
+    char b[160];
+    int n = std::snprintf(b, sizeof b, "STATUS=%u worker(s)", nw);
+    for (Side s : {LAN, WAN}) {
+        if (link_up[s] == 1) n += std::snprintf(b + n, sizeof b - n, ", %s link up %u Mbit/s", s == LAN ? "LAN" : "WAN", link_mbps[s]);
+        else n += std::snprintf(b + n, sizeof b - n, ", %s link down", s == LAN ? "LAN" : "WAN");
+    }
+    sd_notify(b);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--version")) {
+        std::printf("natrouter " NR_VERSION " (%s)\n", rte_version());
+        return 0;
+    }
+    // A line reaches the journal (or a pipe) when it is printed, not when a buffer fills.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     // The EAL options of a configuration file go first, those of the command line after them.
     std::vector<std::string> file_eal;
     if (!eal_args_from_config(argc, argv, file_eal)) return 1;
@@ -393,6 +466,11 @@ int main(int argc, char** argv) {
         std::printf("DMZ host %s\n", a);
     }
     if (!cfg.fw.empty()) std::printf("firewall: %zu rule(s)\n", cfg.fw.count());
+    for (const Prefix4& r : cfg.portmap) {
+        char a[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &r.ip, a, sizeof a);
+        std::printf("port mappings on request (NAT-PMP, PCP) for %s/%d\n", a, __builtin_popcount(r.mask));
+    }
 
     for (unsigned a = 0; a < nw; a++)
         for (unsigned b = 0; b < nw; b++)
@@ -404,6 +482,7 @@ int main(int argc, char** argv) {
         for (unsigned w = 0; w < nw; w++) g_sh.shape[w][s] = make_ring(s == LAN ? "sd" : "su", w, 0, 1024);
     }
 
+    g_sh.start_ms = clock_ms();
     std::vector<std::unique_ptr<Worker>> workers;
     try {
         for (unsigned w = 0; w < nw; w++)
@@ -412,8 +491,18 @@ int main(int argc, char** argv) {
         die(e.what());
     }
 
+    Exporter exporter;
+    const bool exporting = !cfg.otlp_endpoint.empty();
+    if (exporting) {
+        std::string err;
+        if (!otlp_parse_endpoint(cfg.otlp_endpoint, exporter.to, err)) die("otlp-endpoint");  // checked by parse_args
+        exporter.resource = otlp_resource(cfg);
+        std::printf("telemetry: OTLP metrics to %s every %u s\n", cfg.otlp_endpoint.c_str(), cfg.otlp_interval_s);
+    }
+
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    std::signal(SIGUSR1, on_usr1);
     for (unsigned w = 0; w < nw; w++)
         rte_eal_remote_launch([](void* p) { return static_cast<Worker*>(p)->run(); }, workers[w].get(), lcores[w]);
     struct ShArg { Shaper** s; uint16_t q; } sharg{shapers, static_cast<uint16_t>(nw)};
@@ -427,25 +516,73 @@ int main(int argc, char** argv) {
     std::printf("dpdk-nat-router: %u worker(s)%s, filtering %s\n", nw, shaping ? " + shaper" : "",
                 cfg.eif ? "endpoint-independent" : "address-and-port-dependent");
     std::fflush(stdout);
-    uint64_t last = clock_ms();
+    // Under a service manager (Type=notify): the ports are set up and the
+    // workers run. With WatchdogSec= it also expects a sign of life, which it
+    // gets while every worker and the shaper keep going round their loops.
+    const uint64_t watchdog_ms = sd_watchdog_ms();
+    const uint64_t STALL_MS = 2000;
+    if (watchdog_ms && watchdog_ms < 2 * STALL_MS)
+        std::printf("warning: a watchdog period under %lu s is shorter than the time a stalled lcore takes to be noticed\n",
+                    2 * STALL_MS / 1000);
+    sd_notify("READY=1");
+    uint64_t last = clock_ms(), last_export = last - cfg.otlp_interval_s * 1000ull, last_alive = last;
     int link_up[2] = {-1, -1};
+    uint32_t link_mbps[2] = {0, 0};
+    bool stalled = false;
     while (!g_sh.stop.load()) {
         rte_delay_us_sleep(100000);
+        bool link_changed = false;
         for (Side s : {LAN, WAN}) {
             rte_eth_link link{};
             if (rte_eth_link_get_nowait(cfg.port[s], &link) != 0 || link.link_status == link_up[s]) continue;
             link_up[s] = link.link_status;
+            link_mbps[s] = link.link_status ? link.link_speed : 0;
+            link_changed = true;
             if (link.link_status) std::printf("%s port link up, %u Mbit/s\n", s == LAN ? "LAN" : "WAN", link.link_speed);
             else std::printf("%s port link down\n", s == LAN ? "LAN" : "WAN");
             std::fflush(stdout);
         }
-        if (cfg.stats_interval_s && clock_ms() - last >= cfg.stats_interval_s * 1000ull) {
-            last = clock_ms();
+        if (link_changed) notify_status(nw, link_up, link_mbps);
+        bool asked = g_print_stats.exchange(false);  // SIGUSR1
+        if (asked || (cfg.stats_interval_s && clock_ms() - last >= cfg.stats_interval_s * 1000ull)) {
+            if (!asked) last = clock_ms();
             print_stats(workers, shapers);
         }
+        if (exporting && clock_ms() - last_export >= cfg.otlp_interval_s * 1000ull) {
+            last_export = clock_ms();
+            exporter.run(workers, shapers, link_up, link_mbps);
+            std::fflush(stdout);
+        }
+        uint64_t now = clock_ms();
+        if (now - last_alive >= 1000) {
+            last_alive = now;
+            // An lcore that stopped going round its loop forwards nothing.
+            // It is said once, and the watchdog gets no sign of life, so a
+            // service manager that runs one restarts the router.
+            int stuck = -1;
+            uint64_t since = 0;
+            for (unsigned w = 0; w < nw && stuck < 0; w++) {
+                since = now - RTE_MIN(now, workers[w]->alive_ms.load(std::memory_order_relaxed));
+                if (since > STALL_MS) stuck = static_cast<int>(w);
+            }
+            if (stuck < 0 && shaping) {
+                since = now - RTE_MIN(now, g_sh.shaper_alive_ms.load(std::memory_order_relaxed));
+                if (since > STALL_MS) stuck = static_cast<int>(nw);
+            }
+            if (stuck >= 0 && !stalled) {
+                if (stuck < static_cast<int>(nw)) std::printf("worker %d has not gone round its loop for %lu ms\n", stuck, since);
+                else std::printf("the shaper has not gone round its loop for %lu ms\n", since);
+            } else if (stuck < 0 && stalled) {
+                std::printf("every lcore is going round its loop again\n");
+            }
+            stalled = stuck >= 0;
+            if (!stalled && watchdog_ms) sd_notify("WATCHDOG=1");
+        }
     }
+    sd_notify("STOPPING=1");
     rte_eal_mp_wait_lcore();
     print_stats(workers, shapers);
+    if (exporting) exporter.run(workers, shapers, link_up, link_mbps);  // the final values
     for (Side s : {LAN, WAN}) rte_eth_dev_stop(cfg.port[s]);
     workers.clear();  // while the EAL is alive: a worker frees the packets it still holds for a neighbour
     rte_eal_cleanup();

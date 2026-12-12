@@ -1,0 +1,56 @@
+[Unit]
+Description=DPDK NAT router
+Documentation=file://@docdir@/README.md
+# The router drives its two ports itself and needs nothing of the kernel's
+# networking; the bind step below takes the ports away from the kernel.
+After=local-fs.target systemd-modules-load.service
+ConditionPathExists=@confdir@/natrouter.conf
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+# Optional variables for the bind step (see natrouter-bind --help).
+EnvironmentFile=-@confdir@/environment
+# Gives the PCI devices named in the "eal -a" lines of the configuration to
+# vfio-pci. It refuses a port that carries the machine's default route.
+# "+": this step runs outside the restrictions below (it loads a module
+# and writes to /sys).
+ExecStartPre=+@pkglibdir@/natrouter-bind bind @confdir@/natrouter.conf
+ExecStart=@bindir@/natrouter -- --config @confdir@/natrouter.conf
+# The router says READY once its ports are up and its workers run, then
+# gives a sign of life every second for as long as every worker and the
+# shaper go round their loops. An lcore that hangs means a restart.
+WatchdogSec=30
+Restart=on-failure
+RestartSec=2
+# Mapping gigabytes of hugepages at start takes time.
+TimeoutStartSec=120
+TimeoutStopSec=30
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+# DPDK keeps its runtime files in /run/dpdk, shared with any other DPDK
+# program of the machine.
+RuntimeDirectory=dpdk
+RuntimeDirectoryPreserve=yes
+
+# The router runs as root: it needs the VFIO devices and locked memory. It
+# gets the file system read-only, /run/dpdk, /dev and /sys apart.
+# Left out on purpose: PrivateDevices and anything that sets a device
+# policy (ProtectClock), which would hide /dev/vfio and /dev/hugepages.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

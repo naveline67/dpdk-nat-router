@@ -411,7 +411,9 @@ void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop) {
 // already on the link pick the router up quickly, then one per interval.
 void Worker::tick(uint64_t now) {
     const Config& c = sh_.cfg;
-    if (id != 0 || !c.v6 || !c.ra || now < next_ra_) return;
+    if (id != 0) return;
+    if (unlikely(pm_ann_left_) && now >= pm_ann_next_) portmap_announce(now);
+    if (!c.v6 || !c.ra || now < next_ra_) return;
     now_ = now;
     next_ra_ = now + (++ra_sent_ < 3 ? 16000ull : c.ra_interval_s * 1000ull);
     for (unsigned n = 0; n < c.nlan; n++) {

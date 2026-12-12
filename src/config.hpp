@@ -3,6 +3,7 @@
 #include "rules.hpp"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nr {
@@ -25,6 +26,12 @@ struct Net {
     uint8_t plen6 = 0;            // prefix length, 0 = no IPv6 address on this network
     bool has(rte_be32_t a) const { return ((a ^ ip) & mask) == 0; }
     bool has6(const In6& a) const { return plen6 && in6_match(a, ip6, plen6); }
+};
+
+// A range of IPv4 addresses.
+struct Prefix4 {
+    rte_be32_t ip = 0, mask = 0;
+    bool has(rte_be32_t a) const { return ((a ^ ip) & mask) == 0; }
 };
 
 constexpr unsigned MAX_LAN = 16;
@@ -55,7 +62,15 @@ struct Config {
     rte_be32_t shape_host = 0;          // 0 = shape everything, else only this LAN host
     uint32_t shape_overhead = 24;       // per-packet bytes added for rate accounting
     uint32_t stats_interval_s = 10;
+    // Metrics pushed to an OpenTelemetry backend (telemetry.hpp). Empty endpoint = off.
+    std::string otlp_endpoint;          // http://HOST[:PORT][/PATH]
+    uint32_t otlp_interval_s = 10;
+    std::vector<std::pair<std::string, std::string>> otlp_attrs;  // resource attributes added to the defaults
     StaticNat snat;                     // port forwards and the DMZ host
+    // LAN hosts that may ask the router for port mappings (NAT-PMP and PCP,
+    // portmap.cpp). Empty = the router does not answer such requests.
+    std::vector<Prefix4> portmap;
+    bool portmap_all = false;           // --portmap on: parse_args turns it into one range per LAN network
     Firewall fw;                        // rules that judge new flows, IPv4 and IPv6
 
     // IPv6: forwarded, never translated. Enabled by --lan-ip6.
@@ -87,6 +102,15 @@ struct Config {
     }
     bool lan_ip6(const In6& a) const {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].plen6 && lan[i].ip6 == a) return true;
+        return false;
+    }
+    bool portmap_ok(rte_be32_t a) const {
+        for (const Prefix4& p : portmap) if (p.has(a)) return true;
+        return false;
+    }
+    // Does any host of that LAN network have the right to ask?
+    bool portmap_net(unsigned i) const {
+        for (const Prefix4& p : portmap) if (lan[i].has(p.ip)) return true;
         return false;
     }
     // Does any frame of that side carry a tag?

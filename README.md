@@ -2,8 +2,8 @@
 
 A two-port router on DPDK (C++20). IPv4 goes through NAT:
 endpoint-independent mapping, one private NAT table per worker core, ARP,
-ICMP, hairpinning, port forwards and a DMZ host, fragments translated
-without reassembly. IPv6 is forwarded
+ICMP, hairpinning, port forwards and a DMZ host, ports opened at a host's
+request (NAT-PMP, PCP), fragments translated without reassembly. IPv6 is forwarded
 untranslated behind a stateful firewall, with neighbour discovery and
 router advertisements. Firewall rules cover both. An optional FQ-CoDel
 traffic shaper runs on its own core. Each port can be on an 802.1Q VLAN,
@@ -31,6 +31,8 @@ ninja -C build
 ```
 
 DPDK is linked statically, so `build/natrouter` runs without any library path.
+This build is for the machine it is made on (`-march=native`, like the DPDK
+installed here). For another machine, see "Install on another machine".
 
 ## Test
 
@@ -44,6 +46,10 @@ unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
 
 # read-only check that a NIC hashes the way the steering assumes (kernel driver)
 sudo ethtool -x eno3np0 | tests/nic-rss-check.py eno3np0 192.168.1.15
+
+tests/systemd-test.sh           # the router as a service of the user's systemd: READY, status, watchdog, stop
+tests/bind-helper-test.sh       # natrouter-bind against a made-up /sys
+tests/telemetry-check.sh        # read-only: the router's series in the Prometheus it exports to
 ```
 
 With the NIC bound to DPDK, `hw-steer-test` proves the steering on the
@@ -264,6 +270,22 @@ shape-down 900
   The first forward sends public port 8080 to port 80 of that host; the
   second publishes a range, TCP and UDP, under the same numbers. The DMZ
   host gets every inbound packet nothing else claims.
+- Ports the LAN hosts ask for themselves, as torrent clients do (NAT-PMP
+  and PCP; not UPnP):
+
+  ```sh
+      --portmap on                 # every LAN network
+      --portmap 192.168.10.0/24    # or only these hosts (may be repeated; one address for one host)
+  ```
+
+  Off by default. In the client, turn on "NAT-PMP" (qBittorrent: "Use UPnP
+  / NAT-PMP port forwarding from my router"; one box for both). A host
+  gets a public port for one of its own ports, 1024 or above, for as long
+  as it keeps asking; the router picks the number, which is usually not
+  the client's listening port, and the client is told. `--fw in` rules
+  still apply to what comes in. The statistics get a `port mappings on
+  request:` line: granted, refused, dropped, and how many are held (SPEC,
+  section 4, "Port mappings on request").
 
   A rule is `out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port
   N[-M]]] [to ADDR[/LEN] [port N[-M]]]`. `out` judges what the LAN sends,
@@ -282,6 +304,138 @@ shape-down 900
 **Before binding a NIC to DPDK, check it is not the one the machine is
 using** (`ip route show default`).
 
+## Telemetry
+
+The router pushes its counters as OpenTelemetry metrics: OTLP over HTTP with
+a JSON body, to a collector or straight to a Prometheus server. It is off
+until an endpoint is set:
+
+```
+otlp-endpoint http://127.0.0.1:9090/api/v1/otlp/v1/metrics   # a Prometheus server
+otlp-interval 10                                             # seconds, the default
+otlp-attr service.instance.id=edge-1                         # default: the host name
+```
+
+- The endpoint is `http://HOST[:PORT][/PATH]`, with HOST an IPv4 address,
+  an IPv6 address in brackets or `localhost`; port 4318 and path
+  `/v1/metrics` when left out (an OpenTelemetry Collector). No TLS and no
+  host names: for either, export to a collector on the machine.
+- Prometheus takes OTLP only when started with `--web.enable-otlp-receiver`
+  (on Arch: `PROMETHEUS_ARGS` in `/etc/conf.d/prometheus`, then restart
+  it). The receiver has no authentication: keep the server's port closed
+  to other machines. `tests/telemetry-check.sh` checks the flag, the
+  series and the dashboard's queries against the server.
+- The export runs on the main lcore, where the statistics are printed; no
+  worker takes part. An endpoint that does not answer costs that lcore at
+  most one second per interval and is reported once, not every time.
+- `--stats-interval 0` stops the periodic printing; `kill -USR1` (or
+  `systemctl kill -s USR1 natrouter`) prints the statistics once.
+
+In Prometheus the series belong to `job="natrouter"`, with the instance
+from `service.instance.id`. Counters are per worker; the values of `reason`
+and `kind` are the names of the printed statistics ("Reading a run" in the
+SPEC and above).
+
+| Metric (OpenTelemetry name) | In Prometheus | Attributes |
+|---|---|---|
+| `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `tx_drop`, `fw_in`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, ...) |
+| `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
+| `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
+| `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
+| `natrouter.ipv6.sessions` | `natrouter_ipv6_sessions` | `worker`; with IPv6 on |
+| `natrouter.port.packets`, `natrouter.port.io` | `natrouter_port_packets_total`, `natrouter_port_io_bytes_total` | `port` (`lan`, `wan`), `direction` |
+| `natrouter.port.errors` | `natrouter_port_errors_total` | `port`, `kind` (`rx_missed`, `rx_errors`, `rx_nombuf`, `tx_errors`) |
+| `natrouter.port.link.up`, `.speed` | `natrouter_port_link_up`, `natrouter_port_link_speed_bit_per_second` | `port` |
+| `natrouter.shaper.packets`, `.io`, `.dropped`, `.backlog`, `.rate` | `natrouter_shaper_packets_total`, `..._io_bytes_total`, `..._dropped_total`, `..._backlog`, `..._rate_bit_per_second` | `direction` (`up`, `down`), `reason` for the drops; with a shaper |
+| `natrouter.mbufs.in_use`, `.limit` | `natrouter_mbufs_in_use`, `natrouter_mbufs_limit` | |
+
+`dist/grafana/natrouter-dashboard.json` is a Grafana dashboard over these
+series: RSS mismatches, links, throughput by port, packets by worker, drops
+by reason, hand-offs, sessions, NIC errors, buffers, shaper. Import it
+(Dashboards, New, Import) and pick the Prometheus data source, or let
+Grafana load it from a directory (`dist/grafana/provisioning-example.yaml`).
+
+## Run as a service
+
+`dist/systemd/natrouter.service.in` becomes `natrouter.service` at build
+time, with the paths of the installation. `meson install` (or the package,
+next section) puts it in `PREFIX/lib/systemd/system`.
+
+```sh
+sudo systemctl enable --now natrouter
+systemctl status natrouter              # "4 worker(s), LAN link up 10000 Mbit/s, WAN link up ..."
+journalctl -u natrouter -f              # what the router prints
+sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
+```
+
+- The service reads `/etc/natrouter/natrouter.conf`, EAL options included
+  (`eal` lines), and does not start without that file.
+- Before each start, `natrouter-bind bind` gives the PCI devices of the
+  `eal -a` lines to `vfio-pci`. It refuses a port that carries a default
+  route of the machine, since binding it cuts the machine off the network.
+  Where that is wanted, put `NATROUTER_ALLOW_DEFAULT_ROUTE=yes` in
+  `/etc/natrouter/environment`. `natrouter-bind status` shows who holds
+  the ports, `natrouter-bind release` gives them back to the kernel (the
+  service does not do that when it stops).
+- The unit is `Type=notify`: the router says it is ready once its ports
+  are up and its workers run, and `systemctl start` returns then, or fails
+  with the router's own message in the journal.
+- `WatchdogSec=30`: the router gives a sign of life every second, but only
+  while every worker and the shaper keep going round their loops. An lcore
+  that hangs for 2 s is named in the journal; after 30 s systemd ends the
+  router and starts it again (`Restart=on-failure`).
+- The router runs as root with the file system read-only (`/run/dpdk`,
+  `/dev` and `/sys` apart). Its output goes to the journal line by line.
+
+## Install on another machine
+
+The build above does not travel: it is compiled for this processor, and so
+is the DPDK it links. `packaging/build-package.sh` makes a build that does:
+
+```sh
+packaging/build-package.sh                    # for any x86-64 processor with SSE4.2 (x86-64-v2)
+packaging/build-package.sh --march x86-64-v3  # targets with AVX2: faster router code, fewer machines
+# -> build-pkg/out/natrouter-0.1.0-linux-x86_64-v2.tar.gz  (and its .sha256)
+```
+
+- It runs in a Debian container (`packaging/Dockerfile`; docker, or podman
+  with `CONTAINER=podman`), because the static libraries must come from a
+  distribution built for every x86-64 processor. Those of this workstation
+  are not: CachyOS builds glibc for x86-64-v4, and a binary linked with it
+  stops with "illegal instruction" on a processor without AVX-512.
+- It downloads the DPDK sources (checksum verified), builds a small static
+  DPDK for the chosen instruction set with a short list of drivers (i40e,
+  ice, ixgbe, e1000 with igb and igc, virtio, vmxnet3, tap, af_packet;
+  `--drivers` changes it), and the router against it. The result is one
+  static binary with no library dependency at all.
+- It runs the unit tests with that binary, then once more on an emulated
+  processor of the lowest kind the level allows (qemu-user, a Nehalem for
+  x86-64-v2), which fails on any instruction above the level.
+- The tarball holds the binary, `hw-steer-test`, the service unit,
+  `natrouter-bind`, the example configuration, the Grafana dashboard, this
+  file and the SPEC, under `root/usr/local`, with `install.sh` and
+  `uninstall.sh`.
+
+On the target machine:
+
+```sh
+tar xzf natrouter-0.1.0-linux-x86_64-v2.tar.gz && cd natrouter-0.1.0-linux-x86_64-v2
+sudo ./install.sh                       # copies the files, creates /etc/natrouter/natrouter.conf, starts nothing
+sudoedit /etc/natrouter/natrouter.conf  # ports, lcores, memory, addresses
+/usr/local/lib/natrouter/natrouter-bind status
+sudo systemctl enable --now natrouter
+```
+
+What the target needs: a kernel with `vfio-pci` and the IOMMU on
+(`intel_iommu=on` or the AMD equivalent), hugepages for the EAL (for
+example `vm.nr_hugepages = 1024` in `/etc/sysctl.d`, or `eal --no-huge -m
+240 --iova-mode=va --in-memory` for a first try at low rates), and systemd.
+The NIC steering was verified on the Intel X710 only: on another card, run
+`/usr/local/lib/natrouter/hw-steer-test` first (see "Test") and watch
+`rss_mismatch`.
+
 ## Layout
 
 | File | Content |
@@ -292,11 +446,16 @@ using** (`ip route show default`).
 | `src/nat.cpp` | per-worker mappings, sessions, port pools, expiry, connection tracking |
 | `src/fw6.cpp` | per-worker IPv6 firewall sessions |
 | `src/rules.cpp` | port forwards, DMZ host and firewall rules: parsing and lookup, read-only at run time |
+| `src/portmap.cpp` | port mappings a LAN host asks for: NAT-PMP and PCP requests, answers, announcements |
 | `src/frag.hpp` | IPv4 fragments: what a worker remembers of the first fragment of a datagram |
 | `src/steer.hpp` | RSS key construction and which worker owns a packet or an IPv6 flow |
 | `src/neigh.hpp` | shared neighbour caches (ARP and IPv6) |
 | `src/shaper.cpp` | token bucket, FQ-CoDel, shaper lcore |
 | `src/config.cpp` | settings: configuration file and command line |
+| `src/telemetry.cpp` | OpenTelemetry metrics: the OTLP document and its HTTP export |
+| `src/sdnotify.hpp` | notifications to systemd: ready, status, watchdog |
+| `dist/` | service unit, `natrouter-bind`, Grafana dashboard |
+| `packaging/` | portable build in a container, tarball, install script |
 | `natrouter.conf.example` | a configuration file to start from |
 | `src/net.hpp` | byte access, checksums, the clock |
 | `tests/bench_main.cpp` | benchmark of the packet path on synthetic traffic |

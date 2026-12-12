@@ -5,7 +5,8 @@ behind a stateful firewall for IPv6. One port faces the LAN, one faces the
 WAN. Several worker cores each own a private NAT table and a private IPv6
 session table; an optional extra core shapes traffic. Port forwards, a DMZ
 host and firewall rules are settings read at start, from a configuration
-file or the command line. Each port may
+file or the command line; a LAN host may also ask the router for a public
+port itself (NAT-PMP, PCP). Each port may
 be on an 802.1Q VLAN, with a priority or two stacked tags, and the LAN port may
 carry several networks, each on its own VLAN with its own subnet.
 
@@ -13,11 +14,14 @@ This document started from three design conversations (a single-core NAT
 starter with ARP, a multi-core RSS design for endpoint-independent mapping on
 an Intel X710, and a QoS/shaping design). Section 2 lists what was changed
 from those conversations and why. Section 8 says what is built and tested
-today and what is not.
+today and what is not. Section 9 covers running it: telemetry, the systemd
+service, and the build for another machine.
 
 ## 1. Target machine
 
 - DPDK 26.07 installed under `/usr/local` (`PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`).
+  This is the machine the router is developed on. A build for another
+  machine is made separately (section 9, "The build for another machine").
 - One Intel X710 10GBASE-T card with two ports: `0000:04:00.0` and `0000:04:00.1`.
   Both ports are on the same card. Since 2026-12-12 neither carries the
   workstation's own uplink (a USB adapter does). Check `ip route show default`
@@ -42,6 +46,7 @@ today and what is not.
 | 12 | IPv6 forwarding with static next-hop MACs in the first version. | IPv6 added after IPv4, with neighbour discovery, router advertisements and a stateful firewall (sections 3 to 5). | Forwarding IPv6 without NDP only works in a lab with hand-set MACs, and a LAN whose hosts all have public addresses needs the filtering that NAT gave IPv4 as a side effect. |
 | 13 | "IPv6 needs its own key ranges", one key per direction as for IPv4. | The key bits that IPv4 leaves free are solved so that both ports select the same queue for the two directions of an IPv6 flow (section 3). | An IPv6 flow is not translated: its state belongs to the flow, not to an endpoint. Steering by endpoint is impossible anyway: the bits IPv4 fixes in the WAN key make the WAN queue depend on the remote IPv6 address. |
 | 14 | Port forwards and a DMZ host not covered; the natural way is a permanent mapping in the NAT table, with sessions. | A forward and the DMZ host are read-only rules, translated without any session (section 4). | The WAN port delivers public port P to the worker that owns P, the LAN port delivers the inside host's answers to the worker that owns that host's endpoint, and the two are different workers in general. A session would live on one of them and every packet of the other direction would cross cores. A rule that never changes can be read by both. |
+| 15 | A port opened at the request of a LAN host (UPnP and the like) not covered; the natural way is a forward added while the router runs. | The host's own mapping, pinned on the worker that owns its inside endpoint, with a public port of that worker's pool (section 4, "Port mappings on request"). NAT-PMP and PCP, not UPnP IGD. | A forward added at run time means a rule table that changes under the workers, and a public port taken from the pool of another worker that may be using it. A pinned mapping is ordinary NAT state on one worker: both directions of its traffic arrive there by the NIC's hash, it has sessions, and nothing shared changes. The price is that the router chooses the public port. NAT-PMP and PCP leave that choice to the router; UPnP IGD's usual request names the port, and needs an HTTP server besides. |
 
 ## 3. Threads and ownership
 
@@ -105,7 +110,9 @@ Consequences:
   queue is passed over a single-producer/single-consumer ring (dropped and
   counted if the ring is full; a worker never waits). On an RSS NIC this
   happens for: ICMP echo replies (the NIC has only the addresses to hash, so
-  all of them arrive on one queue), ICMP errors, and hairpinned packets.
+  all of them arrive on one queue), ICMP errors, hairpinned packets, and
+  the request of a host for a port mapping (section 4), which the NIC puts
+  on the queue of the endpoint it was sent from, not of the one it is about.
   Outbound ICMP echo needs no hand-off: its owner is defined as the queue
   the NIC picks from the addresses alone.
 - `rss_mismatch` counts TCP/UDP packets whose NIC hash would select another
@@ -562,12 +569,14 @@ Verified:
   Their fragments are followed ("Fragments" below).
 - Mapping: endpoint-independent for all three protocols.
   `(protocol, inside address, inside port)` maps to one public port for as
-  long as at least one session uses it.
+  long as at least one session uses it, or for as long as its host asked
+  ("Port mappings on request" below).
 - Sessions: `(protocol, public port, remote address, remote port)`.
 - Filtering: `apdf` (default) accepts inbound packets only for an existing
   session. `eif` accepts any inbound packet for an existing mapping and
-  creates the session. What neither accepts may still go to a port forward
-  or to the DMZ host (below).
+  creates the session; so does a mapping its host asked for, in either
+  mode. What neither accepts may still go to a port forward or to the DMZ
+  host (below).
 - TCP state from flags: transitory until both directions were seen;
   established afterwards; transitory again after one FIN; closed after a
   reset or both FINs. A new SYN on a closed session restarts it. A packet
@@ -730,6 +739,107 @@ Verified:
   To rule this out, keep the pool away from the ports the DMZ host sends
   from, e.g. `--nat-ports 1024-32767` for a Linux DMZ host (which picks its
   source ports from 32768 up). Forwards have no such limit.
+
+### Port mappings on request (NAT-PMP, PCP)
+
+A LAN host that wants to be reached from outside, a torrent client for
+one, asks the router for a public port instead of waiting for someone to
+configure a forward.
+
+- `--portmap on|off|ADDR[/LEN]` names the hosts that may ask: `on` is every
+  LAN network; a range, which may be repeated, must lie inside a LAN subnet
+  (one VLAN and not another, or one host). Off by default: a datagram for
+  port 5351 of the router is then dropped like anything else sent to it
+  (`not_for_us`).
+- Two protocols, both on UDP port 5351 of the router's address on the
+  host's network: NAT-PMP (RFC 6886, version 0) and PCP (RFC 6887, version
+  2: MAP and ANNOUNCE). UPnP IGD is not implemented (section 8).
+- What the host gets is a pinned mapping (amendment 15): the mapping of
+  `(TCP or UDP, its address, the inside port it names)`, kept for the time
+  asked whether it has sessions or not, on which a packet from anyone
+  outside creates a session, as with `eif`, whatever the filtering mode.
+  In everything else it is an ordinary mapping: sessions and their timers,
+  hairpinning, ICMP errors, fragments, and the `in` rules of the firewall,
+  which judge each new flow from outside.
+- A host asks for itself only: the inside address is the source address of
+  the request. In PCP the address written in the request must be that
+  source (ADDRESS_MISMATCH otherwise), and the THIRD_PARTY option is
+  refused.
+- The router chooses the public port, in the pool of the worker that owns
+  the inside endpoint, in this order: the port the endpoint has already,
+  when it has sent something; the port the request suggests, when that
+  worker owns it and it is free; the port the same endpoint has in the
+  other protocol, so that a client that asks for TCP and UDP gets one
+  number; the next free port. With four workers a suggested port can be
+  given one time in four. Both protocols say that the client must use the
+  port of the answer, and the clients do (verified with libtorrent, below).
+- Time: what is asked, kept between 120 s and 86400 s. The client asks
+  again before it is over (the protocols say at half of it) and gets the
+  same port for a new time. When the time is over, or when the host asks
+  with a time of 0, the pin ends: the mapping goes on while it has
+  sessions, without accepting new flows from outside, and ends with the
+  last one like any other.
+- Refused: a host outside the ranges of `--portmap`; an inside port below
+  1024; more than 16 pinned mappings of one host on one worker, or 256 in
+  all on one worker; no free public port. A worker answers at most 100
+  requests per second and drops the rest (a request that suggests a port
+  makes it search its pool).
+- The endpoint of a forward, and the DMZ host, are open already: the
+  answer is the public port they have by their rule, and nothing is
+  created.
+- PCP: the mapping remembers the nonce of the request that made it, and
+  only a request with that nonce renews or removes it (NOT_AUTHORIZED
+  otherwise); a NAT-PMP request, which has no nonce, is taken from the
+  host itself. No option is implemented: one the sender requires
+  (code below 128) refuses the request, the others are ignored. PEER, a
+  request for every protocol at once (protocol 0) and protocols other than
+  TCP and UDP are answered as not supported. A refusal tells the client to
+  wait 30 minutes before asking the same again, 30 s when it was for want
+  of room.
+- NAT-PMP, a removal without a port: every mapping of the host in that
+  protocol, on every worker. The worker that receives it answers and sends
+  each other worker a copy over the hand-off ring.
+- The router forgets every pinned mapping when it stops. The "seconds since
+  the start of the epoch" of both protocols count from the start of the
+  router, and for about two minutes after it worker 0 says ten times, on
+  each network whose hosts may ask (to 224.0.0.1, port 5350, 250 ms apart
+  at first and twice as long each time), that its epoch is new: the public
+  address for NAT-PMP, ANNOUNCE for PCP. A client that listens asks again
+  at once, the others when their mapping is due for renewal. One that
+  suggests the port it had gets it back: the pools are the same after a
+  restart with the same public address and number of workers.
+- Steering. A pinned mapping is on the worker the LAN port delivers its
+  inside endpoint to, and its public port is one the WAN port delivers to
+  that same worker: no packet of its traffic changes cores. The request
+  itself is an exception packet: the NIC places it by the endpoint it was
+  sent from, and the worker that receives it hands it to the owner of the
+  endpoint it is about, which pins the mapping and answers (three requests
+  in four with four workers; counted in `handoff`). The answer is the
+  request's own buffer, rewritten.
+- Counters, on the `port mappings on request:` line: `granted` (requests
+  answered with a success, the public address and ANNOUNCE included),
+  `refused` (answered with an error), `dropped` (not answered: malformed, a
+  wrong UDP checksum, or over the limit), and `pinned`, the mappings held
+  at that moment. In the telemetry: `portmap` and `portmap_refused` among
+  the handled packets, `portmap_drop` among the drops, and the gauge
+  `natrouter.nat.mappings.pinned`.
+
+Verified, in the unit tests: every case above on the real worker code, with
+a simulated NIC that places the requests and the traffic as the X710 would
+(`rss_mismatch` 0, no hand-off but the requests). In the end-to-end test,
+through the kernel: a listener on the LAN host is reached from outside on
+the port NAT-PMP gave it, TCP and UDP, and no longer once it removed the
+mapping; a PCP mapping and its nonce; and libtorrent 2.1.3 (the library of
+qBittorrent) with nothing set but "use NAT-PMP": it finds the router by the
+default route, asks by PCP for its listening port in TCP and UDP, is given
+another number than the one it listens on (6890, 1026), reports that
+number, and accepts a connection made to it from outside.
+
+Not verified: on the X710 (nothing here depends on the card beyond what the
+loopback test and the live tests already show, but no request has crossed
+it); a client that speaks only NAT-PMP other than the test's own; what a
+client announces to a tracker or to the DHT when its public port is not its
+listening port.
 
 ### Firewall rules
 
@@ -994,6 +1104,12 @@ end-to-end test through kernel network namespaces and TAP devices):
   frame, fragmentation and the "too big" errors towards the 1500-byte WAN
   link.
 
+- telemetry, the service and the portable build (section 9, with what was
+  verified for each and what was not).
+
+- port mappings on request, NAT-PMP and PCP (section 4, "Port mappings on
+  request", with what was verified and what was not; not on the X710 yet).
+
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
 prefixes (two-port live test, item 1 below; no IPv6 from the Internet, see
@@ -1093,3 +1209,163 @@ Not built yet, in the order I would do them:
    were verified on the card. Forwards cannot be helped the same way, since
    their two port numbers differ.
 8. Rules by interface or by time, logging of refused packets, rate limits.
+9. **Port mappings on request, what remains.** A run on the X710 (add a
+   request and an inbound connection to `tests/live-two-port-test.sh`).
+   PCP for IPv6, which opens a port in the firewall instead of making a
+   mapping: the session table of the IPv6 firewall is per flow, so a port
+   open to anyone needs an entry of another kind on the worker the WAN
+   port delivers that flow to. PEER. UPnP IGD, for the devices that speak
+   nothing else (game consoles, Windows): SSDP and SOAP over HTTP need a
+   TCP server, which the router does not have; the way would be
+   `miniupnpd` on a kernel interface fed by the router, giving its orders
+   through the control socket of item 5. Its `AddAnyPortMapping` fits a
+   pinned mapping; `AddPortMapping` names the public port, and would get
+   it one time in `workers`, or need a forward added at run time
+   (amendment 15).
+
+## 9. Operation
+
+### Telemetry
+
+The counters of the statistics are also pushed as OpenTelemetry metrics
+(`src/telemetry.cpp`; the list is in the README, "Telemetry").
+
+- **Push, as OTLP over HTTP with a JSON body.** It is the one form of the
+  protocol that needs no library: the request is a JSON document and an
+  HTTP POST. A Prometheus server takes it directly on
+  `/api/v1/otlp/v1/metrics` (started with `--web.enable-otlp-receiver`),
+  and so does any OpenTelemetry Collector on port 4318.
+- **No OpenTelemetry SDK.** The C++ SDK brings protobuf, abseil and an
+  HTTP or gRPC client into a binary that otherwise links DPDK and nothing
+  else, and that has to be linked statically for another machine (below).
+  What the router sends is small and fixed: about 250 data points, 45 kB,
+  built from counters that already exist. What is given up: the protobuf
+  encoding, gRPC, TLS, compression, retries with back-off. A collector on
+  the machine provides all of them when they are needed.
+- **On the main lcore only.** The workers do not know telemetry exists.
+  The main lcore reads their counters from outside, exactly as it does to
+  print the statistics (plain 64-bit reads of values one other core
+  writes), builds the document and sends it with a deadline of one second
+  for the whole exchange. A dead endpoint therefore costs the main lcore
+  at most one second per interval, and nothing on the packet path.
+- **Cumulative sums and gauges.** Every counter is a monotonic sum with
+  the start of the process as its start time, which is what Prometheus
+  wants; table sizes, link state and the shaper's backlog are gauges.
+  Counters are sent per worker, because the spread over the workers is
+  what shows whether the NIC steers as designed.
+- **Names.** `reason` (drops) and `kind` (other paths) take the names the
+  counters have in the printed statistics, so there is one vocabulary.
+  The resource is `service.name=natrouter` and `service.instance.id`, the
+  host name unless `otlp-attr` sets it; Prometheus turns them into `job`
+  and `instance`.
+- **The endpoint is an address, not a name**, and plain HTTP. The packaged
+  binary is static, where the C library's resolver does not work, and TLS
+  would mean a TLS library. `localhost` is accepted as 127.0.0.1.
+- A failure is logged when it starts and when it ends, not at every
+  attempt: the journal of a router whose collector is down for a day gets
+  two lines.
+
+Verified: unit tests for the endpoint syntax, the settings, the document
+(well-formed, each kind of counter at its place, escaping), and the request
+against a server on the loopback (headers, a 3 MB body, a refusal, an answer
+that is not HTTP, no answer, no listener, the deadline). End-to-end test:
+the document received by an HTTP server follows real traffic (packets,
+bytes, sessions, shaper), a receiver that disappears and comes back gives
+one line each, and SIGUSR1 prints the statistics once. `tests/telemetry-check.sh`
+checks the result in a Prometheus server: series present and fresh,
+`rss_mismatch` 0, every query of the dashboard.
+
+On the X710 and the workstation's own services (2026-12-12): the router on
+both ports for 150 s, exporting every 5 s to the installed Prometheus 3.16
+(OTLP receiver turned on that day in `/etc/conf.d/prometheus`). The first
+export was accepted (HTTP 200, 41 kB), `telemetry-check.sh` passed (series
+fresh, both links up, `rss_mismatch` 0, all 23 dashboard queries), and the
+dashboard, imported into the installed Grafana 13.3, showed the run: both
+links at 1 Gbit/s, 700 pings to the WAN address as `local_echo` on one
+worker, the switch's spanning-tree frames as `rx_errors` at one every 2 s
+per port. Not seen there: the shaper panels (no shaper in that run) and
+traffic through the router.
+
+### The service
+
+- **`Type=notify`, without libsystemd.** The notification is one datagram
+  to the socket named in `NOTIFY_SOCKET` (`src/sdnotify.hpp`). The router
+  says `READY=1` after the ports are started and the workers launched, so
+  `systemctl start` returns when the router forwards, or fails. The status
+  line carries the number of workers and the state of both links.
+- **The watchdog watches the workers, not the main lcore.** A router whose
+  main loop runs while a worker hangs is a router that drops a quarter of
+  its flows. Each worker and the shaper store the time at every round of
+  their loop (`Worker::alive_ms`, one store per round, outside `poll()`
+  and so outside what the benchmark measures). Once a second the main
+  lcore sends `WATCHDOG=1` only if every one of them moved in the last
+  2 s. A stalled lcore is named in the log; with `WatchdogSec=30` systemd
+  then ends the process and `Restart=on-failure` starts it again. A
+  restart loses the NAT tables, which is still better than a worker that
+  forwards nothing.
+- **Binding the ports is a step of the service** (`ExecStartPre`,
+  `dist/natrouter-bind`), read from the same configuration file, so there
+  is one place that names the devices. It keeps the rule of section 1: a
+  port that carries a default route is refused unless
+  `NATROUTER_ALLOW_DEFAULT_ROUTE=yes` says the router is meant to take it.
+  The ports are not given back when the service stops: a router that
+  restarts should find them where it left them.
+- **Restrictions.** Root, because of VFIO and locked memory, with the file
+  system read-only apart from `/run/dpdk`. Nothing that installs a device
+  policy (`PrivateDevices`, `ProtectClock`), which would hide `/dev/vfio`
+  and `/dev/hugepages`, and no capability or system call filter: neither
+  could be tried on the card.
+- Standard output is line-buffered, so the journal gets each line when it
+  is printed.
+
+Verified: `tests/systemd-test.sh` runs the router as a transient service
+of the user's service manager (TAP devices, user namespace): READY
+received, the status line, three watchdog periods survived, statistics on
+SIGUSR1, a clean stop with exit status 0, and a frozen router ended by the
+watchdog. The end-to-end test stops one worker thread with ptrace for 4 s:
+the stall is reported, then its end, and the router forwards afterwards.
+`tests/bind-helper-test.sh` runs the bind helper against a made-up `/sys`.
+`systemd-analyze verify` accepts the unit. **Not verified: the installed
+unit as a system service on the X710**, that is the restrictions with real
+VFIO devices and hugepages, and a real bind by the helper.
+
+### The build for another machine
+
+`packaging/build-package.sh` (README, "Install on another machine").
+
+- **Two things tie the ordinary build to this machine**: `-march=native`,
+  in the router and in the DPDK installed here, and shared libraries (the
+  installed DPDK pulls 30 of them, from libarchive to libsystemd).
+- **Its own DPDK**, built from the released sources for a named
+  instruction set (`cpu_instruction_set`), static, with a short list of
+  drivers and no optional library except libnuma. The router is built for
+  the same level (`-Dmarch`) and linked with `-static`: no interpreter, no
+  shared library, any distribution.
+- **In a Debian container.** The first attempt linked the static libraries
+  of this workstation and stopped with "illegal instruction" at the first
+  instruction of the C library on an emulated Nehalem: CachyOS compiles
+  glibc for x86-64-v4 and libstdc++ for x86-64-v3. A static binary carries
+  its C library, so the library must come from a distribution compiled
+  for every x86-64 processor.
+- **The level is tested, not assumed**: the unit tests run again under
+  qemu-user with the oldest processor model the level allows. That run is
+  what found the problem above. It covers the router, the EAL start and
+  the C library; a NIC driver's code is not executed by it (the drivers
+  choose their vector paths from the processor's flags at run time).
+- x86-64-v2 is the default level: every x86-64 processor since about 2009
+  has it, the Atom-class processors of small router boxes included.
+  Measured with `bench` on this workstation (2026-12-12), against the
+  native build: IPv4 the same within 2 % (58.7 against 57.2 ns per packet
+  outbound at 1000 flows), IPv6 5 to 8 % slower (62.8 against 58.0). The
+  two builds also differ in compiler (GCC 14 in the container, 16 here).
+  `--march x86-64-v3` is there for targets known to have AVX2; it was not
+  measured.
+- A plain tarball with an install script, on the user's choice
+  (2026-12-12): `/usr/local`, the configuration in `/etc/natrouter`,
+  nothing enabled or started by the installation.
+
+Verified: the container build, the unit tests natively and on the emulated
+Nehalem, the end-to-end test and the service test run with the packaged
+binary, the install and uninstall scripts into a scratch directory. **Not
+verified: the package on a second machine**, and no driver other than
+i40e has carried traffic under the router.

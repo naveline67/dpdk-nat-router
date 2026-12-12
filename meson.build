@@ -2,13 +2,21 @@ project('dpdk-nat-router', 'cpp',
   version : '0.1.0',
   default_options : ['cpp_std=c++20', 'buildtype=release', 'warning_level=1', 'b_ndebug=false'])
 
-add_project_arguments('-march=native', language : 'cpp')
+# -Dmarch=native (the default) builds for the processor of this machine. A
+# build meant for another machine names a level every target has, e.g.
+# -Dmarch=x86-64-v2, and needs a DPDK built the same way (packaging/).
+march = get_option('march')
+if march != ''
+  add_project_arguments('-march=' + march, language : 'cpp')
+endif
+add_project_arguments('-DNR_VERSION="' + meson.project_version() + '"', language : 'cpp')
 # Static: the binary carries DPDK and its drivers, so it does not depend on
 # the loader finding libraries under /usr/local.
 dpdk = dependency('libdpdk', static : true)
 
 lib = static_library('natrouter',
-  files('src/config.cpp', 'src/fw6.cpp', 'src/nat.cpp', 'src/rules.cpp', 'src/shaper.cpp', 'src/worker.cpp', 'src/worker6.cpp'),
+  files('src/config.cpp', 'src/fw6.cpp', 'src/nat.cpp', 'src/portmap.cpp', 'src/rules.cpp', 'src/shaper.cpp', 'src/telemetry.cpp',
+        'src/worker.cpp', 'src/worker6.cpp'),
   dependencies : dpdk)
 
 executable('natrouter', 'src/main.cpp', link_with : lib, dependencies : dpdk, install : true)
@@ -22,4 +30,28 @@ test('unit', unit, timeout : 120)
 executable('bench', 'tests/bench_main.cpp', link_with : lib, dependencies : dpdk, include_directories : 'src')
 
 # Needs the real NIC: see the comment at the top of the file.
-executable('hw-steer-test', 'tests/hw_steer_test.cpp', dependencies : dpdk, include_directories : 'src')
+# Installed beside the bind helper: the way to check the steering on the NIC
+# of the machine a package goes to.
+pkglibdir = get_option('prefix') / 'lib' / 'natrouter'
+executable('hw-steer-test', 'tests/hw_steer_test.cpp', dependencies : dpdk, include_directories : 'src',
+  install : true, install_dir : pkglibdir)
+
+# What an installation has besides the binary: the service unit, the helper
+# that gives the ports to vfio-pci, the example configuration, the Grafana
+# dashboard and the documents. /etc/natrouter/natrouter.conf itself is the
+# administrator's: packaging/install.sh creates it once from the example.
+confdir = get_option('prefix') / get_option('sysconfdir') / 'natrouter'
+datadir = get_option('prefix') / get_option('datadir') / 'natrouter'
+docdir = get_option('prefix') / get_option('datadir') / 'doc' / 'natrouter'
+unit_conf = configuration_data({
+  'bindir' : get_option('prefix') / get_option('bindir'),
+  'pkglibdir' : pkglibdir,
+  'confdir' : confdir,
+  'docdir' : docdir,
+})
+configure_file(input : 'dist/systemd/natrouter.service.in', output : 'natrouter.service', configuration : unit_conf,
+  install_dir : get_option('prefix') / 'lib' / 'systemd' / 'system')
+install_data('dist/natrouter-bind', install_dir : pkglibdir, install_mode : 'rwxr-xr-x')
+install_data('natrouter.conf.example', install_dir : datadir)
+install_data('dist/grafana/natrouter-dashboard.json', 'dist/grafana/provisioning-example.yaml', install_dir : datadir / 'grafana')
+install_data('README.md', 'docs/SPEC.md', install_dir : docdir)

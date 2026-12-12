@@ -1,12 +1,19 @@
 // Unit tests. They run the real worker code single-threaded with a captured
 // TX function and a manual clock, on an EAL started without hugepages or
 // devices, so no privileges or NICs are needed.
+#include <algorithm>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rte_arp.h>
@@ -18,7 +25,9 @@
 #include <rte_thash.h>
 #include <rte_udp.h>
 
+#include "sdnotify.hpp"
 #include "shaper.hpp"
+#include "telemetry.hpp"
 #include "worker.hpp"
 
 using namespace nr;
@@ -3362,6 +3371,342 @@ static void test_fragments() {
     }
 }
 
+// ---- telemetry and the service manager ---------------------------------------
+
+// Is the text one well-formed JSON value? Enough of a parser to refuse a
+// missing comma, an open bracket or a raw control character in a string.
+static bool json_ok(const std::string& s) {
+    size_t i = 0;
+    std::function<bool()> value = [&]() -> bool {
+        if (i >= s.size()) return false;
+        if (s[i] == '{' || s[i] == '[') {
+            const bool obj = s[i] == '{';
+            const char close = obj ? '}' : ']';
+            i++;
+            if (i < s.size() && s[i] == close) { i++; return true; }
+            for (;;) {
+                if (obj) {
+                    if (i >= s.size() || s[i] != '"' || !value()) return false;
+                    if (i >= s.size() || s[i++] != ':') return false;
+                }
+                if (!value()) return false;
+                if (i >= s.size()) return false;
+                if (s[i] == ',') { i++; continue; }
+                return s[i++] == close;
+            }
+        }
+        if (s[i] == '"') {
+            for (i++; i < s.size() && s[i] != '"'; i++) {
+                if (static_cast<unsigned char>(s[i]) < 0x20) return false;
+                if (s[i] == '\\') {
+                    if (++i >= s.size()) return false;
+                    if (s[i] == 'u') { if (i + 4 >= s.size()) return false; i += 4; }
+                    else if (!std::strchr("\"\\/bfnrt", s[i])) return false;
+                }
+            }
+            return i < s.size() && s[i++] == '"';
+        }
+        for (const char* word : {"true", "false", "null"})
+            if (s.compare(i, std::strlen(word), word) == 0) { i += std::strlen(word); return true; }
+        size_t start = i;
+        while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '-' || s[i] == '.')) i++;
+        return i > start;
+    };
+    return value() && i == s.size();
+}
+
+// A one-connection HTTP server on a loopback port: keeps the request it
+// received and answers with `reply` (nothing when it is empty).
+struct HttpOnce {
+    int lfd = -1;
+    uint16_t port = 0;
+    std::string request, reply;
+    std::thread th;
+    explicit HttpOnce(std::string r) : reply(std::move(r)) {
+        lfd = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof a;
+        if (bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(lfd, 1) != 0 ||
+            getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &len) != 0)
+            return;
+        port = ntohs(a.sin_port);
+        th = std::thread([this] {
+            int c = accept(lfd, nullptr, nullptr);
+            if (c < 0) return;
+            timeval tv{2, 0};
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            char buf[4096];
+            size_t want = SIZE_MAX;
+            while (request.size() < want) {
+                ssize_t n = recv(c, buf, sizeof buf, 0);
+                if (n <= 0) break;
+                request.append(buf, static_cast<size_t>(n));
+                size_t h = request.find("\r\n\r\n"), cl = request.find("Content-Length: ");
+                if (h != std::string::npos && cl != std::string::npos)
+                    want = h + 4 + std::strtoul(request.c_str() + cl + 16, nullptr, 10);
+            }
+            if (!reply.empty()) send(c, reply.data(), reply.size(), MSG_NOSIGNAL);
+            else usleep(600000);  // the client gives up first
+            close(c);
+        });
+    }
+    ~HttpOnce() {
+        if (th.joinable()) th.join();
+        if (lfd >= 0) close(lfd);
+    }
+    std::string url(const char* path = "/v1/metrics") const { return "http://127.0.0.1:" + std::to_string(port) + path; }
+};
+
+static void test_telemetry() {
+    std::string err;
+    {   // The endpoint.
+        OtlpEndpoint e;
+        CHECK(otlp_parse_endpoint("http://127.0.0.1:9090/api/v1/otlp/v1/metrics", e, err));
+        auto* a4 = reinterpret_cast<sockaddr_in*>(&e.addr);
+        CHECK(e.addr.ss_family == AF_INET && ntohs(a4->sin_port) == 9090 && a4->sin_addr.s_addr == IP4(127, 0, 0, 1));
+        CHECK(e.host == "127.0.0.1:9090" && e.path == "/api/v1/otlp/v1/metrics");
+        CHECK(otlp_parse_endpoint("http://localhost", e, err));  // the protocol's own port and path
+        a4 = reinterpret_cast<sockaddr_in*>(&e.addr);
+        CHECK(ntohs(a4->sin_port) == 4318 && a4->sin_addr.s_addr == IP4(127, 0, 0, 1) && e.path == "/v1/metrics" && e.host == "localhost");
+        CHECK(otlp_parse_endpoint("http://[fd00::5]:4318/v1/metrics", e, err));
+        auto* a6 = reinterpret_cast<sockaddr_in6*>(&e.addr);
+        CHECK(e.addr.ss_family == AF_INET6 && ntohs(a6->sin6_port) == 4318 && !std::memcmp(&a6->sin6_addr, IP6("fd00::5").b, 16));
+        CHECK(e.host == "[fd00::5]:4318");
+        CHECK(otlp_parse_endpoint("http://[::1]", e, err) && e.addr.ss_family == AF_INET6);
+        for (const char* bad : {"", "127.0.0.1:4318", "https://127.0.0.1:4318", "http://", "http://collector.example:4318",
+                                "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:x", "http://127.0.0.1:",
+                                "http://[::1", "http://[::1]4318", "http://127.0.0.1/a b", "ftp://127.0.0.1"}) {
+            err.clear();
+            CHECK(!otlp_parse_endpoint(bad, e, err) && !err.empty());
+        }
+    }
+    {   // The settings, from the command line and from a file.
+        auto parse = [](std::vector<const char*> a, Config& c) {
+            a.insert(a.begin(), {"t", "--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1"});
+            return parse_args(static_cast<int>(a.size()), const_cast<char**>(a.data()), c);
+        };
+        Config off;
+        CHECK(parse({}, off) && off.otlp_endpoint.empty() && off.otlp_interval_s == 10);  // off unless asked for
+        Config c;
+        CHECK(parse({"--otlp-endpoint", "http://127.0.0.1:9090/api/v1/otlp/v1/metrics", "--otlp-interval", "5",
+                     "--otlp-attr", "service.instance.id=edge-1", "--otlp-attr", "site=a=b"}, c));
+        CHECK(c.otlp_endpoint == "http://127.0.0.1:9090/api/v1/otlp/v1/metrics" && c.otlp_interval_s == 5);
+        CHECK(c.otlp_attrs.size() == 2 && c.otlp_attrs[1].first == "site" && c.otlp_attrs[1].second == "a=b");
+        // The attributes of the process, with the instance replaced and one added.
+        auto res = otlp_resource(c);
+        auto get = [&res](const char* k) {
+            for (auto& [key, v] : res) if (key == k) return v;
+            return std::string("<none>");
+        };
+        CHECK(get("service.name") == "natrouter" && get("service.instance.id") == "edge-1" && get("site") == "a=b");
+        CHECK(get("host.name") != "<none>" && get("service.version") != "<none>" && res.size() == 5);
+        Config d;
+        CHECK(!parse({"--otlp-endpoint", "https://127.0.0.1"}, d));
+        CHECK(!parse({"--otlp-endpoint", "http://prometheus:9090"}, d));
+        CHECK(!parse({"--otlp-interval", "0"}, d) && !parse({"--otlp-interval", "3601"}, d) && !parse({"--otlp-interval", "5s"}, d));
+        CHECK(!parse({"--otlp-attr", "novalue"}, d) && !parse({"--otlp-attr", "=x"}, d));
+        char path[] = "/tmp/nr-conf-XXXXXX";
+        int fd = mkstemp(path);
+        const std::string text = "lan-ip 192.168.10.1/24\nwan-ip 203.0.113.2/24\nwan-gw 203.0.113.1\n"
+                                 "otlp-endpoint http://[::1]:4318   # a collector\notlp-interval 30\notlp-attr deployment.environment=lab\n";
+        CHECK(fd >= 0 && write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()));
+        if (fd >= 0) close(fd);
+        Config f;
+        const char* fa[] = {"t", "--config", path};
+        CHECK(parse_args(3, const_cast<char**>(fa), f) && f.otlp_endpoint == "http://[::1]:4318" && f.otlp_interval_s == 30);
+        CHECK(f.otlp_attrs.size() == 1 && f.otlp_attrs[0].second == "lab");
+        unlink(path);
+    }
+    {   // The builder: one sum, one gauge, strings that need escaping.
+        OtlpMetrics m({{"service.name", "nat\"router\\"}, {"note", "a\nb\tc"}}, "1.2", 1000, 2000);
+        m.sum("x.count", "{packet}", "A sum");
+        m.point(7, {{"worker", "0"}});
+        m.point(18446744073709551615ull, {{"worker", "1"}, {"reason", "ttl"}});
+        m.gauge("x.level", "", "A gauge");
+        m.point(3);
+        std::string j = m.finish();
+        CHECK(json_ok(j));
+        CHECK(j.find(R"({"key":"service.name","value":{"stringValue":"nat\"router\\"}})") != std::string::npos);
+        CHECK(j.find(R"("stringValue":"a\u000ab\u0009c")") != std::string::npos);
+        CHECK(j.find(R"("scope":{"name":"natrouter","version":"1.2"})") != std::string::npos);
+        // A sum says when it started and that it only grows; values are strings, as the protocol wants 64-bit integers.
+        CHECK(j.find(R"({"name":"x.count","unit":"{packet}","description":"A sum","sum":{"dataPoints":[{"attributes":[{"key":"worker","value":{"stringValue":"0"}}],"startTimeUnixNano":"1000","timeUnixNano":"2000","asInt":"7"},)") != std::string::npos);
+        CHECK(j.find(R"({"key":"reason","value":{"stringValue":"ttl"}}],"startTimeUnixNano":"1000","timeUnixNano":"2000","asInt":"18446744073709551615"}],"aggregationTemporality":2,"isMonotonic":true}})") != std::string::npos);
+        CHECK(j.find(R"({"name":"x.level","unit":"","description":"A gauge","gauge":{"dataPoints":[{"attributes":[],"timeUnixNano":"2000","asInt":"3"}]}})") != std::string::npos);
+        CHECK(!json_ok(j + "]") && !json_ok(j.substr(0, j.size() - 1)));  // the checker itself refuses a damaged document
+    }
+    {   // The router's document, from the counters of two workers.
+        Harness h(2);
+        h.w[0]->st.rx = 100; h.w[1]->st.rx = 250; h.w[1]->st.tx = 240;
+        h.w[1]->st.filtered = 9; h.w[0]->st.rss_mismatch = 2;
+        h.w[0]->st.handoff = 12; h.w[0]->st.handoff_wan = 5; h.w[1]->st.hairpin = 4;
+        h.sh.cfg.shape_bps[WAN] = 50000000;
+        Shaper up(50000000, 24);
+        up.sent_pkts = 77; up.sent_bytes = 7700; up.q.drops_codel = 3;
+        MetricsInput in;
+        in.cfg = &h.sh.cfg;
+        for (auto& w : h.w) in.workers.push_back(w.get());
+        in.shaper[WAN] = &up;
+        in.port[LAN].valid = true; in.port[LAN].link_up = true; in.port[LAN].speed_mbps = 10000;
+        in.port[LAN].st.ipackets = 350; in.port[LAN].st.ibytes = 35000; in.port[LAN].st.imissed = 1;
+        in.port[WAN].valid = false;  // statistics that could not be read: the port is left out
+        in.mbufs_in_use = 64; in.mbufs_total = 16383;
+        in.resource = {{"service.name", "natrouter"}};
+        in.start_ns = 5; in.now_ns = 6;
+        std::string j = otlp_metrics_json(in);
+        CHECK(json_ok(j));
+        auto has = [&j](const std::string& name, const std::string& attrs, const std::string& value) {
+            size_t at = j.find("{\"name\":\"" + name + "\"");
+            if (at == std::string::npos) return false;
+            size_t end = j.find("{\"name\":", at + 1);
+            std::string body = j.substr(at, end == std::string::npos ? end : end - at);
+            return body.find(attrs + "],") != std::string::npos &&
+                   body.find(attrs + "],\"startTimeUnixNano\":\"5\",\"timeUnixNano\":\"6\",\"asInt\":\"" + value + "\"}") + 1 +
+                   body.find(attrs + "],\"timeUnixNano\":\"6\",\"asInt\":\"" + value + "\"}") + 1 > 0;
+        };
+        auto attr = [](const char* k, const char* v) { return std::string("{\"key\":\"") + k + "\",\"value\":{\"stringValue\":\"" + v + "\"}}"; };
+        CHECK(has("natrouter.packets.received", attr("worker", "0"), "100"));
+        CHECK(has("natrouter.packets.received", attr("worker", "1"), "250"));
+        CHECK(!has("natrouter.packets.received", attr("worker", "1"), "100"));
+        CHECK(has("natrouter.packets.sent", attr("worker", "1"), "240"));
+        CHECK(has("natrouter.packets.dropped", attr("worker", "1") + "," + attr("reason", "filtered"), "9"));
+        CHECK(has("natrouter.packets.dropped", attr("worker", "0") + "," + attr("reason", "filtered"), "0"));
+        CHECK(has("natrouter.packets.handled", attr("worker", "1") + "," + attr("kind", "hairpin"), "4"));
+        CHECK(has("natrouter.rss.mismatches", attr("worker", "0"), "2"));
+        CHECK(has("natrouter.handoff.packets", attr("worker", "0") + "," + attr("port", "lan"), "7"));  // 12 in all, 5 of them from the WAN port
+        CHECK(has("natrouter.handoff.packets", attr("worker", "0") + "," + attr("port", "wan"), "5"));
+        CHECK(has("natrouter.nat.sessions.limit", "", "4096"));
+        CHECK(has("natrouter.nat.sessions", attr("worker", "0"), "0"));
+        CHECK(has("natrouter.ipv6.sessions", attr("worker", "1"), "0"));
+        CHECK(has("natrouter.port.packets", attr("port", "lan") + "," + attr("direction", "receive"), "350"));
+        CHECK(has("natrouter.port.io", attr("port", "lan") + "," + attr("direction", "receive"), "35000"));
+        CHECK(has("natrouter.port.errors", attr("port", "lan") + "," + attr("kind", "rx_missed"), "1"));
+        CHECK(has("natrouter.port.link.up", attr("port", "lan"), "1"));
+        CHECK(has("natrouter.port.link.speed", attr("port", "lan"), "10000000000"));
+        CHECK(j.find(attr("port", "wan") + "," + attr("direction", "receive")) == std::string::npos);
+        CHECK(has("natrouter.shaper.packets", attr("direction", "up"), "77"));
+        CHECK(has("natrouter.shaper.io", attr("direction", "up"), "7700"));
+        CHECK(has("natrouter.shaper.dropped", attr("direction", "up") + "," + attr("reason", "codel"), "3"));
+        CHECK(has("natrouter.shaper.rate", attr("direction", "up"), "50000000"));
+        CHECK(j.find(attr("direction", "down")) == std::string::npos);  // no download shaper
+        CHECK(has("natrouter.mbufs.in_use", "", "64") && has("natrouter.mbufs.limit", "", "16383"));
+        // Without IPv6 and without a shaper their metrics are not sent at all.
+        h.sh.cfg.v6 = false;
+        in.shaper[WAN] = nullptr;
+        j = otlp_metrics_json(in);
+        CHECK(json_ok(j) && j.find("natrouter.ipv6.sessions") == std::string::npos && j.find("natrouter.shaper") == std::string::npos);
+    }
+    {   // The request, against a server on the loopback.
+        const std::string body = "{\"resourceMetrics\":[]}";
+        OtlpEndpoint e;
+        {
+            HttpOnce srv("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+            CHECK(srv.port && otlp_parse_endpoint(srv.url("/api/v1/otlp/v1/metrics"), e, err));
+            err.clear();
+            CHECK(otlp_post(e, body, 2000, err) == 200 && err.empty());
+            srv.th.join();
+            CHECK(srv.request.rfind("POST /api/v1/otlp/v1/metrics HTTP/1.1\r\n", 0) == 0);
+            CHECK(srv.request.find("\r\nHost: 127.0.0.1:" + std::to_string(srv.port) + "\r\n") != std::string::npos);
+            CHECK(srv.request.find("\r\nContent-Type: application/json\r\n") != std::string::npos);
+            CHECK(srv.request.find("\r\nContent-Length: " + std::to_string(body.size()) + "\r\n") != std::string::npos);
+            CHECK(srv.request.size() > body.size() && srv.request.compare(srv.request.size() - body.size() - 4, std::string::npos, "\r\n\r\n" + body) == 0);
+        }
+        {   // A body larger than a socket buffer arrives whole.
+            HttpOnce srv("HTTP/1.1 204 No Content\r\n\r\n");
+            std::string big(3 << 20, 'x');
+            CHECK(otlp_parse_endpoint(srv.url(), e, err) && otlp_post(e, big, 5000, err) == 204);
+            srv.th.join();
+            CHECK(srv.request.size() > big.size() && srv.request.compare(srv.request.size() - big.size(), std::string::npos, big) == 0);
+        }
+        {   // A refusal: the status, and the server's words for the log.
+            HttpOnce srv("HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\n\r\nunsupported\r\nencoding");
+            CHECK(otlp_parse_endpoint(srv.url(), e, err) && otlp_post(e, body, 2000, err) == 400);
+            CHECK(err == "unsupported  encoding");
+        }
+        {   // Not HTTP at all.
+            HttpOnce srv("hello\r\n");
+            CHECK(otlp_parse_endpoint(srv.url(), e, err) && otlp_post(e, body, 2000, err) == -1 && !err.empty());
+        }
+        {   // A server that takes the request and says nothing: given up at the deadline.
+            HttpOnce srv("");
+            CHECK(otlp_parse_endpoint(srv.url(), e, err));
+            uint64_t t0 = unix_ns();
+            CHECK(otlp_post(e, body, 200, err) == -1 && err.find("timed out") != std::string::npos);
+            uint64_t ms = (unix_ns() - t0) / 1000000;
+            CHECK(ms >= 150 && ms < 500);
+        }
+        {   // Nothing listens there.
+            int fd = socket(AF_INET, SOCK_STREAM, 0);  // a port of the loopback that is free: bound, never listening
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            socklen_t len = sizeof a;
+            CHECK(bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+            uint16_t port = ntohs(a.sin_port);
+            CHECK(otlp_parse_endpoint("http://127.0.0.1:" + std::to_string(port), e, err));
+            CHECK(otlp_post(e, body, 500, err) == -1 && err.find("connect") != std::string::npos);
+            close(fd);
+        }
+    }
+}
+
+static void test_sd_notify() {
+    char saved[256] = "";
+    if (const char* old = std::getenv("NOTIFY_SOCKET")) std::snprintf(saved, sizeof saved, "%s", old);
+    unsetenv("NOTIFY_SOCKET");
+    CHECK(!sd_notify("READY=1"));  // not under a service manager: nothing is sent
+    auto listen_on = [](const std::string& name) {
+        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        std::memcpy(sa.sun_path, name.data(), name.size());
+        if (name[0] == '@') sa.sun_path[0] = 0;
+        CHECK(fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&sa), static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + name.size())) == 0);
+        return fd;
+    };
+    auto received = [](int fd) {
+        char b[256];
+        ssize_t n = recv(fd, b, sizeof b, 0);
+        return n < 0 ? std::string("<nothing>") : std::string(b, static_cast<size_t>(n));
+    };
+    {   // A socket in the file system.
+        std::string path = "/tmp/nr-notify-" + std::to_string(getpid());
+        unlink(path.c_str());
+        int fd = listen_on(path);
+        setenv("NOTIFY_SOCKET", path.c_str(), 1);
+        CHECK(sd_notify("READY=1") && received(fd) == "READY=1");
+        CHECK(sd_notify("STATUS=4 worker(s), LAN link up 10000 Mbit/s") && received(fd) == "STATUS=4 worker(s), LAN link up 10000 Mbit/s");
+        CHECK(received(fd) == "<nothing>");
+        close(fd);
+        unlink(path.c_str());
+        CHECK(!sd_notify("WATCHDOG=1"));  // the socket is gone: reported, and no harm done
+    }
+    {   // An abstract socket, as systemd names it in a container.
+        std::string name = "@nr-notify-" + std::to_string(getpid());
+        int fd = listen_on(name);
+        setenv("NOTIFY_SOCKET", name.c_str(), 1);
+        CHECK(sd_notify("WATCHDOG=1") && received(fd) == "WATCHDOG=1");
+        close(fd);
+    }
+    setenv("NOTIFY_SOCKET", "relative/path", 1);
+    CHECK(!sd_notify("READY=1"));
+    if (saved[0]) setenv("NOTIFY_SOCKET", saved, 1); else unsetenv("NOTIFY_SOCKET");
+
+    unsetenv("WATCHDOG_USEC");
+    unsetenv("WATCHDOG_PID");
+    CHECK(sd_watchdog_ms() == 0);
+    setenv("WATCHDOG_USEC", "30000000", 1);
+    CHECK(sd_watchdog_ms() == 30000);
+    setenv("WATCHDOG_PID", std::to_string(getpid()).c_str(), 1);
+    CHECK(sd_watchdog_ms() == 30000);
+    setenv("WATCHDOG_PID", "1", 1);  // meant for another process
+    CHECK(sd_watchdog_ms() == 0);
+    unsetenv("WATCHDOG_USEC");
+    unsetenv("WATCHDOG_PID");
+}
+
 static void test_clock() {
     const uint64_t hz = rte_get_tsc_hz();
     uint64_t prev = 0;
@@ -3374,6 +3719,461 @@ static void test_clock() {
     }
     uint64_t a = clock_ms(), b = clock_ns();
     CHECK(b / 1000000 >= a && b / 1000000 - a <= 1000);
+}
+
+// ---- port mappings asked by LAN hosts (NAT-PMP, PCP) -------------------------
+
+// A request to the router's port 5351, from a LAN host.
+static rte_mbuf* mk_pm(Harness& h, uint8_t smac, rte_be32_t sip, uint16_t sp, const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> l4(8 + payload.size());
+    put<uint16_t>(l4.data(), rte_cpu_to_be_16(sp));
+    put<uint16_t>(l4.data() + 2, rte_cpu_to_be_16(5351));
+    put<uint16_t>(l4.data() + 4, rte_cpu_to_be_16(static_cast<uint16_t>(l4.size())));
+    std::memcpy(l4.data() + 8, payload.data(), payload.size());
+    rte_mbuf* m = mk_ip(h, LAN, smac, sip, LAN_IP, IPPROTO_UDP, l4.data(), static_cast<unsigned>(l4.size()));
+    put<uint16_t>(l4h(m) + UDP_CSUM, rte_ipv4_udptcp_cksum(reinterpret_cast<rte_ipv4_hdr*>(iph(m)), l4h(m)));
+    return m;
+}
+static void w16(std::vector<uint8_t>& v, unsigned o, uint16_t x) { put<uint16_t>(v.data() + o, rte_cpu_to_be_16(x)); }
+static void w32(std::vector<uint8_t>& v, unsigned o, uint32_t x) { put<uint32_t>(v.data() + o, rte_cpu_to_be_32(x)); }
+static uint16_t r16(const std::vector<uint8_t>& v, unsigned o) { return rte_be_to_cpu_16(ld16(v.data() + o)); }
+static uint32_t r32(const std::vector<uint8_t>& v, unsigned o) { return rte_be_to_cpu_32(ld32(v.data() + o)); }
+// NAT-PMP: op 1 = UDP, 2 = TCP.
+static std::vector<uint8_t> pmp_map(uint8_t op, uint16_t iport, uint16_t eport, uint32_t life) {
+    std::vector<uint8_t> v(12);
+    v[1] = op;
+    w16(v, 4, iport); w16(v, 6, eport); w32(v, 8, life);
+    return v;
+}
+// PCP MAP; the nonce is twelve times one byte.
+static std::vector<uint8_t> pcp_map(rte_be32_t client, uint8_t nonce, uint8_t proto, uint16_t iport, uint16_t eport,
+                                    uint32_t life) {
+    std::vector<uint8_t> v(60);
+    v[0] = 2; v[1] = 1;
+    w32(v, 4, life);
+    v[18] = v[19] = 0xff;
+    put(v.data() + 20, client);
+    std::memset(v.data() + 24, nonce, 12);
+    v[36] = proto;
+    w16(v, 40, iport); w16(v, 42, eport);
+    return v;
+}
+// The one frame the router sent, checked as its answer to (host, sp); gives the payload.
+static std::vector<uint8_t> pm_answer(Harness& h, rte_be32_t host, uint16_t sp, uint8_t mac) {
+    std::vector<uint8_t> r;
+    CHECK(h.out.size() == 1);
+    if (h.out.size() == 1) {
+        rte_mbuf* o = h.out[0].m;
+        unsigned ulen = rte_be_to_cpu_16(ld16(l4h(o) + 4));
+        CHECK(h.out[0].port == h.sh.cfg.port[LAN] && etype(o) == RTE_ETHER_TYPE_IPV4 && same_mac(edst(o), MAC(mac)));
+        CHECK(src(o) == LAN_IP && dst(o) == host && sport(o) == 5351 && dport(o) == sp && csums_ok(o));
+        CHECK(rte_pktmbuf_pkt_len(o) == RTE_MAX(14 + 20 + ulen, 60u) && o->nb_segs == 1);
+        CHECK(rte_be_to_cpu_16(ld16(iph(o) + IPH_TOTLEN)) == 20 + ulen && ulen >= 8);
+        if (ulen >= 8) r.assign(l4h(o) + 8, l4h(o) + ulen);
+    }
+    h.clear();
+    return r;
+}
+static unsigned pins(Harness& h) { unsigned n = 0; for (auto& x : h.w) n += x->nat.pins_in_use(); return n; }
+static void portmap_lan(Config& c) { c.portmap.push_back({IP4(192, 168, 10, 0), IP4(255, 255, 255, 0)}); }
+// An inside port of `host`, at or above `from`, whose endpoint the given worker owns.
+static uint16_t port_of(Harness& h, rte_be32_t host, unsigned worker, uint16_t from) {
+    while (h.sh.steer.inside(host, rte_cpu_to_be_16(from)) != worker) from++;
+    return from;
+}
+
+static void test_portmap() {
+    {   // Off unless configured: the request is not for the router.
+        Harness h(4);
+        nic_rx(h, LAN, mk_pm(h, 0x25, A, 4000, pmp_map(1, 6881, 6881, 3600)));
+        CHECK(h.out.empty() && h.total().not_for_us == 1 && h.mappings() == 0);
+    }
+    Harness h(4, false, 1024, 65535, true, portmap_lan);
+    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    auto ask = [&h](uint16_t sp, const std::vector<uint8_t>& q) {
+        nic_rx(h, LAN, mk_pm(h, 0x25, A, sp, q));
+        return pm_answer(h, A, sp, 0x25);
+    };
+    auto handled = [&h](uint64_t WorkerStats::* f) { uint64_t n = 0; for (auto& x : h.w) n += (*x).st.*f; return n; };
+
+    // NAT-PMP: the public address, and the seconds since the router started.
+    auto r = ask(4000, {0, 0});
+    CHECK(r.size() == 12 && r[0] == 0 && r[1] == 128 && r16(r, 2) == 0 && r32(r, 4) == 1000 && ld32(r.data() + 8) == WAN_IP);
+
+    // A UDP port for A:6881. The public port is one of the worker that owns
+    // the inside endpoint: a suggested port of another worker is not given.
+    const unsigned own = h.sh.steer.inside(A, RTE_BE16(6881));
+    uint16_t foreign = 6881;
+    while (h.sh.steer.pub[foreign] == own) foreign++;
+    r = ask(4000, pmp_map(1, 6881, foreign, 3600));
+    CHECK(r.size() == 16 && r[0] == 0 && r[1] == 129 && r16(r, 2) == 0 && r16(r, 8) == 6881 && r32(r, 12) == 3600);
+    if (r.size() != 16) return;
+    const uint16_t E = r16(r, 10);
+    CHECK(E >= 1024 && E != foreign && h.sh.steer.pub[E] == own);
+    CHECK(h.mappings() == 1 && h.sessions() == 0 && h.w[own]->nat.pins_in_use() == 1 && pins(h) == 1);
+    // The request is the only thing that crossed, when the NIC put it on another queue than the owner's.
+    CHECK(h.total().handoff == (h.sh.steer.inside(A, RTE_BE16(4000)) != own));
+    CHECK(handled(&WorkerStats::portmap) == 2 && handled(&WorkerStats::portmap_refused) == 0);
+
+    // Anyone reaches A:6881 from outside, A answers from the same public port,
+    // and the NIC delivers both directions to the worker that has the mapping.
+    const uint64_t crossed = h.total().handoff;
+    for (rte_be32_t rem : {R1, R2}) {
+        CHECK(nic_rx(h, WAN, mk_udp(h, WAN, 0x99, rem, 5000, WAN_IP, E)) == own);
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        rte_mbuf* o = h.out[0].m;
+        CHECK(h.out[0].port == LANP && src(o) == rem && sport(o) == 5000 && dst(o) == A && dport(o) == 6881 && csums_ok(o));
+        h.clear();
+        CHECK(nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 6881, rem, 5000)) == own);
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        o = h.out[0].m;
+        CHECK(h.out[0].port == WANP && src(o) == WAN_IP && sport(o) == E && dst(o) == rem && dport(o) == 5000 && csums_ok(o));
+        h.clear();
+    }
+    CHECK(h.total().handoff == crossed && h.total().rss_mismatch == 0 && h.sessions() == 2 && h.mappings() == 1);
+    // Another LAN host reaches it through the public address.
+    nic_rx(h, LAN, mk_udp(h, LAN, 0x26, B, 5555, WAN_IP, E));
+    CHECK(h.out.size() == 1 && h.total().hairpin == 1);
+    if (h.out.size() == 1) CHECK(h.out[0].port == LANP && src(h.out[0].m) == WAN_IP && dst(h.out[0].m) == A && dport(h.out[0].m) == 6881);
+    h.clear();
+
+    // The same number in TCP is closed until it is asked for; then it is the same number.
+    nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 5000, WAN_IP, E, TCP_SYN));
+    CHECK(h.out.empty() && h.total().no_mapping == 1);
+    r = ask(4001, pmp_map(2, 6881, 0, 3600));
+    CHECK(r.size() == 16 && r[1] == 130 && r16(r, 2) == 0 && r16(r, 10) == E && pins(h) == 2);
+    nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 5000, WAN_IP, E, TCP_SYN));
+    CHECK(h.out.size() == 1);
+    if (h.out.size() == 1) CHECK(dst(h.out[0].m) == A && dport(h.out[0].m) == 6881 && csums_ok(h.out[0].m));
+    h.clear();
+
+    // The sessions end; the mappings stay for the time asked.
+    h.advance(1800 * 1000);
+    h.expire_all();
+    CHECK(h.sessions() == 0 && h.mappings() == 2 && pins(h) == 2);
+    // Asked again: the same port for a new time, whatever is suggested.
+    r = ask(4002, pmp_map(1, 6881, foreign, 3600));
+    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) == E && r32(r, 4) == 2800 && pins(h) == 2);
+    h.advance(1900 * 1000);  // the TCP one is over (3600 s), the UDP one has 1700 s left
+    h.expire_all();
+    CHECK(h.mappings() == 1 && pins(h) == 1);
+    const uint64_t closed = h.total().no_mapping;
+    nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 5000, WAN_IP, E, TCP_SYN));
+    CHECK(h.out.empty() && h.total().no_mapping == closed + 1);
+    nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 5000, WAN_IP, E));
+    CHECK(h.out.size() == 1 && h.sessions() == 1);
+    h.clear();
+    // Removed while a flow is alive: the flow goes on, nobody new comes in,
+    // and the mapping ends with its last session like any other.
+    r = ask(4003, pmp_map(1, 6881, 0, 0));
+    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 8) == 6881 && r16(r, 10) == 0 && r32(r, 12) == 0);
+    CHECK(pins(h) == 0 && h.mappings() == 1);
+    nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 5000, WAN_IP, E));
+    CHECK(h.out.size() == 1);
+    h.clear();
+    nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R2, 5000, WAN_IP, E));
+    CHECK(h.out.empty() && h.total().filtered == 1);
+    h.advance(121 * 1000);
+    h.expire_all();
+    CHECK(h.mappings() == 0 && h.sessions() == 0);
+    r = ask(4003, pmp_map(1, 6881, 0, 0));  // removing what is not there is no error
+    CHECK(r.size() == 16 && r16(r, 2) == 0);
+
+    // An endpoint that already sent something keeps the public port it has.
+    nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 7000, R1, 53));
+    CHECK(h.out.size() == 1);
+    if (h.out.size() != 1) return;
+    const uint16_t X = sport(h.out[0].m);
+    h.clear();
+    r = ask(4004, pmp_map(1, 7000, 7000, 600));
+    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) == X && r32(r, 12) == 600 && h.mappings() == 1 && pins(h) == 1);
+    nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R2, 9999, WAN_IP, X));
+    CHECK(h.out.size() == 1);
+    if (h.out.size() == 1) CHECK(dst(h.out[0].m) == A && dport(h.out[0].m) == 7000);
+    h.clear();
+    h.advance(601 * 1000);
+    h.expire_all();
+    CHECK(h.mappings() == 0 && pins(h) == 0);
+
+    // A suggested port is given when the owner of the endpoint owns it and it is free.
+    const unsigned own2 = h.sh.steer.inside(A, RTE_BE16(7100));
+    uint16_t S = 20000;
+    while (h.sh.steer.pub[S] != own2) S++;
+    r = ask(4005, pmp_map(1, 7100, S, 600));
+    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) == S);
+    r = ask(4005, pmp_map(1, port_of(h, A, own2, 7101), S, 600));  // taken now
+    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) != S && r16(r, 10) != 0 && h.sh.steer.pub[r16(r, 10)] == own2);
+
+    // The time asked is kept between two minutes and a day.
+    r = ask(4006, pmp_map(1, 7200, 0, 5));
+    CHECK(r.size() == 16 && r32(r, 12) == 120);
+    r = ask(4006, pmp_map(2, 7200, 0, 1000000));
+    CHECK(r.size() == 16 && r32(r, 12) == 86400);
+
+    // Refused: an inside port below 1024; an opcode that does not exist.
+    const unsigned before = pins(h);
+    r = ask(4007, pmp_map(2, 445, 445, 600));
+    CHECK(r.size() == 16 && r[1] == 130 && r16(r, 2) == 2 && r16(r, 8) == 445 && r16(r, 10) == 0 && r32(r, 12) == 0);
+    r = ask(4007, {0, 3, 0, 0});
+    CHECK(r.size() == 8 && r[1] == 131 && r16(r, 2) == 5);
+    CHECK(pins(h) == before && handled(&WorkerStats::portmap_refused) == 2);
+    // Not answered: an answer, a request cut short, a wrong checksum.
+    nic_rx(h, LAN, mk_pm(h, 0x25, A, 4008, {0, 129, 0, 0}));
+    nic_rx(h, LAN, mk_pm(h, 0x25, A, 4008, {0, 1, 0, 0, 0x1b, 0x58}));
+    rte_mbuf* bad = mk_pm(h, 0x25, A, 4008, pmp_map(1, 7300, 0, 600));
+    l4h(bad)[8 + 5] ^= 1;
+    nic_rx(h, LAN, bad);
+    CHECK(h.out.empty() && handled(&WorkerStats::portmap_drop) == 3 && pins(h) == before);
+
+    // NAT-PMP, no port and no time: every mapping of the host in that
+    // protocol, on whichever worker it is. One answer.
+    {
+        Harness g(4, false, 1024, 65535, true, portmap_lan);
+        auto gask = [&g](uint8_t mac, rte_be32_t host, const std::vector<uint8_t>& q) {
+            nic_rx(g, LAN, mk_pm(g, mac, host, 4000, q));
+            return pm_answer(g, host, 4000, mac);
+        };
+        for (unsigned w = 0; w < 4; w++)
+            for (uint16_t k = 0; k < 2; k++) {
+                r = gask(0x25, A, pmp_map(1, port_of(g, A, w, static_cast<uint16_t>(9000 + 1000 * k)), 0, 600));
+                CHECK(r.size() == 16 && r16(r, 2) == 0);
+            }
+        gask(0x25, A, pmp_map(2, 9000, 0, 600));
+        gask(0x26, B, pmp_map(1, 9000, 0, 600));
+        for (auto& x : g.w) CHECK(x->nat.pins_in_use() >= 2);
+        CHECK(pins(g) == 10 && g.mappings() == 10);
+        r = gask(0x25, A, pmp_map(1, 0, 0, 0));
+        CHECK(r.size() == 16 && r[1] == 129 && r16(r, 2) == 0 && r16(r, 8) == 0 && r16(r, 10) == 0 && r32(r, 12) == 0);
+        CHECK(pins(g) == 2 && g.mappings() == 2);  // A's TCP one and B's are not concerned
+    }
+
+    // A host has at most PIN_PER_HOST of them on a worker; another host is not affected.
+    {
+        Harness g(4, false, 1024, 65535, true, portmap_lan);
+        uint16_t ip = 10000;
+        for (unsigned k = 0; k <= PIN_PER_HOST; k++, ip++) {
+            ip = port_of(g, A, 2, ip);
+            nic_rx(g, LAN, mk_pm(g, 0x25, A, 4000, pmp_map(1, ip, 0, 600)));
+            r = pm_answer(g, A, 4000, 0x25);
+            CHECK(r.size() == 16 && r16(r, 2) == (k < PIN_PER_HOST ? 0 : 4) && (r16(r, 10) != 0) == (k < PIN_PER_HOST));
+        }
+        nic_rx(g, LAN, mk_pm(g, 0x26, B, 4000, pmp_map(1, port_of(g, B, 2, 10000), 0, 600)));
+        r = pm_answer(g, B, 4000, 0x26);
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && g.w[2]->nat.pins_in_use() == PIN_PER_HOST + 1);
+    }
+
+    // A port given on request is out of the pool, and back in it afterwards.
+    {
+        Harness g(1, false, 2000, 2003, true, portmap_lan);
+        nic_rx(g, LAN, mk_pm(g, 0x25, A, 4000, pmp_map(1, 6881, 2002, 600)));
+        r = pm_answer(g, A, 4000, 0x25);
+        CHECK(r.size() == 16 && r16(r, 10) == 2002);
+        bool seen[4] = {};
+        for (uint16_t k = 0; k < 4; k++) {
+            g.in(0, mk_udp(g, LAN, 0x26, B, static_cast<uint16_t>(3000 + k), R1, 53));
+            if (g.out.size() == 1) seen[sport(g.out[0].m) - 2000] = true;
+            g.clear();
+        }
+        CHECK(seen[0] && seen[1] && !seen[2] && seen[3] && g.total().no_port == 1);
+        nic_rx(g, LAN, mk_pm(g, 0x25, A, 4000, pmp_map(1, 6882, 0, 600)));  // no port left to give
+        r = pm_answer(g, A, 4000, 0x25);
+        CHECK(r.size() == 16 && r16(r, 2) == 4 && r16(r, 10) == 0);
+        nic_rx(g, LAN, mk_pm(g, 0x25, A, 4000, pmp_map(1, 6881, 0, 0)));
+        pm_answer(g, A, 4000, 0x25);
+        g.in(0, mk_udp(g, LAN, 0x26, B, 3003, R1, 53));
+        CHECK(g.out.size() == 1);
+        if (g.out.size() == 1) CHECK(sport(g.out[0].m) == 2002);
+        g.clear();
+    }
+
+    // Only the hosts named may ask. The endpoint of a forward and the DMZ host
+    // are told the port they have already, and nothing is created. A firewall
+    // rule still decides who comes in on a mapping a host asked for.
+    {
+        Harness g(4, false, 1024, 65535, true, [](Config& c) {
+            c.portmap.push_back({IP4(192, 168, 10, 25), IP4(255, 255, 255, 255)});
+            c.portmap.push_back({IP4(192, 168, 10, 30), IP4(255, 255, 255, 255)});
+            add_fwd(c, "udp:5000-5003:192.168.10.25:6000");
+            c.snat.dmz = IP4(192, 168, 10, 30);
+            add_fw(c, "in deny udp from 8.8.8.8 to 192.168.10.25 port 6881");
+        });
+        g.sh.neigh.learn(LAN, IP4(192, 168, 10, 30), MAC(0x30), g.now, true);
+        nic_rx(g, LAN, mk_pm(g, 0x26, B, 4000, pmp_map(1, 6881, 0, 600)));
+        r = pm_answer(g, B, 4000, 0x26);
+        CHECK(r.size() == 16 && r16(r, 2) == 2 && r16(r, 10) == 0 && pins(g) == 0);
+        nic_rx(g, LAN, mk_pm(g, 0x26, B, 4000, {0, 0}));
+        r = pm_answer(g, B, 4000, 0x26);
+        CHECK(r.size() == 12 && r16(r, 2) == 2 && ld32(r.data() + 8) == 0);
+        nic_rx(g, LAN, mk_pm(g, 0x25, A, 4000, pmp_map(1, 6002, 0, 600)));
+        r = pm_answer(g, A, 4000, 0x25);
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) == 5002 && r32(r, 12) == 600);
+        nic_rx(g, LAN, mk_pm(g, 0x30, IP4(192, 168, 10, 30), 4000, pmp_map(2, 7777, 0, 600)));
+        r = pm_answer(g, IP4(192, 168, 10, 30), 4000, 0x30);
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) == 7777);
+        CHECK(pins(g) == 0 && g.mappings() == 0);
+        nic_rx(g, LAN, mk_pm(g, 0x25, A, 4000, pmp_map(1, 6881, 0, 600)));
+        r = pm_answer(g, A, 4000, 0x25);
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && pins(g) == 1);
+        if (r.size() != 16) return;
+        nic_rx(g, WAN, mk_udp(g, WAN, 0x99, R1, 5000, WAN_IP, r16(r, 10)));
+        CHECK(g.out.empty() && g.total().fw_in == 1 && g.sessions() == 0);
+        nic_rx(g, WAN, mk_udp(g, WAN, 0x99, R2, 5000, WAN_IP, r16(r, 10)));
+        CHECK(g.out.size() == 1 && g.sessions() == 1);
+        g.clear();
+    }
+
+    // PCP (version 2) on the same port.
+    {
+        Harness g(4, false, 1024, 65535, true, portmap_lan);
+        auto gask = [&g](const std::vector<uint8_t>& q) {
+            nic_rx(g, LAN, mk_pm(g, 0x25, A, 4100, q));
+            return pm_answer(g, A, 4100, 0x25);
+        };
+        uint8_t wan_mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        put(wan_mapped + 12, WAN_IP);
+        auto q = pcp_map(A, 0x11, IPPROTO_UDP, 6900, 0, 7200);
+        r = gask(q);
+        CHECK(r.size() == 60 && r[0] == 2 && r[1] == 0x81 && r[2] == 0 && r[3] == 0 && r32(r, 4) == 7200 && r32(r, 8) == 1000);
+        if (r.size() != 60) return;
+        const uint16_t P = r16(r, 42);
+        CHECK(std::all_of(r.begin() + 12, r.begin() + 24, [](uint8_t b) { return b == 0; }));
+        CHECK(std::memcmp(r.data() + 24, q.data() + 24, 12) == 0 && r[36] == IPPROTO_UDP && r16(r, 40) == 6900);
+        CHECK(P >= 1024 && g.sh.steer.pub[P] == g.sh.steer.inside(A, RTE_BE16(6900)));
+        CHECK(std::memcmp(r.data() + 44, wan_mapped, 16) == 0 && pins(g) == 1);
+        nic_rx(g, WAN, mk_udp(g, WAN, 0x99, R1, 5000, WAN_IP, P));
+        CHECK(g.out.size() == 1);
+        if (g.out.size() == 1) CHECK(dst(g.out[0].m) == A && dport(g.out[0].m) == 6900);
+        g.clear();
+        // Only the nonce it was made with renews or removes it.
+        r = gask(pcp_map(A, 0x22, IPPROTO_UDP, 6900, 0, 7200));
+        CHECK(r.size() == 60 && r[1] == 0x81 && r[3] == 2 && r32(r, 4) == 1800);
+        r = gask(pcp_map(A, 0x22, IPPROTO_UDP, 6900, 0, 0));
+        CHECK(r.size() == 60 && r[3] == 2 && pins(g) == 1);
+        r = gask(pcp_map(A, 0x11, IPPROTO_UDP, 6900, 1, 600));
+        CHECK(r.size() == 60 && r[3] == 0 && r16(r, 42) == P && r32(r, 4) == 600);
+        r = gask(pcp_map(A, 0x11, IPPROTO_UDP, 6900, 0, 0));
+        CHECK(r.size() == 60 && r[3] == 0 && r32(r, 4) == 0 && pins(g) == 0 && g.mappings() == 1);  // the session of R1 keeps it
+        // A request must come from the address it names.
+        r = gask(pcp_map(B, 0x11, IPPROTO_UDP, 6901, 0, 600));
+        CHECK(r.size() == 60 && r[3] == 12);
+        // Options: one the sender requires is refused, an optional one is ignored and not returned.
+        q = pcp_map(A, 0x11, IPPROTO_TCP, 6901, 0, 600);
+        q.resize(80);
+        q[60] = 1; q[63] = 16;  // THIRD_PARTY
+        r = gask(q);
+        CHECK(r.size() == 80 && r[3] == 5);
+        q.resize(64);
+        q[60] = 200; q[63] = 0;
+        r = gask(q);
+        CHECK(r.size() == 60 && r[3] == 0 && r[36] == IPPROTO_TCP && r16(r, 42) != 0);
+        q[63] = 8;  // longer than the request
+        r = gask(q);
+        CHECK(r.size() == 64 && r[3] == 6);
+        // Every protocol at once, a protocol without ports: not implemented. No inside port: malformed.
+        r = gask(pcp_map(A, 0x11, 0, 0, 0, 600));
+        CHECK(r.size() == 60 && r[3] == 9);
+        r = gask(pcp_map(A, 0x11, 47, 0, 0, 600));
+        CHECK(r.size() == 60 && r[3] == 9);
+        r = gask(pcp_map(A, 0x11, IPPROTO_TCP, 0, 0, 600));
+        CHECK(r.size() == 60 && r[3] == 3);
+        r = gask(pcp_map(A, 0x11, IPPROTO_TCP, 80, 0, 600));  // below 1024
+        CHECK(r.size() == 60 && r[3] == 2);
+        // ANNOUNCE is answered with the epoch, PEER is not implemented.
+        q = pcp_map(A, 0, 0, 0, 0, 0);
+        q.resize(24);
+        q[1] = 0;
+        r = gask(q);
+        CHECK(r.size() == 24 && r[0] == 2 && r[1] == 0x80 && r[3] == 0 && r32(r, 4) == 0 && r32(r, 8) == 1000);
+        q.resize(80);
+        q[1] = 2;
+        r = gask(q);
+        CHECK(r.size() == 80 && r[1] == 0x82 && r[3] == 4);
+        // A length that is not a multiple of four; a version that is neither protocol.
+        q = pcp_map(A, 0x11, IPPROTO_UDP, 6902, 0, 600);
+        q.resize(62);
+        r = gask(q);
+        CHECK(r.size() == 64 && r[3] == 3);
+        r = gask({1, 1, 0, 0});
+        CHECK(r.size() == 24 && r[0] == 2 && r[1] == 0x81 && r[3] == 1);
+        CHECK(pins(g) == 1);  // the TCP one made with the optional option
+        // NAT-PMP may renew what PCP made: it has no nonce to show.
+        r = gask(pmp_map(2, 6901, 0, 300));
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && r32(r, 12) == 300 && pins(g) == 1);
+    }
+
+    // After its start the router tells the hosts, ten times, that it knows no
+    // mapping any more: worker 0, on each network whose hosts may ask.
+    {
+        Harness g(2, false, 1024, 65535, true, portmap_lan);
+        g.sh.cfg.ra = false;
+        unsigned frames = 0, rounds = 0;
+        uint64_t last = 0, gap = 0;
+        for (unsigned ms = 0; ms < 300000; ms += 50, g.advance(50)) {
+            g.w[1]->tick(g.now);
+            g.w[0]->tick(g.now);
+            g.pump();
+            if (g.out.empty()) continue;
+            CHECK(g.out.size() == 2);
+            for (size_t i = 0; i < g.out.size(); i++) {
+                rte_mbuf* o = g.out[i].m;
+                const uint8_t* pl = l4h(o) + 8;
+                CHECK(g.out[i].port == g.sh.cfg.port[LAN] && same_mac(edst(o), rte_ether_addr{{1, 0, 0x5e, 0, 0, 1}}));
+                CHECK(src(o) == LAN_IP && dst(o) == IP4(224, 0, 0, 1) && sport(o) == 5351 && dport(o) == 5350 && csums_ok(o));
+                CHECK(iph(o)[IPH_TTL] == 1 && rte_pktmbuf_pkt_len(o) >= 60);
+                const unsigned n = rte_be_to_cpu_16(ld16(l4h(o) + 4)) - 8u;
+                if (i == 0) CHECK(n == 12 && pl[0] == 0 && pl[1] == 128 && ld32(pl + 8) == WAN_IP);
+                else CHECK(n == 24 && pl[0] == 2 && pl[1] == 0x80 && pl[3] == 0);
+                CHECK(rte_be_to_cpu_32(ld32(pl + (i ? 8 : 4))) == (g.now - g.sh.start_ms) / 1000);
+            }
+            frames += static_cast<unsigned>(g.out.size());
+            if (rounds) { CHECK(ms - last >= gap * 2 && ms - last >= 250); gap = ms - last; }
+            last = ms;
+            rounds++;
+            g.clear();
+        }
+        CHECK(rounds == 10 && frames == 20 && gap == 64000);
+    }
+
+    // No more than 100 requests a second are answered by a worker.
+    {
+        Harness g(1, false, 1024, 65535, true, portmap_lan);
+        for (int i = 0; i < 150; i++) g.in(0, mk_pm(g, 0x25, A, 4000, {0, 0}));
+        CHECK(g.out.size() == 100 && g.w[0]->st.portmap == 100 && g.w[0]->st.portmap_drop == 50);
+        g.clear();
+        g.advance(1000);
+        g.in(0, mk_pm(g, 0x25, A, 4000, {0, 0}));
+        CHECK(g.out.size() == 1);
+    }
+
+    // The setting: off, every LAN network, or ranges inside them.
+    {
+        auto parse = [](std::vector<const char*> a, Config& c) {
+            a.insert(a.begin(), "t");
+            for (const char* x : {"--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1",
+                                  "--lan-net", "20=192.168.20.1/24"})
+                a.push_back(x);
+            return parse_args(static_cast<int>(a.size()), const_cast<char**>(a.data()), c);
+        };
+        Config off, all, two, part, undone, narrowed;
+        CHECK(parse({}, off) && off.portmap.empty());
+        CHECK(parse({"--portmap", "on"}, all) && all.portmap.size() == 2 && all.portmap_net(0) && all.portmap_net(1));
+        CHECK(all.portmap_ok(IP4(192, 168, 10, 7)) && all.portmap_ok(IP4(192, 168, 20, 7)) && !all.portmap_ok(IP4(192, 168, 30, 7)));
+        CHECK(parse({"--portmap", "192.168.10.0/24", "--portmap", "192.168.20.7"}, two) && two.portmap.size() == 2);
+        CHECK(two.portmap_ok(IP4(192, 168, 10, 200)) && two.portmap_ok(IP4(192, 168, 20, 7)) && !two.portmap_ok(IP4(192, 168, 20, 8)));
+        CHECK(two.portmap_net(0) && two.portmap_net(1));
+        CHECK(parse({"--portmap", "192.168.10.77/26"}, part) && part.portmap_net(0) && !part.portmap_net(1));
+        CHECK(part.portmap_ok(IP4(192, 168, 10, 65)) && !part.portmap_ok(IP4(192, 168, 10, 5)));
+        CHECK(parse({"--portmap", "on", "--portmap", "off"}, undone) && undone.portmap.empty());
+        CHECK(parse({"--portmap", "on", "--portmap", "192.168.20.0/24"}, narrowed) && narrowed.portmap.size() == 1 &&
+              !narrowed.portmap_net(0) && narrowed.portmap_net(1));
+        for (const char* bad : {"192.168.0.0/16", "10.0.0.0/8", "203.0.113.0/24", "192.168.10.0/33", "192.168.10.0/0",
+                                "192.168.10.0/", "yes", ""}) {
+            Config c;
+            CHECK(!parse({"--portmap", bad}, c));
+        }
+    }
 }
 
 int main() {
@@ -3416,6 +4216,7 @@ int main() {
     test_dmz(true);
     test_firewall();
     test_firewall6();
+    test_portmap();
     test_vlan();
     test_vlan_more();
     test_config_file();
@@ -3424,6 +4225,8 @@ int main() {
     test_jumbo();
     test_fragments();
     test_clock();
+    test_telemetry();
+    test_sd_notify();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

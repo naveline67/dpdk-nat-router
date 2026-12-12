@@ -190,6 +190,7 @@ void shaper_loop(Shared& sh, Shaper* shapers[2], uint16_t txq) {
     rte_mbuf* out[BURST];
     while (!sh.stop.load(std::memory_order_relaxed)) {
         uint64_t now = clock_ns();
+        sh.shaper_alive_ms.store(now / 1000000, std::memory_order_relaxed);
         for (int side = 0; side < 2; side++) {
             Shaper* s = shapers[side];
             if (!s) continue;

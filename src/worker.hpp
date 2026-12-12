@@ -22,6 +22,8 @@ constexpr unsigned MAX_WORKERS = 32, BURST = 32;
 // again when no answer has come.
 constexpr unsigned WAIT_SLOTS = 64, WAIT_PER_HOP = 8;
 constexpr uint64_t WAIT_MS = 3000, WAIT_CHECK_MS = 100;
+// UDP port of the router's LAN addresses on which hosts ask for port mappings (portmap.cpp).
+constexpr uint16_t PORTMAP_PORT = 5351;
 
 using TxFn = uint16_t (*)(void* ctx, uint16_t port, uint16_t queue, rte_mbuf** pkts, uint16_t n);
 
@@ -44,6 +46,10 @@ struct Shared {
     TxFn tx = nullptr;
     void* tx_ctx = nullptr;
     std::atomic<bool> stop{false};
+    uint64_t start_ms = 0;  // clock_ms() when the router started: the epoch the port mapping protocols count from
+    // When the shaper lcore last went round its loop (clock_ms), for the
+    // watchdog of the main lcore.
+    std::atomic<uint64_t> shaper_alive_ms{0};
 
     // Writes the tag (or the two tags) of its network on each finished frame;
     // on the LAN side the network is the one m->vlan_tci names (see
@@ -79,6 +85,9 @@ struct WorkerStats {
     uint64_t too_big = 0, frag_out = 0;
     uint64_t fwd = 0, dmz = 0;         // packets translated by a port forward or for the DMZ host, both directions
     uint64_t fw_out = 0, fw_in = 0;    // dropped by a firewall rule, IPv4 and IPv6
+    // Port mapping requests of LAN hosts (NAT-PMP, PCP): granted, answered
+    // with a refusal, and not answered (malformed, or more than the limit).
+    uint64_t portmap = 0, portmap_refused = 0, portmap_drop = 0;
     uint64_t v6_fwd = 0, nd_rx = 0, ns_tx = 0, ra_tx = 0;  // IPv6: forwarded, neighbour discovery received, solicitations and advertisements sent
 };
 
@@ -93,7 +102,7 @@ public:
     void burst(rte_mbuf** pk, unsigned n, uint64_t now_ms);  // the frames of one RX burst
     void drain_handoff(uint64_t now_ms);         // packets other workers passed to us
     void flush();                                // push out everything buffered
-    void tick(uint64_t now_ms);                  // periodic work: router advertisements (worker 0)
+    void tick(uint64_t now_ms);                  // periodic work of worker 0: router advertisements, port mapping announcements
     void retry_waiting(uint64_t now_ms);         // packets held for an unresolved neighbour: send, keep or give up
     void frag_expire(uint64_t now_ms);           // fragments held for a first fragment that did not come: give up
     void poll(uint64_t now_ms);                  // one iteration of the main loop
@@ -103,6 +112,9 @@ public:
     Fw6 fw6;
     WorkerStats st;
     const unsigned id;
+    // When run() last went round its loop (clock_ms). Read by the main lcore,
+    // which tells the service manager's watchdog that every worker is alive.
+    std::atomic<uint64_t> alive_ms{0};
 
 private:
     struct Pkt {
@@ -192,6 +204,12 @@ private:
     void release_waiting();
     void look_ahead(rte_mbuf** pk, unsigned n, Hint* hint);
 
+    // Port mappings asked by LAN hosts (portmap.cpp)
+    void portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic);
+    bool portmap_allowed();
+    void portmap_notify(unsigned net, const uint8_t* payload, unsigned len);
+    void portmap_announce(uint64_t now_ms);
+
     // IPv6 (worker6.cpp)
     // Is it an address of the router on that network?
     bool mine6(Side side, const Net& n, const In6& a) const { return a == sh_.ll6[side] || (n.plen6 && a == n.ip6); }
@@ -231,6 +249,10 @@ private:
     unsigned te_count_ = 0;
     uint64_t next_ra_ = 0;
     unsigned ra_sent_ = 0;
+    uint64_t pm_window_ = 0;    // rate limit of the port mapping requests answered (portmap_allowed)
+    unsigned pm_count_ = 0;
+    unsigned pm_ann_left_ = 0;  // announcements still to send after the start (worker 0)
+    uint64_t pm_ann_next_ = 0;
 };
 
 }  // namespace nr

@@ -3,7 +3,8 @@
 //   mapping : (proto, inside ip, inside port) <-> public port     endpoint independent
 //   session : (proto, public port, remote ip, remote port)        filtering, TCP state, timers
 //
-// A mapping lives as long as it has at least one session.
+// A mapping lives as long as it has at least one session, or for as long as
+// its inside host asked for when it is pinned (NAT-PMP, PCP: portmap.cpp).
 #pragma once
 #include <vector>
 
@@ -20,8 +21,23 @@ struct Mapping {
     rte_be32_t inside_ip;
     rte_be16_t inside_port;
     uint8_t used;
+    uint8_t pinned;  // kept without sessions, and open to new flows from outside (Nat::pin)
     uint32_t sessions;
 };
+static_assert(sizeof(Mapping) == 12);
+
+// What a worker remembers of a pinned mapping besides the flag in the mapping.
+struct Pin {
+    rte_be32_t host;
+    uint16_t pub;        // host order
+    uint8_t proto;
+    bool has_nonce;      // asked by PCP: only a request with the same nonce changes it
+    uint8_t nonce[12];
+    uint64_t until_ms;
+};
+// Pinned mappings a worker keeps, in all and for one inside host.
+constexpr unsigned PIN_SLOTS = 256, PIN_PER_HOST = 16;
+enum class PinResult : uint8_t { OK, NO_PORT, FULL, QUOTA, NONCE };
 
 enum : uint8_t { S_OUT = 1, S_IN = 2, S_FIN_OUT = 4, S_FIN_IN = 8, S_RST = 16 };
 
@@ -89,7 +105,20 @@ public:
     // full == true scans everything (tests, shutdown).
     void expire(uint64_t now, bool full = false);
 
+    // Pins the mapping of an inside endpoint until until_ms, creating it when
+    // there is none: it then stays without sessions, and nat_in accepts new
+    // flows from outside on it. A new mapping takes `suggested` when that port
+    // is free in this worker's pool, else the port the same endpoint has in
+    // the other protocol, else the next free one. nonce: 12 bytes or null.
+    PinResult pin(Proto p, rte_be32_t inside_ip, rte_be16_t inside_port, uint16_t suggested, const uint8_t* nonce,
+                  uint64_t until_ms, uint16_t& public_port);
+    // Ends a pin: the mapping goes on for as long as it has sessions, like any
+    // other. OK when there was none as well.
+    PinResult unpin(Proto p, rte_be32_t inside_ip, rte_be16_t inside_port, const uint8_t* nonce);
+    void unpin_host(Proto p, rte_be32_t inside_ip);  // every pin of a host in one protocol (TCP or UDP), whatever its nonce
+
     uint32_t sessions_in_use() const { return sess_used_; }
+    uint32_t pins_in_use() const { return npins_; }
     uint32_t mappings_in_use() const { return maps_used_; }
     size_t free_ports(Proto p) const { return free_[p].count; }
     NatStats st;
@@ -103,8 +132,16 @@ private:
     };
     void remove(uint32_t idx);
     void free_mapping(Proto p, uint16_t public_port);
+    bool take(Proto p, uint16_t public_port);  // takes one given port out of the pool, if it is there
+    void drop_pin(unsigned i);
+    void expire_pins(uint64_t now);
 
     const Config& cfg_;
+    const Steering& steer_;
+    const unsigned id_;
+    Pin pins_[PIN_SLOTS];
+    uint32_t npins_ = 0;
+    uint64_t pins_next_ = 0;  // when to look for pins whose time is over
     rte_hash* map_h_ = nullptr;
     rte_hash* ses_h_ = nullptr;
     std::vector<Mapping> maps_[P_COUNT];  // indexed by public port

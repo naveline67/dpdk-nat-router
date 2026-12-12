@@ -2,6 +2,9 @@
 #
 #     sudo build/natrouter -- --config natrouter.conf
 #
+# The service (natrouter.service) reads /etc/natrouter/natrouter.conf and
+# binds the PCI devices of the "eal -a" lines to vfio-pci before it starts.
+#
 # One setting per line: its name, then its value. The names are those of the
 # command line options without the dashes (natrouter -- --help lists them).
 # A '#' at the start of a line or after a space starts a comment.
@@ -43,7 +46,21 @@ forward tcp:8080:192.168.10.5:80
 forward both:5000-5010:192.168.10.7
 dmz-host 192.168.10.9
 
+# LAN hosts that may ask the router for a public port themselves (NAT-PMP
+# and PCP, as torrent clients do): on for every LAN network, or ranges.
+portmap 192.168.10.0/24
+
 # Firewall rules: the first match decides.
 fw out deny tcp to any port 25
 fw in allow tcp from 198.51.100.0/24 to any port 22
 fw in deny tcp to any port 22
+
+# Metrics for OpenTelemetry (OTLP over HTTP, JSON), here straight into a
+# Prometheus server started with --web.enable-otlp-receiver. A collector
+# listens on http://127.0.0.1:4318 instead.
+#otlp-endpoint http://127.0.0.1:9090/api/v1/otlp/v1/metrics
+#otlp-interval 10
+#otlp-attr service.instance.id=edge-1   # default: the host name
+
+# Statistics printed every so many seconds; 0 = only on SIGUSR1 and at the end.
+#stats-interval 0

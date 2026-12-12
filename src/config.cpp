@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "telemetry.hpp"
 
 #include <arpa/inet.h>
 #include <getopt.h>
@@ -45,6 +46,10 @@ static void usage(const char* prog) {
         "  --forward SPEC          publish ports of a LAN host: tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT],\n"
         "                          e.g. tcp:8080:192.168.10.5:80 (may be repeated)\n"
         "  --dmz-host A.B.C.D      LAN host that receives every inbound packet nothing else claims\n"
+        "  --portmap on|off|ADDR[/LEN]\n"
+        "                          LAN hosts that may ask the router to open a port for them (NAT-PMP and\n"
+        "                          PCP, UDP port 5351), as torrent clients do: on = every LAN network, or\n"
+        "                          a range of addresses (may be repeated), e.g. 192.168.10.0/24 (default off)\n"
         "  --fw RULE               firewall rule, first match decides (may be repeated):\n"
         "                          out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port N[-M]]]\n"
         "                          [to ADDR[/LEN] [port N[-M]]], e.g. \"out deny tcp to any port 25\"\n"
@@ -57,7 +62,13 @@ static void usage(const char* prog) {
         "  --shape-down MBIT       shape WAN->LAN traffic; uses one extra lcore\n"
         "  --shape-host A.B.C.D    shape only this LAN host (default: all traffic)\n"
         "  --shape-overhead BYTES  per-packet framing overhead (default 24)\n"
-        "  --stats-interval S      0 disables periodic statistics (default 10)\n"
+        "  --stats-interval S      0 disables periodic statistics (default 10); SIGUSR1 prints them once\n"
+        "  --otlp-endpoint URL     push the counters as OpenTelemetry metrics (OTLP over HTTP, JSON) to\n"
+        "                          http://HOST[:PORT][/PATH]; HOST is an address or localhost, e.g. a\n"
+        "                          Prometheus server: http://127.0.0.1:9090/api/v1/otlp/v1/metrics\n"
+        "  --otlp-interval S       seconds between two exports, 1 to 3600 (default 10)\n"
+        "  --otlp-attr KEY=VALUE   resource attribute sent with the metrics (may be repeated), e.g.\n"
+        "                          service.instance.id=edge-1 (default: the host name)\n"
         "IPv6 (forwarded without translation; enabled by --lan-ip6):\n"
         "  --lan-ip6 ADDR/LEN      router address and prefix on the LAN, e.g. 2001:db8:1::1/64\n"
         "  --wan-gw6 ADDR          IPv6 next hop on the WAN, link-local or inside the WAN prefix\n"
@@ -161,7 +172,7 @@ static bool parse_cidr(const char* s, rte_be32_t& ip, rte_be32_t& mask) {
 
 enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, TCPE, TCPT, ICMPT,
        MAXS, UP, DOWN, HOST, OVH, STATS, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
-       LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, CONFIG, HELP };
+       LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
 // file each is a line that starts with the same name.
@@ -183,7 +194,10 @@ static const option opts[] = {
     {"fw", required_argument, nullptr, FWRULE}, {"lan-vlan", required_argument, nullptr, LANVLAN},
     {"wan-vlan", required_argument, nullptr, WANVLAN}, {"lan-net", required_argument, nullptr, LANNET},
     {"outer-tpid", required_argument, nullptr, TPID}, {"lan-mtu", required_argument, nullptr, LANMTU},
-    {"mbufs", required_argument, nullptr, MBUFS}, {"config", required_argument, nullptr, CONFIG},
+    {"mbufs", required_argument, nullptr, MBUFS}, {"otlp-endpoint", required_argument, nullptr, OTLPEP},
+    {"otlp-interval", required_argument, nullptr, OTLPINT}, {"otlp-attr", required_argument, nullptr, OTLPATTR},
+    {"portmap", required_argument, nullptr, PORTMAP},
+    {"config", required_argument, nullptr, CONFIG},
     {"help", no_argument, nullptr, HELP},
     {nullptr, 0, nullptr, 0}};
 
@@ -253,6 +267,25 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     }
     case FORWARD: if (!parse_forward(v, c.snat, err)) return bad(err); break;
     case DMZ: if (!parse_ip(v, c.snat.dmz) || !c.snat.dmz) return bad(); break;
+    case PORTMAP: {  // on, off, or ADDR[/LEN]
+        std::string s(v);
+        if (s == "on" || s == "off") {
+            c.portmap_all = s == "on";
+            c.portmap.clear();
+            break;
+        }
+        auto slash = s.find('/');
+        uint32_t len = 32;
+        Prefix4 r;
+        if (!parse_ip(s.substr(0, slash).c_str(), r.ip) ||
+            (slash != std::string::npos && (!parse_u32(s.c_str() + slash + 1, len) || len < 1 || len > 32)))
+            return bad();
+        r.mask = rte_cpu_to_be_32(0xffffffffu << (32 - len));
+        r.ip &= r.mask;
+        c.portmap_all = false;
+        c.portmap.push_back(r);
+        break;
+    }
     case LANVLAN: if (!parse_tag(v, c.lan[0].tag)) return bad(); break;
     case WANVLAN: if (!parse_tag(v, c.wan.tag)) return bad(); break;
     case LANNET: {  // VLAN=ADDR/LEN[,ADDR6/LEN]
@@ -286,6 +319,25 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         break;
     }
     case FWRULE: if (!c.fw.add(v, err)) return bad(err); break;
+    case OTLPEP: {
+        OtlpEndpoint e;
+        if (!otlp_parse_endpoint(v, e, err)) return bad(err);
+        c.otlp_endpoint = v;
+        break;
+    }
+    case OTLPINT: {
+        uint32_t n;
+        if (!parse_u32(v, n) || n < 1 || n > 3600) return bad("1 to 3600");
+        c.otlp_interval_s = n;
+        break;
+    }
+    case OTLPATTR: {  // KEY=VALUE
+        std::string s(v);
+        auto eq = s.find('=');
+        if (eq == std::string::npos || eq == 0) return bad("expected KEY=VALUE");
+        c.otlp_attrs.emplace_back(s.substr(0, eq), s.substr(eq + 1));
+        break;
+    }
     default: return false;
     }
     return true;
@@ -450,6 +502,18 @@ bool parse_args(int argc, char** argv, Config& c) {
     if (c.snat.dmz && !lan_host(c.snat.dmz)) {
         std::fprintf(stderr, "--dmz-host must be a host address of a LAN subnet\n");
         return false;
+    }
+    // Who may ask for port mappings: hosts of the LAN, never a wider range.
+    for (const Prefix4& r : c.portmap) {
+        int i = c.lan_of(r.ip);
+        if (i < 0 || (r.mask & c.lan[i].mask) != c.lan[i].mask) {
+            std::fprintf(stderr, "--portmap: the range must be inside a LAN subnet\n");
+            return false;
+        }
+    }
+    if (c.portmap_all) {
+        c.portmap.clear();
+        for (unsigned i = 0; i < c.nlan; i++) c.portmap.push_back({c.lan[i].ip & c.lan[i].mask, c.lan[i].mask});
     }
     if (c.v6 && !c.fw6 && c.fw.has6())
         std::fprintf(stderr, "warning: --ip6-firewall off: the --fw rules do not apply to IPv6\n");

@@ -1,0 +1,134 @@
+#!/bin/sh
+# Gives the PCI devices of a natrouter configuration to the DPDK driver, or
+# back to the kernel. The devices are those of the "eal -a ADDRESS" lines.
+#
+#   natrouter-bind bind    [CONFIG]   bind them to vfio-pci (the service does this before each start)
+#   natrouter-bind release [CONFIG]   give them back to their kernel driver
+#   natrouter-bind status  [CONFIG]   show which driver holds each of them
+#
+# CONFIG defaults to /etc/natrouter/natrouter.conf.
+#
+# "bind" refuses a device whose interface carries a default route of this
+# machine: binding it cuts the machine off the network. Where that is what
+# is wanted (the router replaces the kernel on that port), say so with
+# NATROUTER_ALLOW_DEFAULT_ROUTE=yes, for the service in
+# /etc/natrouter/environment.
+#
+# Variables: NATROUTER_ALLOW_DEFAULT_ROUTE (above), NATROUTER_DPDK_DRIVER
+# (default vfio-pci), NATROUTER_SYSFS (default /sys; for the tests).
+set -u
+export LC_ALL=C
+
+SYS=${NATROUTER_SYSFS:-/sys}
+DRIVER=${NATROUTER_DPDK_DRIVER:-vfio-pci}
+
+usage() { sed -n '2,18s/^# \{0,1\}//p' "$0"; }
+die() { echo "natrouter-bind: $*" >&2; exit 1; }
+
+case "${1:-}" in
+    bind|release|status) ACTION=$1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+CONF=${2:-/etc/natrouter/natrouter.conf}
+[ -r "$CONF" ] || die "cannot read $CONF"
+
+# The PCI addresses after -a / --allow in the "eal" lines. Comments as the
+# router reads them: a '#' at the start of a line or after a space. Device
+# arguments after a comma are dropped, a missing domain is 0000.
+devices() {
+    sed -e 's/^#.*//' -e 's/[[:space:]]#.*//' "$CONF" | awk '
+        $1 == "eal" {
+            for (i = 2; i <= NF; i++) {
+                a = ""
+                if ($i == "-a" || $i == "--allow") { a = $(i + 1); i++ }
+                else if ($i ~ /^--allow=/) a = substr($i, 9)
+                else if ($i ~ /^-a./) a = substr($i, 3)
+                sub(/,.*/, "", a)
+                a = tolower(a)
+                if (a ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7]$/) a = "0000:" a
+                if (a ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]\.[0-7]$/) print a
+            }
+        }' | sort -u
+}
+
+driver_of() {  # prints the driver of device $1, nothing when it has none
+    [ -e "$SYS/bus/pci/devices/$1/driver" ] && basename "$(readlink -f "$SYS/bus/pci/devices/$1/driver")"
+}
+netdevs_of() { ls "$SYS/bus/pci/devices/$1/net" 2>/dev/null; }
+default_route_devs() {
+    { ip -4 -o route show default 2>/dev/null; ip -6 -o route show default 2>/dev/null; } |
+        awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u
+}
+
+# Hands the device to whatever driver its override names: unbind, then let
+# the kernel probe it again.
+reprobe() {
+    dev=$1
+    if [ -e "$SYS/bus/pci/devices/$dev/driver" ]; then
+        echo "$dev" > "$SYS/bus/pci/devices/$dev/driver/unbind" || return 1
+    fi
+    echo "$dev" > "$SYS/bus/pci/drivers_probe"
+}
+
+DEVS=$(devices)
+[ -n "$DEVS" ] || die "$CONF names no PCI device (lines \"eal -a 0000:04:00.0\"): nothing to $ACTION"
+
+rc=0
+for dev in $DEVS; do
+    [ -d "$SYS/bus/pci/devices/$dev" ] || { echo "natrouter-bind: $dev: no such PCI device" >&2; rc=1; continue; }
+    cur=$(driver_of "$dev")
+    case $ACTION in
+    status)
+        echo "$dev: ${cur:-no driver}$(for n in $(netdevs_of "$dev"); do printf ' (%s)' "$n"; done)"
+        ;;
+    bind)
+        if [ "$cur" = "$DRIVER" ]; then
+            echo "$dev: already on $DRIVER"
+            continue
+        fi
+        refused=
+        for n in $(netdevs_of "$dev"); do
+            if default_route_devs | grep -qx "$n"; then
+                case "${NATROUTER_ALLOW_DEFAULT_ROUTE:-no}" in
+                    yes|1|true) echo "$dev: $n carries a default route of this machine; taken all the same (NATROUTER_ALLOW_DEFAULT_ROUTE)" ;;
+                    *) echo "natrouter-bind: $dev: its interface $n carries a default route of this machine;" \
+                            "binding it would cut the machine off the network. Set NATROUTER_ALLOW_DEFAULT_ROUTE=yes" \
+                            "(for the service: in /etc/natrouter/environment) if that is what you want." >&2
+                       refused=1 ;;
+                esac
+            fi
+        done
+        if [ -n "$refused" ]; then rc=1; continue; fi
+        if [ ! -d "$SYS/bus/pci/drivers/$DRIVER" ]; then
+            modprobe "$DRIVER" 2>/dev/null
+            [ -d "$SYS/bus/pci/drivers/$DRIVER" ] || { echo "natrouter-bind: the $DRIVER driver is not loaded and modprobe $DRIVER failed" >&2; rc=1; continue; }
+        fi
+        for n in $(netdevs_of "$dev"); do ip link set dev "$n" down 2>/dev/null; done
+        echo "$DRIVER" > "$SYS/bus/pci/devices/$dev/driver_override" && reprobe "$dev"
+        now=$(driver_of "$dev")
+        if [ "$now" = "$DRIVER" ]; then
+            echo "$dev: ${cur:-no driver} -> $DRIVER"
+        else
+            echo "natrouter-bind: $dev: still on ${now:-no driver} after asking for $DRIVER (is the IOMMU on?)" >&2
+            rc=1
+        fi
+        ;;
+    release)
+        if [ "$cur" != "$DRIVER" ]; then
+            echo "$dev: on ${cur:-no driver}, not on $DRIVER: left alone"
+            continue
+        fi
+        # An empty override: the kernel picks the device's ordinary driver again.
+        echo > "$SYS/bus/pci/devices/$dev/driver_override" && reprobe "$dev"
+        now=$(driver_of "$dev")
+        if [ "$now" != "$DRIVER" ]; then
+            echo "$dev: $DRIVER -> ${now:-no driver}"
+        else
+            echo "natrouter-bind: $dev: still on $DRIVER" >&2
+            rc=1
+        fi
+        ;;
+    esac
+done
+exit $rc

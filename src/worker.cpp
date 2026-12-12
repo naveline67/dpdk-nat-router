@@ -67,7 +67,9 @@ uint32_t flow_hash6(const uint8_t* ip) {
 }  // namespace
 
 Worker::Worker(unsigned id_, Shared& sh, int socket)
-    : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), id(id_), sh_(sh) {}
+    : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), id(id_), sh_(sh) {
+    if (id == 0 && !sh.cfg.portmap.empty()) pm_ann_left_ = 10;
+}
 
 Worker::~Worker() {
     for (unsigned i = 0; i < nwait_; i++) rte_pktmbuf_free(wait_[i].m);
@@ -419,6 +421,10 @@ void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
         if (!net.has(src) || src == net.ip) return drop(m, st.spoof);
         if (c.lan_ip(dst) || dst == c.wan.ip || dst == c.nat_ip) {
             if (echo_req) return local_echo(m, p, side);
+            // A host asks for a port mapping (portmap.cpp).
+            if (dst == net.ip && !c.portmap.empty() && p.ip[IPH_PROTO] == IPPROTO_UDP && !frag && p.l4_len >= 8 &&
+                ld16(p.l4 + 2) == RTE_BE16(PORTMAP_PORT))
+                return portmap_in(m, p, from_nic);
             // TCP/UDP to the public address is hairpinned; nothing else is served.
             if (dst != c.nat_ip || icmp) return drop(m, st.not_for_us);
         } else if (c.in_subnet(LAN, dst) || (rte_be_to_cpu_32(dst) >> 28) >= 14) {
@@ -672,8 +678,8 @@ void Worker::frag_expire(uint64_t now) {
 }
 
 // Inbound, in this order: a session of a dynamic mapping; a new session on a
-// mapping when filtering is endpoint-independent; a port forward; the DMZ
-// host. Forwarded ports are never in a pool, so the first two and the third
+// mapping when filtering is endpoint-independent or the mapping is pinned
+// (its host asked for it: portmap.cpp); a port forward; the DMZ host. Forwarded ports are never in a pool, so the first two and the third
 // cannot both apply.
 void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
     const Config& c = sh_.cfg;
@@ -683,7 +689,7 @@ void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
     const Mapping* map = nat.mapping(f.proto, pp);
     if (map) {
         Session* s = nat.session(f.proto, pp, rip, rport, false, now_, hint_->s);
-        if (!s && c.eif) {  // a new flow from outside: the rules decide
+        if (!s && (c.eif || map->pinned)) {  // a new flow from outside: the rules decide
             if (!fw_pass(FW_IN, f.proto, rip, rport, map->inside_ip, map->inside_port)) return rte_pktmbuf_free(m);
             if (!(s = nat.session(f.proto, pp, rip, rport, true, now_))) return drop(m, st.filtered);
         }
@@ -1032,7 +1038,11 @@ int Worker::run() {
         sh_.neigh6.lookup(WAN, sh_.cfg.gw6, mac, now_, want);
         if (want) send_ns(WAN, sh_.cfg.gw6);
     }
-    while (!sh_.stop.load(std::memory_order_relaxed)) poll(clock_ms());
+    while (!sh_.stop.load(std::memory_order_relaxed)) {
+        uint64_t now = clock_ms();
+        alive_ms.store(now, std::memory_order_relaxed);
+        poll(now);
+    }
     if (id == 0 && sh_.cfg.v6 && sh_.cfg.ra) {  // tell the LAN hosts this router is going away
         for (unsigned n = 0; n < sh_.cfg.nlan; n++) send_ra(n, 0);
         flush();
