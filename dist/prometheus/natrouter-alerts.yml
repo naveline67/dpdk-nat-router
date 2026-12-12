@@ -1,0 +1,46 @@
+# Alert rules for a Prometheus server that receives the router's metrics
+# (README, "Telemetry"). They watch the two ways a NAT worker runs out of
+# room for new flows. Name this file under rule_files: in prometheus.yml and
+# reload the server; `promtool check rules` verifies it.
+#
+# A worker has its own pool of public ports for each protocol (and each
+# uplink) and its own session table: one can be full while the others are
+# not, hence the worker in every alert.
+groups:
+  - name: natrouter
+    rules:
+      - alert: NatRouterNoPublicPort
+        expr: sum by (instance, worker) (increase(natrouter_packets_dropped_total{job="natrouter",reason="no_port"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "natrouter {{ $labels.instance }}: worker {{ $labels.worker }} has no public port left"
+          description: >-
+            Packets of new inside endpoints were dropped in the last 5 minutes (no_port):
+            every public port of one of this worker's pools is held by a mapping.
+            natrouter_nat_ports_free says which protocol. Shorter UDP timeouts
+            (udp-timeout, udp-unanswered-timeout, udp-dns-timeout) or a wider nat-ports
+            range give ports back.
+
+      - alert: NatRouterSessionTableFull
+        expr: sum by (instance, worker) (increase(natrouter_packets_dropped_total{job="natrouter",reason="no_session"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "natrouter {{ $labels.instance }}: the session table of worker {{ $labels.worker }} is full"
+          description: >-
+            Packets of new flows were dropped in the last 5 minutes (no_session): the
+            worker's session table (max-sessions), or its IPv6 firewall table, has no
+            free entry. Compare natrouter_nat_sessions with natrouter_nat_sessions_limit.
+
+      - alert: NatRouterPublicPortsLow
+        expr: natrouter_nat_ports_free{job="natrouter"} < 0.1 * natrouter_nat_ports_limit{job="natrouter"}
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "natrouter {{ $labels.instance }}: worker {{ $labels.worker }} has few {{ $labels.protocol }} ports left"
+          description: >-
+            Less than a tenth of the worker's public {{ $labels.protocol }} ports on uplink
+            {{ $labels.uplink }} is free ({{ $value }} ports) for 5 minutes. At 0 new inside
+            endpoints are refused (no_port).

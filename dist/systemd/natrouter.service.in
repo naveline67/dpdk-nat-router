@@ -11,12 +11,16 @@ StartLimitBurst=5
 [Service]
 Type=notify
 NotifyAccess=main
-# Optional variables for the bind step (see natrouter-bind --help).
+# Optional variables for the two steps below (see their --help).
 EnvironmentFile=-@confdir@/environment
+# Makes sure the machine has hugepages for the EAL: 512 MB unless the
+# configuration or NATROUTER_HUGEPAGES_MB says otherwise. It only ever adds
+# pages. First, so that a machine without the memory keeps its ports.
+ExecStartPre=+@pkglibdir@/natrouter-hugepages ensure @confdir@/natrouter.conf
 # Gives the PCI devices named in the "eal -a" lines of the configuration to
 # vfio-pci. It refuses a port that carries the machine's default route.
-# "+": this step runs outside the restrictions below (it loads a module
-# and writes to /sys).
+# "+": both steps run outside the restrictions below (they write to /sys,
+# and this one loads a module).
 ExecStartPre=+@pkglibdir@/natrouter-bind bind @confdir@/natrouter.conf
 ExecStart=@bindir@/natrouter -- --config @confdir@/natrouter.conf
 # The router says READY once its ports are up and its workers run, then

@@ -1,8 +1,12 @@
 # dpdk-nat-router: specification
 
-A two-port router on DPDK, written in C++20: NAT for IPv4, and forwarding
-behind a stateful firewall for IPv6. One port faces the LAN, one faces the
-WAN. Several worker cores each own a private NAT table and a private IPv6
+A router on DPDK, written in C++20: NAT for IPv4, and forwarding
+behind a stateful firewall for IPv6. In its simplest form one port faces
+the LAN and one faces the WAN; it takes up to 8 ports, with LAN networks
+and up to 4 uplinks on any of them, the LAN hosts shared between the
+uplinks by priority and weight, and a watch that moves them off a dead
+one (section 3, "Several uplinks, and networks on any port"). Several
+worker cores each own a private NAT table and a private IPv6
 session table; an optional extra core shapes traffic. Port forwards, a DMZ
 host and firewall rules are settings read at start, from a configuration
 file or the command line; a LAN host may also ask the router for a public
@@ -47,6 +51,8 @@ service, and the build for another machine.
 | 13 | "IPv6 needs its own key ranges", one key per direction as for IPv4. | The key bits that IPv4 leaves free are solved so that both ports select the same queue for the two directions of an IPv6 flow (section 3). | An IPv6 flow is not translated: its state belongs to the flow, not to an endpoint. Steering by endpoint is impossible anyway: the bits IPv4 fixes in the WAN key make the WAN queue depend on the remote IPv6 address. |
 | 14 | Port forwards and a DMZ host not covered; the natural way is a permanent mapping in the NAT table, with sessions. | A forward and the DMZ host are read-only rules, translated without any session (section 4). | The WAN port delivers public port P to the worker that owns P, the LAN port delivers the inside host's answers to the worker that owns that host's endpoint, and the two are different workers in general. A session would live on one of them and every packet of the other direction would cross cores. A rule that never changes can be read by both. |
 | 15 | A port opened at the request of a LAN host (UPnP and the like) not covered; the natural way is a forward added while the router runs. | The host's own mapping, pinned on the worker that owns its inside endpoint, with a public port of that worker's pool (section 4, "Port mappings on request"). NAT-PMP and PCP, not UPnP IGD. | A forward added at run time means a rule table that changes under the workers, and a public port taken from the pool of another worker that may be using it. A pinned mapping is ordinary NAT state on one worker: both directions of its traffic arrive there by the NIC's hash, it has sessions, and nothing shared changes. The price is that the router chooses the public port. NAT-PMP and PCP leave that choice to the router; UPnP IGD's usual request names the port, and needs an HTTP server besides. |
+| 16 | One LAN port and one WAN port. Several uplinks not covered; the usual way to share them is per connection, by a hash of the flow. | Up to 8 ports, each carrying LAN networks or uplinks, and up to 4 uplinks. The uplink is chosen per LAN host, from priorities, weights and rules, among the uplinks a watch finds alive (section 3, "Several uplinks, and networks on any port"). | A mapping is endpoint-independent on one public address: connections of one inside endpoint spread over two addresses would break what the mapping promises, and applications that open several connections (and the sites they log in to) expect one address. Per host, each mapping still lives on one worker and both its directions reach that worker by the NIC's hash, with one key per side as before. |
+| 17 | One idle timeout for every UDP flow. | Two kinds of UDP flow are forgotten sooner: one seen in one direction only (30 s) and one to port 53 (10 s). Every other UDP flow keeps the 120 s (section 4). | A UDP flow holds a session and, through its mapping, one public port of one worker's pool for its whole idle time, and a pool cannot borrow from another worker's. Most short UDP flows are DNS queries, each from a new port: at 120 s a worker with 16 000 ports is out of them at 134 new ports per second. RFC 4787 allows a shorter timer for a well-known destination port (REQ-5a); for unanswered flows it does not (REQ-5 asks for two minutes), and the router follows what Linux does there (30 s until the first reply). Both are settings and can be turned off. |
 
 ## 3. Threads and ownership
 
@@ -60,6 +66,10 @@ service, and the build for another machine.
                  +--> TX directly, or
                  +--> shaper ring --> shaper lcore --> TXq N
 ```
+
+The drawing shows two ports. With more, every LAN port has key A and every
+WAN port has key B, and each worker has its RX queue and its TX queue on
+each of them.
 
 Lcores: the number of workers N is fixed by `--workers` (default 4); it is
 never derived from the lcore list, so enabling the shaper cannot change it.
@@ -231,26 +241,31 @@ be resolved waits on the worker that owns its flow (section 5).
 
 A *network* is what the router has on one link: a subnet with the router's
 address in it, optionally an IPv6 prefix, and the tags its frames carry.
-The WAN port has one network. The LAN port has one or several, each on
-its own VLAN.
+An uplink is one network. The LAN side has one or several: on the LAN
+port each on its own VLAN, or on other ports ("Several uplinks, and
+networks on any port", below).
 
 ```
---wan-vlan VLAN      --lan-vlan VLAN      --lan-net VLAN=ADDR/LEN[,ADDR6/LEN]
-VLAN = [OUTER.]ID[:PRIO]
+--wan-vlan VLAN      --lan-vlan VLAN      --lan-net VLAN=ADDR/LEN[,ADDR6/LEN] [port=P]
+VLAN = [OUTER.]ID[:PRIO]                  --lan-net untagged=ADDR/LEN[,ADDR6/LEN] port=P
 ```
 
 - `--lan-vlan` and `--wan-vlan` tag the networks of `--lan-ip` and
   `--wan-ip`. Without them those networks use untagged frames.
-- `--lan-net` adds a network to the LAN port (up to 16 in all), always on
-  a VLAN: `--lan-net 20=192.168.20.1/24,fd00:20::1/64`.
+- `--lan-net` adds a LAN network (up to 16 in all):
+  `--lan-net 20=192.168.20.1/24,fd00:20::1/64`. On the port of `--lan-port`
+  it is always on a VLAN; `port=P` puts it on another port, where it may
+  also be `untagged`.
 - `ID` is the VLAN, 1 to 4094. `PRIO`, 0 to 7, is the priority written in
   the tags of every frame sent on that network (default 0).
 - `OUTER.ID` is two stacked tags, e.g. `--wan-vlan 100.832:6`: VLAN 100
   outside, VLAN 832 inside, priority 6 in both. The inner tag has
   EtherType 0x8100. The outer one has 0x88a8, or 0x8100 with
   `--outer-tpid 8100`; this is one setting for the whole router.
-- Refused at start: two LAN networks with the same tags, networks whose
-  subnets or prefixes overlap (LAN with LAN, LAN with WAN).
+- Refused at start: two networks with the same tags on one port, networks
+  whose subnets or prefixes overlap (LAN with LAN, LAN with an uplink;
+  two uplinks may have the same subnet, as two access boxes of the same
+  make do).
 
 Reception:
 
@@ -366,6 +381,172 @@ packet (DSCP) instead of one per network; more than two tags; tag
 insertion, removal or filtering by the NIC; rules or forwards that name a
 network instead of addresses.
 
+### Several uplinks, and networks on any port
+
+```
+--uplink "NAME port=P ip=ADDR/LEN gw=ADDR [priority=N] [weight=N] [probe=ADDR]
+               [vlan=VLAN] [nat=ADDR] [up=MBIT] [down=MBIT] [ip6=ADDR/LEN] [gw6=ADDR]"
+--uplink-rule "ADDR[/LEN] NAME [only]"       --failback keep|move
+--lan-net ... port=P                          --forward ...@NAME    --dmz-host ADDR@NAME
+```
+
+An *uplink* is a network on the WAN side with a gateway and a public
+address: `--wan-ip`, `--wan-gw` and the other `--wan-...` settings
+describe one, named `wan`, and each `--uplink` line one more (or the
+first, when no `--wan-...` setting is given). Up to 4 uplinks, up to 8
+ports, up to 16 LAN networks. A port carries LAN networks or uplinks,
+never both, which is what gives it its RSS key. Two uplinks on one port
+must be on different VLANs. Ports are numbered in the order the EAL
+gives them and named by number or by device.
+
+Which uplink a host uses:
+
+- The choice is per LAN host (amendment 16), by `Config::pick(host,
+  alive)`, a pure function of the host's address and of the set of alive
+  uplinks. All workers compute the same answer without sharing anything
+  but that set, one atomic word.
+- A rule that names the host decides first (the first that matches). If
+  its uplink is dead the host is treated like any other, unless the rule
+  says `only`: then its packets are dropped and counted (`no_uplink`).
+- Otherwise the host goes to one of the alive uplinks with the lowest
+  `priority` number, in proportion to their `weight`s. The share is made
+  by rendezvous hashing, as a table of 256 entries for each of the 16
+  sets of alive uplinks, built at start: when an uplink dies only its own
+  hosts move, and they come back to it afterwards.
+- With no uplink alive, the choice is made as if all were, rules
+  included. The watch can be wrong (a probe address that stopped
+  answering); a wrong verdict on every uplink must not stop everything.
+
+Steering, which is the part that had to stay true:
+
+- One LAN key and one WAN key, as before: every LAN port is programmed
+  with the first and every WAN port with the second. An inside endpoint
+  therefore has the same owner whichever LAN port its network is on.
+- The owner of a public endpoint is computed from the WAN key and the
+  public address, so each uplink has its own table of 65536 owners
+  (`Steer::pub[uplink][port]`) and each worker has one pool of public
+  ports per uplink: the ports of that uplink's address the WAN ports
+  deliver to it. A mapping is (uplink, public port); it is made by the
+  worker that owns the inside endpoint, from its own pool on the chosen
+  uplink, so both directions arrive on that worker on every uplink.
+- The ports of one side must have redirection tables of the same size,
+  because one key is built for one size. The router refuses to start
+  otherwise ("the ports of one side must have RSS redirection tables of
+  the same size"). Ports of one card always qualify.
+- IPv6 is not affected: a flow enters and leaves by fixed ports, and the
+  solved key bits make both select the same queue (above).
+
+The watch (`src/uplink.cpp`), on worker 0, once per second, only when
+there is more than one uplink:
+
+- Each round asks every uplink's gateway by ARP and, with `probe=`, sends
+  one echo request; the next round reads the answers. An uplink is alive
+  while its port has link, its gateway confirmed its address since the
+  last question, and the probe address answered the last echo request. The request goes from the
+  router's address on that uplink to the uplink's gateway whatever the
+  address, with a fixed identifier (0x4e52, kept out of the ICMP pools
+  of NAT) and a sequence number per round. Only the answer to the last
+  round counts, and only when it arrives on the uplink it was sent on.
+- Three rounds in a row without an answer and the uplink is dead; link
+  down makes it dead at once. Three rounds in a row with an answer and
+  it is alive again. Between the two, nothing changes: a single lost
+  probe moves no host.
+- The result is one word, `Shared::up_mask`, written by worker 0 and read
+  by all. The main lcore prints the changes with the reason (no link, the
+  gateway does not answer, the probe address does not answer).
+- Without `probe=`, an access box that is itself up but has lost its line
+  looks alive. That is the configuration's choice; the README says so.
+
+Failover and failback:
+
+- Nothing walks the tables when an uplink dies. The next outbound packet
+  of each inside endpoint finds its mapping on a dead uplink, asks for
+  the uplink the host has now, and if there is an alive one, *orphans*
+  the old mapping and makes a new one there (`Worker::uplink_of`,
+  `Nat::orphan`; counter `failover`). The orphan loses its inside
+  endpoint at once, takes no more inbound packets, and keeps its public
+  port until its sessions have been removed by the next expiry round, so
+  that the port is not given to another host while the outside still
+  sends to it.
+- Connections open on the dead uplink are lost: their public address is
+  gone with it. New ones work from the host's next packet.
+- When the better uplink is alive again: with `--failback keep` (the
+  default) a mapping stays where it is for as long as its uplink is
+  alive, and only new mappings use the better one; with `--failback
+  move` each mapping moves back at its next packet, which cuts the
+  connections made meanwhile. Keep is the default because it breaks
+  nothing; its price is that a long-lived mapping can stay on a backup
+  (a metered LTE line) until it ends.
+- A pinned mapping (NAT-PMP, PCP) is orphaned like the others and is no
+  longer pinned. The host learns the new public address and port when it
+  renews, and the announcement of the public address is repeated.
+
+What belongs to one uplink:
+
+- A forward and the DMZ host: `@NAME`, the first uplink without it. They
+  are read-only rules (amendment 14), so nothing moves them: on a dead
+  uplink they are simply not reachable. The same public port may be
+  forwarded on each uplink, to the same host or to different ones. The
+  answers of a forwarded endpoint leave by the forward's uplink, whichever
+  uplink the host uses for its own traffic.
+- Hairpinning: a LAN host reaches the public address of any uplink, alive
+  or not, whichever uplink it uses itself.
+- Neighbours: one table per link (the LAN side, and each uplink), so two
+  uplinks may have the same subnet and the same gateway address.
+- IPv6: one uplink, the one with `gw6=`. The LAN prefixes are routed to
+  the router by one provider; sharing IPv6 between providers needs
+  either provider-independent addresses or prefix translation, and
+  neither is built.
+- The shaper: one FQ-CoDel and one rate per uplink and direction
+  (section 6).
+
+Not handled, by design or not yet: balancing per connection (amendment
+16); forwards that follow failover; uplinks whose address comes from DHCP
+or PPPoE; two uplinks with the same public address (possible with two
+access boxes that both do NAT with the same settings: inbound traffic is
+told apart by the link, but a hairpinned packet goes to the first);
+sides whose ports have redirection tables of different sizes.
+
+What is verified:
+
+- Unit tests, with the simulated NIC and 4 workers over two uplinks on
+  two ports: 240 inside endpoints of 60 hosts with two remotes each (480
+  flows), replies and packets from strangers on both uplinks, zero
+  hand-offs and `rss_mismatch` 0; ICMP echo and ICMP errors per uplink; failover with
+  the orphan refusing inbound packets and its port coming back after
+  expiry; failback keep and move; no uplink alive; a backup by priority;
+  `only` rules; forwards on each uplink, the DMZ host on one, hairpinning
+  across uplinks; two uplinks with the same subnet and gateway address;
+  two uplinks as two VLANs of one port; the watch round by round (silent
+  gateway, silent probe, an answer to an old round, an answer by the
+  other uplink, link down); LAN networks on two ports, the same VLAN on
+  both; the shaper rings per uplink; IPv6 on the second uplink;
+  fragments; port mappings on request following a failover; the metrics.
+  The choice itself, over 1024 hosts: three equal uplinks each get more
+  than a quarter, a weight of 3 against 1 gives between 68 % and 82 %
+  (the table has 256 entries, so a share is not exact), only the hosts of
+  a dead uplink move, and 32 kinds of wrong configuration are refused.
+- `tests/e2e-dualwan.sh`, through the kernel: four TAP ports, two LAN
+  networks on two of them and two uplinks on the others, each uplink with
+  a gateway in its own namespace and "the Internet" behind it. A main
+  uplink and a backup, a host tied to the backup, a forward on the
+  backup; the probe address going silent, then the gateway; 20 hosts
+  shared between two equal uplinks; failback keep and move with a
+  connection held open across each. 37 checks. One thing it cannot show
+  is a link that goes down and comes back: the TAP driver reads the link
+  state by interface index in the router's namespace, and the kernel end
+  is in another one by then, so the router keeps the state it read last
+  (the test pauses the router while it moves the devices, because a read
+  at that moment gives "down" for good). Link down is covered by the unit
+  tests only.
+- Not on hardware. This machine has one X710 with two ports: a router
+  with two uplinks needs three, with a LAN port. The classic two-port
+  router runs the same new code (uplink 0, port tables) and has been
+  through the unit tests, the namespace test and the service test, but
+  the two-port live test on the card has not been repeated since. What a
+  card with four ports would show first: that its ports really have the
+  same table size, and `rss_mismatch` 0 with a LAN key on two of them.
+
 ### The packet path of a burst
 
 A worker takes up to 32 frames from a port at a time and goes over them
@@ -443,6 +624,26 @@ the lookups of the burst at once give the rest, and almost everything with
 many flows (246 to 73); aligning the entries takes IPv6 with 960,000 flows
 from 120 to 76. Without the NIC's mark the worker's own checksum adds
 1.5 ns.
+
+Several uplinks and ports on any card (2026-12-12) cost about 2 ns per
+packet in the same benchmark, with one uplink and two ports as before:
+
+| Flows | IPv4 LAN to WAN | IPv4 WAN to LAN | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| 1,000 | 57.9 → 59.7 | 47.7 → 49.8 | 58.0 → 60.1 | 61.5 → 63.4 |
+| 60,000 | 62.5 → 65.3 | 52.6 → 54.4 | 61.9 → 64.1 | 65.3 → 67.3 |
+| 960,000 | 67.5 → 70.0 | 57.1 → 58.8 | 74.3 → 76.2 | 75.9 → 77.6 |
+
+It is not one thing that could be taken out: the worker executes 5 to 6 %
+more instructions per packet (IPv4 out 1352 → 1422, in 1049 → 1106; IPv6
+out 1246 → 1326, in 1236 → 1299), spread over the places where a constant
+became a table read: the port and the MAC address of a network, the
+neighbour table of a link, the pool and the owner table of an uplink, the
+uplink in the session key. `build/bench LCORE instr` prints that count
+(from the processor's own counter, through `perf_event_open`), which does
+not move from run to run as the nanoseconds do. Not measured: the cost
+with two uplinks configured, where each outbound packet also reads the
+word that says which uplinks are alive.
 
 What these numbers are not: a throughput of the router. The benchmark has
 no NIC in it (no driver, no buffer recycling), it runs without hugepages,
@@ -584,12 +785,54 @@ Verified:
   router restart).
 - Idle timeouts (defaults): UDP 120 s, TCP established 7440 s, TCP transitory
   240 s, TCP closed 10 s, ICMP 60 s. Both directions refresh a session.
+- UDP has no state to read, so two kinds of UDP flow are forgotten sooner
+  than the 120 s (amendment 17):
+  - a flow seen in one direction only, after 30 s
+    (`udp-unanswered-timeout`): a question nobody answered or, with `eif`
+    or on a mapping its host asked for, a packet from outside the host
+    did not reply to. The first packet the other way gives the flow the
+    120 s, for good;
+  - a flow whose remote port is 53, after 10 s (`udp-dns-timeout`),
+    answered or not: a DNS query is over with its answer, and its sender
+    takes a new port for the next one.
+
+  The shorter of those that apply counts, and never more than
+  `udp-timeout`: given its value, either is off. Packets refresh these
+  flows like any other, so a stream that only goes one way lives as long
+  as it sends, and a mapping with another session that lasts longer keeps
+  its public port meanwhile. TCP to port 53 is a connection like any
+  other. The IPv6 firewall follows the same rule (`track` and
+  `idle_timeout_ms` in `src/nat.cpp` serve both). The rule is read by the
+  expiry rounds only, never on the packet path; a round goes through a
+  worker's table in 8 s at most, so a session ends that much after its
+  timeout at the latest.
+
+  What it is for: every flow holds its mapping, and the mapping one public
+  port of the worker's pool, until the flow expires. With four workers a
+  pool has about 16 000 ports for each protocol. At 120 s it is empty when
+  a worker sees 134 new inside UDP ports per second; at 10 s, 1 600 (900
+  counting the round). What it costs: a reply that comes later than the
+  timeout after the last packet of its flow is dropped (`no_mapping` or
+  `filtered`), and the flow's next packet may leave from another public
+  port. That is nothing to a DNS client. It does matter to a tunnel that
+  uses port 53 to get through other people's firewalls and keeps quiet
+  for more than 10 s (WireGuard's usual keepalive is 25 s): for such a
+  LAN, `udp-dns-timeout 120`. An application that sends one datagram and
+  waits more than 30 s for the first reply without sending again needs
+  `udp-unanswered-timeout 120`; the usual ones (STUN, ICE, QUIC, DNS)
+  repeat within seconds.
 - ICMP errors never create or refresh state and must match an existing session.
 - Public ports are released to the tail of a FIFO, so a freed port is reused
   as late as possible.
-- When a worker's pool is empty the packet is dropped and counted. Ports are
-  never borrowed from another worker: the NIC would deliver the replies to the
-  wrong core.
+- When a worker's pool is empty the packet is dropped and counted
+  (`no_port`). Ports are never borrowed from another worker: the NIC would
+  deliver the replies to the wrong core. So a pool runs dry on its own,
+  while the other workers still have ports: the statistics show, for each
+  protocol, the pool with the smallest share of free ports (`public ports
+  free, in the fullest pool`), and the metrics give the free ports and the
+  size of every pool (`natrouter.nat.ports.free`, `.limit`, by worker,
+  protocol and uplink). `no_session` is the same for a worker's session
+  table. A dashboard panel and three alert rules watch both (section 9).
 - Hairpinning: see amendment 4. The second translation follows the configured
   filtering mode.
 - The router answers pings to its own addresses and sends ICMP Time Exceeded
@@ -924,6 +1167,13 @@ changes only in its hop limit.
 
 ## 5. Neighbours (ARP)
 
+There is one table of neighbours per link: one for the LAN side (its
+networks have different subnets) and one for each uplink, so that two
+uplinks may have the same subnet and the same gateway address. With
+several uplinks worker 0 asks every gateway once per second, which is
+also how it knows the gateway is there (section 3, "Several uplinks, and
+networks on any port").
+
 - Entry usable for 20 minutes after its last confirmation. When an entry
   older than 30 s is used, a request is sent and the entry stays in use.
 - No usable entry: a request is sent and the packet waits for the answer
@@ -1002,11 +1252,19 @@ Router advertisements (LAN only, `--ra off` disables them):
   only through the senders' congestion control.
 - IPv4 and IPv6 share the shaper and its rate. `--shape-host` names an IPv4
   host: when it is given, IPv6 is not shaped.
+- With several uplinks each has its own rates (`up=`, `down=` on its
+  line; `--shape-up` and `--shape-down` are those of the uplink `wan`),
+  and its own FQ-CoDel and token bucket per direction: a line is shaped
+  to its own speed, and a full one does not delay the other. All of them
+  run on the one shaper core. The rings are as before, one per worker and
+  direction: the worker writes the uplink and the port to send on in the
+  buffer, and the shaper core puts the packet in that uplink's queues.
 
 ## 7. Configuration
 
 See `natrouter -- --help` or the README for the settings. Required:
-`lan-ip`, `wan-ip` (both with prefix length) and `wan-gw`.
+`lan-ip`, and either `wan-ip` (both with prefix length) and `wan-gw`, or
+at least one `uplink` line with `port=`, `ip=` and `gw=`.
 
 - The router is configured from a file, `natrouter -- --config FILE`: one
   setting per line, a name and its value up to the end of the line, `#`
@@ -1019,10 +1277,16 @@ See `natrouter -- --help` or the README for the settings. Required:
   is simply the rest of its line.
 - Settings apply in the order they are read, the file at the place where
   `--config` stands. An option after it overrides the file, a repeatable
-  one (`forward`, `fw`, `lan-net`) adds to it, and `--config` may be given
+  one (`forward`, `fw`, `lan-net`, `uplink-rule`) adds to it, and `--config` may be given
   more than once. A file cannot name another file. The checks that need
   the whole configuration (overlapping networks, a forward to a host of
   no LAN network) run once at the end, whatever the source.
+- `uplink` is the one setting with keys: a name, then `key=value` words.
+  A second line with a name already used changes that uplink, key by
+  key, so an option can adjust what the file says (`--uplink "lte
+  priority=1"`). A LAN network names its port the same way (`lan-net
+  20=192.168.20.1/24 port=2`). The roles of the ports are not a setting:
+  they follow from which networks and uplinks name them.
 - Lines named `eal` carry EAL options (lcores, devices, memory), so that
   one file describes a whole run. The EAL must start before the settings
   can be applied (a port given by device name is looked up in it), so
@@ -1109,6 +1373,36 @@ end-to-end test through kernel network namespaces and TAP devices):
 
 - port mappings on request, NAT-PMP and PCP (section 4, "Port mappings on
   request", with what was verified and what was not; not on the X710 yet).
+
+- several uplinks with priorities, weights, rules, the watch, failover
+  and failback, and LAN networks and uplinks on up to 8 ports (section 3,
+  "Several uplinks, and networks on any port", with what was verified):
+  unit tests and `tests/e2e-dualwan.sh`. Never on hardware: it needs at
+  least three ports (item 10 below). The router with one uplink and two
+  ports runs through the same code now; the two-port live test on the
+  X710 has not been repeated since that change.
+
+- shorter UDP timeouts for unanswered flows and for DNS, and the free
+  public ports in the statistics and the metrics (section 4, amendment
+  17; section 9, "Telemetry"), 2026-12-12. Unit tests: the rule for every
+  kind of session and for the settings turned off; on the real worker
+  code, an unanswered flow gone after 30 s with its mapping and its port,
+  kept by packets one way, given the 120 s by the first reply; a DNS flow
+  gone after 10 s answered or not; TCP to port 53 untouched; a mapping
+  kept by its other session; a packet from outside under `eif`; the
+  expiry round of production; the IPv6 firewall; the two metrics with one
+  uplink and with two. End-to-end test: two UDP flows nobody answers take
+  two ports in the exported metrics, the one to port 53 gave its port
+  back after 13 s and the other still held its own. The benchmark counts
+  the same instructions per IPv4 packet as before (1421.7 out, 1106.2
+  in): the rule runs in the expiry rounds only. Per IPv6 packet it counts
+  4 fewer (1322.3 out, 1295.3 in, against the 1326 and 1299 of section
+  3); a build with the rule taken out and the new fields kept counts
+  those 4 fewer too, so they come from the two settings and the pool
+  size added to the structures, not from the rule. Not done: nothing of it
+  on the X710, no run with the DNS traffic of a real LAN, and the
+  defaults (30 s, 10 s) are chosen from what other routers do, not
+  measured here.
 
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
@@ -1222,6 +1516,21 @@ Not built yet, in the order I would do them:
    pinned mapping; `AddPortMapping` names the public port, and would get
    it one time in `workers`, or need a forward added at run time
    (amendment 15).
+10. **Several uplinks, what remains** (last in this list only to keep the
+   numbers of the items above, which other places refer to). First a run
+   on hardware, with a card of four ports or a second card: the same
+   table size on the ports of a side, `rss_mismatch` 0 with two LAN ports
+   and two WAN ports, a cable pulled and put back. Before that, the
+   two-port live test again on the X710. Then: the cost in the benchmark
+   with two uplinks configured; IPv6 on more than one uplink (prefix
+   translation, RFC 6296, or a prefix of each provider on the LAN);
+   forwards and pinned mappings that follow a failover by themselves;
+   more than one probe address per uplink, so that one address going
+   silent does not condemn a line; rules by destination or by port
+   besides by host; an uplink configured by DHCP or PPPoE (item 5);
+   sides whose ports have different table sizes (the owner of an
+   endpoint is read from the high bits of the table index, which are
+   not the same hash bits for two sizes: it needs more than a common key).
 
 ## 9. Operation
 
@@ -1238,7 +1547,7 @@ The counters of the statistics are also pushed as OpenTelemetry metrics
 - **No OpenTelemetry SDK.** The C++ SDK brings protobuf, abseil and an
   HTTP or gRPC client into a binary that otherwise links DPDK and nothing
   else, and that has to be linked statically for another machine (below).
-  What the router sends is small and fixed: about 250 data points, 45 kB,
+  What the router sends is small and fixed: about 260 data points, 55 kB,
   built from counters that already exist. What is given up: the protobuf
   encoding, gRPC, TLS, compression, retries with back-off. A collector on
   the machine provides all of them when they are needed.
@@ -1284,7 +1593,31 @@ dashboard, imported into the installed Grafana 13.3, showed the run: both
 links at 1 Gbit/s, 700 pings to the WAN address as `local_echo` on one
 worker, the switch's spanning-tree frames as `rx_errors` at one every 2 s
 per port. Not seen there: the shaper panels (no shaper in that run) and
-traffic through the router.
+traffic through the router. Since then the dashboard file has two more
+panels, for uplinks (alive, and mappings by uplink), and the shaper
+panels name the uplink; that version has not been imported into Grafana
+nor seen with data, and the metrics behind it are covered by the unit
+tests only.
+
+Watching for exhaustion (2026-12-12). A worker runs out of room for new
+flows in two ways, each counted where it drops the packet: `no_port`, no
+public port left in its pool for a new inside endpoint, and `no_session`,
+its session table full. Both were exported already, as reasons of
+`natrouter.packets.dropped`. What was missing is the warning before:
+`natrouter.nat.ports.free` and `natrouter.nat.ports.limit`, per worker,
+protocol and uplink, because a pool is a worker's own (section 4). The
+main lcore reads two numbers the worker keeps anyway; nothing was added
+to the packet path. The dashboard file has two more panels for it (the
+share of free ports in the fullest pool by protocol; packets refused for
+`no_port` and `no_session` by worker), and `dist/prometheus/natrouter-alerts.yml`
+three alert rules: packets dropped for `no_port` in the last 5 minutes,
+the same for `no_session`, and a pool under a tenth of its ports free for
+5 minutes. Verified: the unit tests for the two metrics (one uplink and
+two), the end-to-end test for their values in a real export (two new UDP
+flows take two ports, one comes back), `promtool check rules` for the
+alert file. Not done: this version of the dashboard is not in the
+installed Grafana, the alert file is not in the installed Prometheus
+(both need access I do not have), and no alert has been seen firing.
 
 ### The service
 
@@ -1310,6 +1643,25 @@ traffic through the router.
   `NATROUTER_ALLOW_DEFAULT_ROUTE=yes` says the router is meant to take it.
   The ports are not given back when the service stops: a router that
   restarts should find them where it left them.
+- **So is reserving the hugepages** (`dist/natrouter-hugepages`, the step
+  before the bind, so that a machine without the memory keeps its ports).
+  The amount is `NATROUTER_HUGEPAGES_MB`, else the `-m` of the `eal`
+  lines, else 512 MB: only the packet buffers, the rings and the driver's
+  memory are in hugepages (about 250 MB for four workers and the shaper),
+  the NAT tables are ordinary memory. The helper compares the amount with
+  all the hugepages of the machine, used or free, and adds 2 MB pages for
+  what is missing. Used pages count because the EAL, unless told
+  `--in-memory` or `--huge-unlink=always`, leaves its page files in
+  `/dev/hugepages` when it ends and removes them only at its next start,
+  after this step has run: counting free pages only would add the
+  router's own share a second time at the first restart. (That is the
+  EAL's documented behaviour; it was not observed here, the directory
+  being root's.) The price: where another program takes pages from
+  the same pools, its share has to be added to the amount by hand. It
+  never lowers a pool: the pages may be someone else's. A pool that does
+  not grow to the number asked for stops the start, with the line that
+  reserves the pages at boot, rather than letting the EAL fail later with
+  a less clear message. `--no-huge` or an amount of 0 turn the step off.
 - **Restrictions.** Root, because of VFIO and locked memory, with the file
   system read-only apart from `/run/dpdk`. Nothing that installs a device
   policy (`PrivateDevices`, `ProtectClock`), which would hide `/dev/vfio`
@@ -1324,10 +1676,13 @@ received, the status line, three watchdog periods survived, statistics on
 SIGUSR1, a clean stop with exit status 0, and a frozen router ended by the
 watchdog. The end-to-end test stops one worker thread with ptrace for 4 s:
 the stall is reported, then its end, and the router forwards afterwards.
-`tests/bind-helper-test.sh` runs the bind helper against a made-up `/sys`.
+`tests/bind-helper-test.sh` and `tests/hugepages-helper-test.sh` run the
+two helpers against a made-up `/sys`.
 `systemd-analyze verify` accepts the unit. **Not verified: the installed
 unit as a system service on the X710**, that is the restrictions with real
-VFIO devices and hugepages, and a real bind by the helper.
+VFIO devices and hugepages, a real bind by the helper, and the hugepages
+helper raising a real pool (on the workstation it only ever found enough
+pages and changed nothing).
 
 ### The build for another machine
 

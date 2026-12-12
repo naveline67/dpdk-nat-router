@@ -1,11 +1,17 @@
 // Packet-path benchmark. Runs the real worker code on one core, on synthetic
 // traffic of established flows, with no NIC, no root and no hugepages:
 //
-//   build/bench [lcore] [nocsum]         (default lcore 3)
+//   build/bench [lcore] [nocsum] [instr]   (default lcore 3)
 //
 // The frames carry what the X710 writes in a received buffer: "IPv4 header
 // checksum good" and the packet type. With "nocsum" they carry no verdict, as
 // on a device that does not verify, and the worker computes the checksum.
+//
+// With "instr" it counts the instructions the processor executed instead of
+// the time (the kernel's counter of this thread; refused where
+// perf_event_paranoid forbids it). That number does not move with the load of
+// the machine or the place of the code in memory: it is the one to compare
+// two versions with when the times differ by a few percent.
 //
 // What it measures: the time from Worker::burst() to the end of
 // Worker::flush(), per packet, in bursts of 32. The TX function only counts.
@@ -24,6 +30,10 @@
 #include <string>
 #include <vector>
 
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <rte_eal.h>
 #include <rte_ip.h>
 #include <rte_mempool.h>
@@ -37,6 +47,13 @@ namespace {
 constexpr unsigned ROUND = 8192, ROUNDS = 41, HOSTS = 250, FRAME = 60, FRAME6 = 74;
 rte_mempool* g_pool;
 bool g_nic_csum = true;
+int g_instr_fd = -1;  // "instr": the counter of instructions of this thread, user space only
+uint64_t ticks() {
+    if (g_instr_fd < 0) return rte_rdtsc();
+    uint64_t v = 0;
+    if (read(g_instr_fd, &v, sizeof v) != sizeof v) return 0;
+    return v;
+}
 rte_be32_t IP4(unsigned a, unsigned b, unsigned c, unsigned d) { return rte_cpu_to_be_32(RTE_IPV4(a, b, c, d)); }
 const rte_be32_t WAN_IP = IP4(203, 0, 113, 2), GW = IP4(203, 0, 113, 1);
 In6 host6(unsigned h) { In6 a{{0xfd, 0, 0, 0x10}}; a.b[14] = static_cast<uint8_t>((h + 2) >> 8); a.b[15] = static_cast<uint8_t>(h + 2); return a; }
@@ -59,13 +76,13 @@ struct Bench {
     Bench(unsigned maps_, unsigned remotes_) : maps(maps_), remotes(remotes_), pub(maps_), pk(ROUND) {
         Config& c = sh.cfg;
         c.lan[0].ip = IP4(10, 0, 0, 1); c.lan[0].mask = IP4(255, 255, 255, 0);
-        c.wan.ip = WAN_IP; c.wan.mask = IP4(255, 255, 255, 0);
-        c.wan_gw = GW; c.nat_ip = WAN_IP;
+        c.wan[0].ip = WAN_IP; c.wan[0].mask = IP4(255, 255, 255, 0);
+        c.wan[0].gw = GW; c.wan[0].nat_ip = WAN_IP;
         c.max_sessions = 1u << 20;
         c.v6 = true; c.fw6 = true;
         c.lan[0].ip6 = In6{{0xfd, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}; c.lan[0].plen6 = 64;
-        c.wan.ip6 = In6{{0x20, 0x01, 0x0d, 0xb8, 0x01, 0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}}; c.wan.plen6 = 64;
-        c.gw6 = GW6;
+        c.wan[0].ip6 = In6{{0x20, 0x01, 0x0d, 0xb8, 0x01, 0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}}; c.wan[0].plen6 = 64;
+        c.wan[0].gw6 = GW6;
         sh.pool = g_pool;
         sh.mac[LAN] = rte_ether_addr{{2, 0, 0, 0, 0, 1}}; sh.mac[WAN] = rte_ether_addr{{2, 0, 0, 0, 0, 2}};
         sh.ll6[LAN] = link_local_of(sh.mac[LAN]); sh.ll6[WAN] = link_local_of(sh.mac[WAN]);
@@ -124,7 +141,7 @@ struct Bench {
         m->ol_flags = g_nic_csum && (k == OUT4 || k == IN4) ? RTE_MBUF_F_RX_IP_CKSUM_GOOD : 0;
         m->packet_type = k == OUT4 || k == IN4 ? RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_UDP : 0;
         m->vlan_tci = 0;
-        m->port = sh.cfg.port[side];
+        m->port = sh.cfg.ports[side].id;
         uint8_t* d = rte_pktmbuf_mtod(m, uint8_t*);
         std::memset(d, 0, len);
         std::memcpy(d, sh.mac[side].addr_bytes, 6);
@@ -161,9 +178,10 @@ struct Bench {
         put<uint32_t>(l4 + 8, f);
     }
 
-    // Processes n written frames; returns the TSC cycles spent in the worker.
+    // Processes n written frames; returns the TSC cycles spent in the worker
+    // (or the instructions it executed).
     uint64_t process(unsigned n) {
-        uint64_t before = sent, t0 = rte_rdtsc();
+        uint64_t before = sent, t0 = ticks();
         for (unsigned i = 0; i < n; i += BURST) {
             w->burst(pk.data() + i, RTE_MIN(BURST, n - i), now);
             w->retry_waiting(now);
@@ -171,7 +189,7 @@ struct Bench {
             w->nat.expire(now);
             w->fw6.expire(now);
         }
-        uint64_t t = rte_rdtsc() - t0;
+        uint64_t t = ticks() - t0;
         if (sent - before != n) {
             const WorkerStats& s = w->st;
             std::printf("bench: %lu of %u packets forwarded (filtered %lu no_mapping %lu no_port %lu no_session %lu "
@@ -213,7 +231,11 @@ struct Bench {
 
 int main(int argc, char** argv) {
     std::string lcore = argc > 1 ? argv[1] : "3";
-    g_nic_csum = !(argc > 2 && std::string(argv[2]) == "nocsum");
+    bool instr = false;
+    for (int i = 2; i < argc; i++) {
+        if (std::string(argv[i]) == "nocsum") g_nic_csum = false;
+        else if (std::string(argv[i]) == "instr") instr = true;
+    }
     const char* eal[] = {"bench", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry", "-l", lcore.c_str(),
                          "-m", "1024", "--log-level", "5"};
     if (rte_eal_init(RTE_DIM(eal), const_cast<char**>(eal)) < 0) die("EAL init failed");
@@ -228,9 +250,23 @@ int main(int argc, char** argv) {
         std::printf("clock_ms(): %.1f ns per call%s\n", static_cast<double>(rte_rdtsc() - t0) * ns_per_cycle / 1e7,
                     sum ? "" : " ");
     }
+    if (instr) {  // opened here: the worker runs on this thread, wherever the EAL has put it
+        perf_event_attr pe{};
+        pe.size = sizeof pe;
+        pe.type = PERF_TYPE_HARDWARE;
+        pe.config = PERF_COUNT_HW_INSTRUCTIONS;
+        pe.exclude_kernel = 1;
+        pe.exclude_hv = 1;
+        g_instr_fd = static_cast<int>(syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0));
+        if (g_instr_fd < 0) die("the kernel refused to count instructions (perf_event_open)");
+    }
     std::printf("%-28s %21s %21s %21s %21s\n", "", "IPv4 out (LAN to WAN)", "IPv4 in (WAN to LAN)", "IPv6 out", "IPv6 in");
-    std::printf("%-28s %21s %21s %21s %21s\n", "mappings x remotes = flows", "ns/pkt    Mpps", "ns/pkt    Mpps", "ns/pkt    Mpps",
-                "ns/pkt    Mpps");
+    if (instr)
+        std::printf("%-28s %21s %21s %21s %21s\n", "mappings x remotes = flows", "instructions/pkt", "instructions/pkt",
+                    "instructions/pkt", "instructions/pkt");
+    else
+        std::printf("%-28s %21s %21s %21s %21s\n", "mappings x remotes = flows", "ns/pkt    Mpps", "ns/pkt    Mpps",
+                    "ns/pkt    Mpps", "ns/pkt    Mpps");
     const unsigned sizes[][2] = {{1000, 1}, {60000, 1}, {60000, 16}};
     for (auto& sz : sizes) {
         Bench b(sz[0], sz[1]);
@@ -239,6 +275,10 @@ int main(int argc, char** argv) {
         std::snprintf(label, sizeof label, "%u x %u = %u", sz[0], sz[1], sz[0] * sz[1]);
         std::printf("%-28s", label);
         for (Kind k : {OUT4, IN4, OUT6, IN6}) {
+            if (instr) {
+                std::printf(" %21.1f", b.measure(k));
+                continue;
+            }
             double ns = b.measure(k) * ns_per_cycle;
             std::printf(" %13.1f %7.2f", ns, 1000.0 / ns);
         }

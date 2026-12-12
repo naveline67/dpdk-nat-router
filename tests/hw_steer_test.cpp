@@ -322,7 +322,7 @@ static bool test_port(uint16_t port, Side side, unsigned nw, unsigned flows) {
                             tlen = ports ? 36 : 32;
                         } else {
                             if (side == LAN) want = st.inside(ld32(ip + IPH_SRC), ports ? ld16(ip + 20) : 0);
-                            else want = ports ? st.pub[rte_be_to_cpu_16(ld16(ip + 22))]
+                            else want = ports ? st.pub[0][rte_be_to_cpu_16(ld16(ip + 22))]
                                               : st.queue_of(WAN, toeplitz(st.key[WAN], info.hash_key_size, ip + IPH_SRC, 8));
                             std::memcpy(t, ip + IPH_SRC, 8);
                             std::memcpy(t + 8, ip + 20, 4);

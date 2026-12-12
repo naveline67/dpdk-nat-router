@@ -1,6 +1,9 @@
 // IPv6 part of the worker: neighbour discovery, router advertisements, and
 // forwarding between the LAN prefix and the rest, behind a stateful firewall.
 // Nothing is translated, so no checksum is touched on a forwarded packet.
+//
+// With several uplinks IPv6 uses one of them, Config::up6: the LAN prefixes
+// are addresses of one provider, which another would not route back.
 #include <netinet/in.h>
 
 #include <rte_ethdev.h>
@@ -88,10 +91,12 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
     if (!parse6(m, p)) return drop(m, st.bad_ip);
     In6 src = ld6(p.ip + V6_SRC), dst = ld6(p.ip + V6_DST);
     if (src.multicast()) return drop(m, st.bad_ip);
+    if (side == WAN && unlikely(m->vlan_tci != c.up6)) return drop(m, st.not_for_us);  // an uplink without IPv6
+    const Uplink& u6 = c.wan[c.up6];
 
     if (from_nic) {  // a packet handed over by another worker has passed this already
         const rte_ether_addr& dmac = rte_pktmbuf_mtod(m, rte_ether_hdr*)->dst_addr;
-        bool unicast = rte_is_same_ether_addr(&dmac, &sh_.mac[side]);
+        bool unicast = rte_is_same_ether_addr(&dmac, &mac_of(m, side));
         if (dst.multicast()) {
             // Of all multicast traffic only neighbour discovery concerns a router without multicast routing.
             if (p.nh == IPPROTO_ICMPV6 && (unicast || rte_is_multicast_ether_addr(&dmac))) return nd_in(m, p, side);
@@ -99,8 +104,7 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         }
         if (!unicast) return drop(m, st.not_for_us);
         // An address of the router: on the LAN any of them, whichever network the frame came from.
-        if (dst == sh_.ll6[side] || (side == LAN ? c.lan_ip6(dst) || (c.wan.plen6 && dst == c.wan.ip6)
-                                                 : c.wan.plen6 && dst == c.wan.ip6)) {
+        if (dst == sh_.ll6[net_of(m, side).port] || (side == LAN && c.lan_ip6(dst)) || (u6.plen6 && dst == u6.ip6)) {
             if (p.nh != IPPROTO_ICMPV6 || p.l4_len < 8) return drop(m, st.not_for_us);
             if (p.l4[ICMP_TYPE] == I6_ECHO_REQ) {  // a ping to the router: from outside, the rules may refuse it
                 if (side == WAN && c.fw.judge6(FW_IN, P_ICMP, src, 0, dst, 0) == V_DENY) return drop(m, st.fw_in);
@@ -110,14 +114,14 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         }
     }
 
-    // Only two routes exist: the LAN prefix on the LAN port, everything else on the WAN port.
+    // Only two routes exist: the LAN prefixes on their LAN ports, everything else by the uplink.
     if (side == LAN) {
         // The source must belong to the network (the VLAN) the frame came in
         // on. A destination on any LAN network is not routed: the networks
         // of the LAN port do not reach each other through the router.
         const Net& net = net_of(m, LAN);
         if (!net.has6(src) || src == net.ip6) return drop(m, st.spoof);
-        if (c.on_link6(LAN, dst) || dst.link_local()) return drop(m, st.not_for_us);
+        if (c.on_lan6(dst) || dst.link_local()) return drop(m, st.not_for_us);
         // With jumbo frames on the LAN: a packet longer than the WAN link
         // takes is answered with Packet Too Big, by whichever worker has it
         // and before it creates any state. IPv6 routers do not fragment.
@@ -127,8 +131,8 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
             return drop(m, st.too_big);
         }
     } else {
-        if (c.on_link6(LAN, src)) return drop(m, st.spoof);
-        if (src.zero() || src.link_local() || !c.on_link6(LAN, dst) || c.lan_ip6(dst))
+        if (c.on_lan6(src)) return drop(m, st.spoof);
+        if (src.zero() || src.link_local() || !c.on_lan6(dst) || c.lan_ip6(dst))
             return drop(m, st.not_for_us);
     }
 
@@ -140,7 +144,7 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         // addresses alone, on both ports: echo needs no hand-off either way.
         bool ports = f.k.proto != P_ICMP;
         unsigned owner = sh_.steer.owner6(f.k.inside, f.k.remote, ports ? f.k.inside_port : 0, ports ? f.k.remote_port : 0);
-        if (from_nic && !f.err && ports && sh_.steer.v6_nic[side] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
+        if (from_nic && !f.err && ports && sh_.steer.v6_nic[port_of(m, side)] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
             sh_.steer.queue_of(side, m->hash.rss) != owner)
             st.rss_mismatch++;
         if (owner != id) return pass(owner, m, side, from_nic);
@@ -181,7 +185,8 @@ void Worker::forward6(rte_mbuf* m, const Pkt6& p, Side from) {
     st.v6_fwd++;
     In6 dst = ld6(p.ip + V6_DST);
     if (from == WAN) return emit6(m, LAN, dst);
-    emit6(m, WAN, c.wan.has6(dst) ? dst : c.gw6);
+    const Uplink& u6 = c.wan[c.up6];
+    emit6(m, WAN, u6.has6(dst) ? dst : u6.gw6);
 }
 
 // Neighbour discovery (RFC 4861) as far as a router with static addresses
@@ -211,15 +216,16 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
         return nullptr;
     };
     // Learn only addresses that can be neighbours on this port, never our own.
+    const unsigned link = link_of(side, ni);
     auto neighbour = [&](const In6& a) {
-        return !a.multicast() && !mine6(side, net, a) && (a.link_local() || net.has6(a) || (side == WAN && a == c.gw6));
+        return !a.multicast() && !mine6(net, a) && (a.link_local() || net.has6(a) || (side == WAN && a == c.wan[ni].gw6));
     };
     if (type == I6_NS && p.l4_len >= 24) {
         In6 target = ld6(p.l4 + 8);
-        bool ours = mine6(side, net, target);
+        bool ours = mine6(net, target);
         // As with ARP, a new entry is created only for someone who is asking for us.
         const uint8_t* ll = lladdr(24, 1);
-        if (ll && !src.zero() && neighbour(src)) sh_.neigh6.learn(side, src, mac_at(ll), now_, ours);
+        if (ll && !src.zero() && neighbour(src)) sh_.neigh6.learn(link, src, mac_at(ll), now_, ours);
         if (ours) {
             // An unspecified source is a host checking that the address is free: defend it, to everyone.
             if (src.zero()) send_na(side, ni, target, ALL_NODES, ALL_NODES_MAC, false);
@@ -229,7 +235,7 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
         In6 target = ld6(p.l4 + 8);
         const uint8_t* ll = lladdr(24, 2);
         rte_ether_addr mac = ll ? mac_at(ll) : rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr;
-        if (neighbour(target)) sh_.neigh6.learn(side, target, mac, now_, false);  // only what we asked about
+        if (neighbour(target)) sh_.neigh6.learn(link, target, mac, now_, false);  // only what we asked about
     } else if (type == I6_RS && side == LAN && c.ra && net.plen6) {
         // At most one solicited advertisement per second and per network, whichever worker receives the solicitations.
         uint64_t last = sh_.last_ra_ms[ni].load(std::memory_order_relaxed);
@@ -250,7 +256,7 @@ void Worker::echo6(rte_mbuf* m, const Pkt6& p, Side side) {
     p.ip[V6_HLIM] = 64;
     auto* eth = rte_pktmbuf_mtod(m, rte_ether_hdr*);
     eth->dst_addr = eth->src_addr;
-    eth->src_addr = sh_.mac[side];
+    eth->src_addr = mac_of(m, side);
     st.local_echo++;
     tx(side, m);
 }
@@ -261,7 +267,7 @@ uint8_t* Worker::icmp6_new(rte_mbuf*& m, Side side, unsigned net, const In6& src
                            const rte_ether_addr& dmac, unsigned icmp_len) {
     m = rte_pktmbuf_alloc(sh_.pool);
     if (!m) return nullptr;
-    m->vlan_tci = static_cast<uint16_t>(net);  // the LAN network it is sent on (Shared::tag)
+    m->vlan_tci = static_cast<uint16_t>(net);  // the network of that side it is sent on (Worker::tx, Shared::tag)
     auto* d = reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, static_cast<uint16_t>(ETH + V6_HDR + icmp_len)));
     if (!d) {
         rte_pktmbuf_free(m);
@@ -271,7 +277,7 @@ uint8_t* Worker::icmp6_new(rte_mbuf*& m, Side side, unsigned net, const In6& src
     std::memset(d, 0, ETH + V6_HDR + icmp_len);
     auto* eth = reinterpret_cast<rte_ether_hdr*>(d);
     eth->dst_addr = dmac;
-    eth->src_addr = sh_.mac[side];
+    eth->src_addr = mac_of(m, side);
     eth->ether_type = BE_IPV6;
     uint8_t* ip = d + ETH;
     ip[0] = 0x60;
@@ -306,21 +312,20 @@ void Worker::icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type,
     tx(side, m);
 }
 
-// Neighbour solicitation to the solicited-node multicast address of target.
-void Worker::send_ns(Side side, const In6& target) {
+// Neighbour solicitation to the solicited-node multicast address of target,
+// on one network of that side.
+void Worker::send_ns(Side side, unsigned net, const In6& target) {
     In6 dst{{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target.b[13], target.b[14], target.b[15]}};
     rte_ether_addr dmac{{0x33, 0x33, 0xff, target.b[13], target.b[14], target.b[15]}};
-    // On the LAN the target's prefix names the network to ask on.
-    int net = side == LAN ? sh_.cfg.lan_of6(target) : 0;
-    if (net < 0) return;
+    const unsigned port = sh_.cfg.net(side, net).port;
     rte_mbuf* m;
-    uint8_t* ic = icmp6_new(m, side, static_cast<unsigned>(net), sh_.ll6[side], dst, dmac, 32);
+    uint8_t* ic = icmp6_new(m, side, net, sh_.ll6[port], dst, dmac, 32);
     if (!ic) return;
     ic[ICMP_TYPE] = I6_NS;
     put(ic + 8, target);
     ic[24] = 1;  // option: our link-layer address
     ic[25] = 1;
-    std::memcpy(ic + 26, sh_.mac[side].addr_bytes, RTE_ETHER_ADDR_LEN);
+    std::memcpy(ic + 26, sh_.mac[port].addr_bytes, RTE_ETHER_ADDR_LEN);
     icmp6_seal(ic, 32);
     st.ns_tx++;
     tx(side, m);
@@ -336,7 +341,7 @@ void Worker::send_na(Side side, unsigned net, const In6& target, const In6& dst,
     put(ic + 8, target);
     ic[24] = 2;  // option: target link-layer address
     ic[25] = 1;
-    std::memcpy(ic + 26, sh_.mac[side].addr_bytes, RTE_ETHER_ADDR_LEN);
+    std::memcpy(ic + 26, mac_of(m, side).addr_bytes, RTE_ETHER_ADDR_LEN);
     icmp6_seal(ic, 32);
     tx(side, m);
 }
@@ -351,7 +356,7 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
     bool dns = !c.ra_dns.zero();
     unsigned len = 16 + 8 + 8 + 32 + (dns ? 24 : 0);
     rte_mbuf* m;
-    uint8_t* ic = icmp6_new(m, LAN, ni, sh_.ll6[LAN], ALL_NODES, ALL_NODES_MAC, len);
+    uint8_t* ic = icmp6_new(m, LAN, ni, sh_.ll6[net.port], ALL_NODES, ALL_NODES_MAC, len);
     if (!ic) return;
     ic[ICMP_TYPE] = I6_RA;
     ic[4] = 64;  // hop limit the hosts should use
@@ -359,7 +364,7 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
     uint8_t* o = ic + 16;
     o[0] = 1;  // source link-layer address
     o[1] = 1;
-    std::memcpy(o + 2, sh_.mac[LAN].addr_bytes, RTE_ETHER_ADDR_LEN);
+    std::memcpy(o + 2, sh_.mac[net.port].addr_bytes, RTE_ETHER_ADDR_LEN);
     o += 8;
     o[0] = 5;  // MTU of the LAN link; a host whose interface takes less ignores it (RFC 4861, 6.3.4)
     o[1] = 1;
@@ -390,21 +395,24 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
 // Last step for a forwarded packet, as Worker::emit for IPv4. --shape-host
 // names an IPv4 host: when it is set, IPv6 is not shaped.
 void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop) {
-    if (side == LAN) {  // the LAN network of the next hop decides the tag
-        int net = sh_.cfg.lan_of6(next_hop);
+    const Config& c = sh_.cfg;
+    if (side == LAN) {  // the LAN network of the next hop decides the port and the tag
+        int net = c.lan_of6(next_hop);
         if (net < 0) return drop(m, st.not_for_us);
         m->vlan_tci = static_cast<uint16_t>(net);
     } else if (unlikely(rte_pktmbuf_pkt_len(m) > ETH + WAN_MTU)) {
         return drop(m, st.too_big);  // as in Worker::emit
+    } else {
+        m->vlan_tci = static_cast<uint16_t>(c.up6);
     }
-    bool shape = sh_.shape[id][side] && !sh_.cfg.shape_host;
+    bool shape = sh_.shape[id][side] && c.wan[c.up6].shape_bps[side] && !c.shape_host;
     rte_ether_addr mac;
     bool want_req;
-    bool ok = sh_.neigh6.lookup(side, next_hop, mac, now_, want_req);
-    if (want_req) send_ns(side, next_hop);
-    if (!ok) return hold(m, side, next_hop, true, shape);
+    bool ok = sh_.neigh6.lookup(link_of(side, m->vlan_tci), next_hop, mac, now_, want_req);
+    if (want_req) send_ns(side, m->vlan_tci, next_hop);
+    if (!ok) return hold(m, side, next_hop, true, shape, c.up6);
     if (nwait_ && sh_.neigh_version() != wait_seen_) release_waiting();  // those that waited for it go first
-    finish(m, side, mac, true, shape);
+    finish(m, side, mac, true, shape, c.up6);
 }
 
 // Unsolicited advertisements: three in the first half minute, so that hosts
@@ -413,6 +421,7 @@ void Worker::tick(uint64_t now) {
     const Config& c = sh_.cfg;
     if (id != 0) return;
     if (unlikely(pm_ann_left_) && now >= pm_ann_next_) portmap_announce(now);
+    if (unlikely(c.nwan > 1) && now >= watch_next_) watch_uplinks(now);
     if (!c.v6 || !c.ra || now < next_ra_) return;
     now_ = now;
     next_ra_ = now + (++ra_sent_ < 3 ? 16000ull : c.ra_interval_s * 1000ull);

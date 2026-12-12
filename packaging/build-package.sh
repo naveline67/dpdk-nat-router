@@ -22,7 +22,7 @@
 #      processor of the lowest kind LEVEL allows (qemu-x86_64), which fails
 #      on any instruction above LEVEL, in the router, in DPDK or in the
 #      C library;
-#   4. packs the binary, the service unit, the bind helper, the example
+#   4. packs the binary, the service unit, its two helpers, the example
 #      configuration, the dashboard and install.sh into
 #      build-pkg/out/natrouter-VERSION-linux-x86_64-LEVEL.tar.gz
 #

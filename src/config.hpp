@@ -2,6 +2,8 @@
 #include "net.hpp"
 #include "rules.hpp"
 
+#include <rte_config.h>
+
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,15 +19,37 @@ struct Tag {
     unsigned bytes() const { return (vid ? 4u : 0u) + (outer ? 4u : 0u); }
 };
 
-// What the router has on one link: its addresses there and the tag of the link.
-// The WAN port has one network; the LAN port has one per VLAN.
+// What the router has on one link: its addresses there, the tag of the link
+// and the port the link is on. A LAN network is one of these; an uplink is
+// one with a gateway behind it (Uplink).
 struct Net {
     Tag tag;
     rte_be32_t ip = 0, mask = 0;  // router address and subnet
-    In6 ip6{};                    // router IPv6 address; optional on the WAN
+    In6 ip6{};                    // router IPv6 address; optional on an uplink
     uint8_t plen6 = 0;            // prefix length, 0 = no IPv6 address on this network
+    uint16_t dev = 0;             // DPDK port id of the port the network is on
+    uint8_t port = 0;             // index of that port in Config::ports (Config::build_ports)
+    bool dev_set = false;         // the port was named for this network (parse_args)
     bool has(rte_be32_t a) const { return ((a ^ ip) & mask) == 0; }
     bool has6(const In6& a) const { return plen6 && in6_match(a, ip6, plen6); }
+};
+
+// One way out to the Internet: a WAN network, its gateway, the public address
+// NAT uses on it, and what decides how much of the traffic it gets.
+struct Uplink : Net {
+    Uplink() { dev = 1; port = 1; }
+    std::string name = "wan";
+    rte_be32_t gw = 0;
+    rte_be32_t nat_ip = 0;        // public address used for NAT (default: the address of the uplink)
+    In6 gw6{};                    // IPv6 next hop; at most one uplink has one (Config::up6)
+    // Among the uplinks found alive, those with the lowest priority number
+    // carry the traffic, and share the LAN hosts in proportion to their weights.
+    uint8_t priority = 1;
+    uint16_t weight = 1;
+    rte_be32_t probe = 0;         // address pinged through this uplink to know that it works; 0 = link and gateway only
+    uint64_t shape_bps[2] = {0, 0};  // indexed by egress Side: [WAN] = upload, [LAN] = download
+    bool set = false;             // some setting named this uplink (parse_args)
+    rte_be32_t next_hop(rte_be32_t dst) const { return has(dst) ? dst : gw; }
 };
 
 // A range of IPv4 addresses.
@@ -34,31 +58,56 @@ struct Prefix4 {
     bool has(rte_be32_t a) const { return ((a ^ ip) & mask) == 0; }
 };
 
+// LAN hosts tied to an uplink: they use it while it is alive. When it is not,
+// they go where the other hosts go, or nowhere with `only`.
+struct UplinkRule {
+    Prefix4 src;
+    uint8_t up = 0;
+    bool only = false;
+};
+
 constexpr unsigned MAX_LAN = 16;
-// The largest IP packet each link takes. The WAN link is plain Ethernet; the
-// LAN link may use jumbo frames (--lan-mtu).
+constexpr int NO_UPLINK = -1;
+// Identifier of the echo requests the router sends to watch its uplinks
+// (Uplink::probe). With several uplinks it is kept out of the NAT pool.
+constexpr uint16_t PROBE_ID = 0x4e52;
+// The largest IP packet each link takes. A WAN link is plain Ethernet; the
+// LAN links may use jumbo frames (--lan-mtu).
 constexpr unsigned WAN_MTU = 1500, MAX_LAN_MTU = 9000;
 
+// A port the router uses. It carries LAN networks or uplinks, never both: the
+// RSS key of a port is the one of its side.
+struct Port {
+    uint16_t id = 0;  // DPDK port id
+    Side side = LAN;
+};
+
 struct Config {
-    uint16_t port[2] = {0, 1};          // DPDK port ids, indexed by Side
+    Port ports[MAX_PORTS] = {{0, LAN}, {1, WAN}};  // built from the networks: build_ports()
+    unsigned nports = 2;
+    uint8_t dev_side[RTE_MAX_ETHPORTS] = {LAN, WAN};  // DPDK port id -> Side
     uint32_t workers = 4;               // NAT worker lcores: fixed, never derived from the lcore list
-    Net wan;                            // --wan-ip, --wan-ip6, --wan-vlan
+    Uplink wan[MAX_WAN];                // wan[0]: --wan-ip, --wan-gw, ... (named "wan") or the first --uplink
+    unsigned nwan = 1;
     Net lan[MAX_LAN];                   // lan[0]: --lan-ip, --lan-ip6, --lan-vlan; the others: --lan-net
     unsigned nlan = 1;
+    std::vector<UplinkRule> up_rules;   // --uplink-rule, first match decides
+    bool failback_move = false;         // --failback move: a mapping follows its host back to the preferred uplink
     uint16_t outer_tpid = 0x88a8;       // EtherType of the outer tag of a stacked pair (the inner one is 0x8100)
-    uint32_t lan_mtu = WAN_MTU;         // largest IP packet on the LAN link, all its networks alike; above 1500 = jumbo frames
+    uint32_t lan_mtu = WAN_MTU;         // largest IP packet on the LAN links, all networks alike; above 1500 = jumbo frames
     uint32_t mbufs = 0;                 // packet buffers in the pool; 0 = as many as the workers and the shaper call for
-    rte_be32_t wan_gw = 0;
-    rte_be32_t nat_ip = 0;              // public address used for NAT (default: WAN address)
     uint16_t nat_port_first = 1024, nat_port_last = 65535;
     bool eif = false;                   // endpoint-independent filtering (full cone)
     uint32_t udp_timeout_s = 120;
+    // Two kinds of UDP flow are forgotten sooner (nat.hpp, idle_timeout_ms).
+    // Neither is ever kept longer than udp_timeout_s.
+    uint32_t udp_unanswered_timeout_s = 30;  // packets seen in one direction only
+    uint32_t udp_dns_timeout_s = 10;         // the remote port is 53
     uint32_t tcp_est_timeout_s = 7440;
     uint32_t tcp_trans_timeout_s = 240;
     uint32_t tcp_closed_timeout_s = 10;
     uint32_t icmp_timeout_s = 60;
     uint32_t max_sessions = 1u << 18;   // per worker
-    uint64_t shape_bps[2] = {0, 0};     // indexed by egress Side: [WAN] = upload, [LAN] = download
     rte_be32_t shape_host = 0;          // 0 = shape everything, else only this LAN host
     uint32_t shape_overhead = 24;       // per-packet bytes added for rate accounting
     uint32_t stats_interval_s = 10;
@@ -66,23 +115,26 @@ struct Config {
     std::string otlp_endpoint;          // http://HOST[:PORT][/PATH]
     uint32_t otlp_interval_s = 10;
     std::vector<std::pair<std::string, std::string>> otlp_attrs;  // resource attributes added to the defaults
-    StaticNat snat;                     // port forwards and the DMZ host
+    StaticNat snat;                     // port forwards and the DMZ host, each on one uplink
     // LAN hosts that may ask the router for port mappings (NAT-PMP and PCP,
     // portmap.cpp). Empty = the router does not answer such requests.
     std::vector<Prefix4> portmap;
     bool portmap_all = false;           // --portmap on: parse_args turns it into one range per LAN network
     Firewall fw;                        // rules that judge new flows, IPv4 and IPv6
 
-    // IPv6: forwarded, never translated. Enabled by --lan-ip6.
+    // IPv6: forwarded, never translated. Enabled by --lan-ip6. It leaves by
+    // one uplink, the one that has an IPv6 gateway.
     bool v6 = false;
-    In6 gw6{};                          // next hop for everything outside both prefixes
+    unsigned up6 = 0;                   // that uplink
     bool fw6 = true;                    // stateful firewall: inbound only for flows opened from the LAN
     bool ra = true;                     // send router advertisements on the LAN
     uint32_t ra_interval_s = 200;
     In6 ra_dns{};                       // recursive DNS server announced in the RA; zero = none
 
-    // The network of a frame: lan[i] on the LAN side, the only one on the WAN side.
-    const Net& net(Side s, unsigned i) const { return s == WAN ? wan : lan[i]; }
+    // The network of a frame: lan[i] on the LAN side, uplink i on the WAN side.
+    const Net& net(Side s, unsigned i) const { return s == WAN ? static_cast<const Net&>(wan[i]) : lan[i]; }
+    unsigned nets(Side s) const { return s == WAN ? nwan : nlan; }
+    Side side_of(uint16_t dev) const { return static_cast<Side>(dev_side[dev]); }
     // Index of the LAN network an address belongs to, or -1.
     int lan_of(rte_be32_t a) const {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].has(a)) return static_cast<int>(i);
@@ -92,9 +144,8 @@ struct Config {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].has6(a)) return static_cast<int>(i);
         return -1;
     }
-    // Is the address inside a subnet (prefix) of that side? On the LAN: of any of its networks.
-    bool in_subnet(Side s, rte_be32_t a) const { return s == WAN ? wan.has(a) : lan_of(a) >= 0; }
-    bool on_link6(Side s, const In6& a) const { return s == WAN ? wan.has6(a) : lan_of6(a) >= 0; }
+    bool on_lan(rte_be32_t a) const { return lan_of(a) >= 0; }
+    bool on_lan6(const In6& a) const { return lan_of6(a) >= 0; }
     // Is it one of the router's own LAN addresses?
     bool lan_ip(rte_be32_t a) const {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].ip == a) return true;
@@ -102,6 +153,16 @@ struct Config {
     }
     bool lan_ip6(const In6& a) const {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].plen6 && lan[i].ip6 == a) return true;
+        return false;
+    }
+    // The uplink whose public (NAT) address this is, or NO_UPLINK.
+    int nat_up(rte_be32_t a) const {
+        for (unsigned i = 0; i < nwan; i++) if (wan[i].nat_ip == a) return static_cast<int>(i);
+        return NO_UPLINK;
+    }
+    // Is it an address of the router on an uplink?
+    bool wan_ip(rte_be32_t a) const {
+        for (unsigned i = 0; i < nwan; i++) if (wan[i].ip == a) return true;
         return false;
     }
     bool portmap_ok(rte_be32_t a) const {
@@ -114,7 +175,45 @@ struct Config {
         return false;
     }
     // Does any frame of that side carry a tag?
-    bool tagged(Side s) const { return s == WAN ? wan.tag.vid != 0 : nlan > 1 || lan[0].tag.vid != 0; }
+    bool tagged(Side s) const {
+        for (unsigned i = 0; i < nets(s); i++) if (net(s, i).tag.vid) return true;
+        return false;
+    }
+    // Is that direction shaped on some uplink?
+    bool shaped(Side egress) const {
+        for (unsigned i = 0; i < nwan; i++) if (wan[i].shape_bps[egress]) return true;
+        return false;
+    }
+    uint32_t all_up() const { return (1u << nwan) - 1; }
+
+    // The uplink for the traffic of a LAN host, given which uplinks are alive
+    // (bit i = uplink i). A rule decides first; then the alive uplinks of the
+    // best priority share the hosts by weight, each host always on the same
+    // one. With no uplink alive the choice is made as if all were, rules
+    // included: a verdict on the uplinks must never be what cuts everything
+    // off. NO_UPLINK only for a host a rule ties with `only` to an uplink
+    // that is dead while another is alive.
+    int pick(rte_be32_t host, uint32_t alive) const {
+        alive &= all_up();
+        if (!alive) alive = all_up();
+        for (const UplinkRule& r : up_rules)
+            if (r.src.has(host)) {
+                if (alive >> r.up & 1) return r.up;
+                if (r.only) return NO_UPLINK;
+                break;
+            }
+        return pick_tab_[alive][(host * 0x9E3779B1u) >> 24];
+    }
+
+    // Builds `ports`, the port index of every network and `dev_side` from the
+    // DPDK port ids of the networks. False, with the reason, when a port
+    // would carry both LAN networks and uplinks, or there are too many.
+    bool build_ports(std::string& err);
+    // Builds the table behind pick() from the priorities and weights.
+    void build_pick();
+
+private:
+    uint8_t pick_tab_[1u << MAX_WAN][256] = {};  // [alive uplinks][hash of the host] -> uplink
 };
 
 // Parses the application arguments (those after "--"), among them

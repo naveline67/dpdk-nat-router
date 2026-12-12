@@ -29,22 +29,32 @@ rte_hash* make_hash(const char* kind, unsigned id, uint32_t entries, uint32_t ke
 }  // namespace
 
 Nat::Nat(unsigned id, const Config& cfg, const Steering& steer, int socket) : cfg_(cfg), steer_(steer), id_(id) {
-    std::vector<uint16_t> mine;
-    for (unsigned p = cfg.nat_port_first; p <= cfg.nat_port_last; p++)
-        if (steer.pub[p] == id) mine.push_back(static_cast<uint16_t>(p));
-    for (int pr = 0; pr < P_COUNT; pr++) {
-        maps_[pr].assign(65536, Mapping{});
-        free_[pr].v.assign(mine.size() ? mine.size() : 1, 0);
-        // A port published by a forward is never handed out.
-        for (uint16_t p : mine)
-            if (!cfg.snat.reserved(static_cast<Proto>(pr), p)) free_[pr].push(p);
+    size_t ports = 0;
+    for (unsigned up = 0; up < cfg.nwan; up++) {
+        // This worker's ports on the public address of that uplink: those its port delivers here.
+        std::vector<uint16_t> mine;
+        for (unsigned p = cfg.nat_port_first; p <= cfg.nat_port_last; p++)
+            if (steer.pub[up][p] == id) mine.push_back(static_cast<uint16_t>(p));
+        ports += mine.size();
+        for (int pr = 0; pr < P_COUNT; pr++) {
+            maps_[up][pr].assign(65536, Mapping{});
+            free_[up][pr].v.assign(mine.size() ? mine.size() : 1, 0);
+            for (uint16_t p : mine) {
+                // A port published by a forward is never handed out, nor the
+                // identifier of the echo requests that watch the uplinks.
+                if (cfg.snat.reserved(up, static_cast<Proto>(pr), p)) continue;
+                if (pr == P_ICMP && p == PROBE_ID && cfg.nwan > 1) continue;
+                free_[up][pr].push(p);
+            }
+            pool_[up][pr] = free_[up][pr].count;
+        }
     }
     ses_.assign(cfg.max_sessions, Session{});
     for (uint32_t i = 0; i < cfg.max_sessions; i++) {
         ses_[i].next_free = free_head_;
         free_head_ = i;
     }
-    map_h_ = make_hash("map", id, static_cast<uint32_t>(mine.size()) * P_COUNT, sizeof(MapKey), socket);
+    map_h_ = make_hash("map", id, static_cast<uint32_t>(ports) * P_COUNT, sizeof(MapKey), socket);
     ses_h_ = make_hash("ses", id, cfg.max_sessions, sizeof(SesKey), socket);
 }
 
@@ -53,55 +63,87 @@ Nat::~Nat() {
     rte_hash_free(ses_h_);
 }
 
-uint16_t Nat::find_out(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t guess) const {
+PubRef Nat::find_out(Proto p, rte_be32_t ip, rte_be16_t port, PubRef guess) const {
     if (guess) {
-        const Mapping& m = maps_[p][guess];
-        if (m.used && m.inside_ip == ip && m.inside_port == port) return guess;
+        const Mapping& m = maps_[ref_up(guess)][p][ref_port(guess)];
+        if (m.used == M_LIVE && m.inside_ip == ip && m.inside_port == port) return guess;
     }
     MapKey k{ip, port, p, 0};
     void* d;
-    return rte_hash_lookup_data(map_h_, &k, &d) >= 0 ? static_cast<uint16_t>(reinterpret_cast<uintptr_t>(d)) : 0;
+    return rte_hash_lookup_data(map_h_, &k, &d) >= 0 ? static_cast<PubRef>(reinterpret_cast<uintptr_t>(d)) : 0;
 }
 
-uint16_t Nat::map_out(Proto p, rte_be32_t ip, rte_be16_t port) {
-    if (uint16_t pp = find_out(p, ip, port)) return pp;
-    if (!free_[p].count) { st.port_exhausted++; return 0; }
-    uint16_t pp = free_[p].pop();
+void Nat::add_mapping(Proto p, PubRef pub, rte_be32_t ip, rte_be16_t port) {
+    map(p, pub) = Mapping{ip, port, M_LIVE, 0, 0};
+    maps_used_++;
+    maps_on_[ref_up(pub)]++;
+    st.map_created++;
+}
+
+PubRef Nat::map_out(Proto p, rte_be32_t ip, rte_be16_t port, unsigned up) {
+    if (PubRef pub = find_out(p, ip, port)) return pub;
+    PortFifo& f = free_[up][p];
+    if (!f.count) { st.port_exhausted++; return 0; }
+    const uint16_t pp = f.pop();
+    const PubRef pub = pub_ref(up, pp);
     MapKey k{ip, port, p, 0};
-    if (rte_hash_add_key_data(map_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(pp))) < 0) {
-        free_[p].push(pp);
+    if (rte_hash_add_key_data(map_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(pub))) < 0) {
+        f.push(pp);
         st.port_exhausted++;
         return 0;
     }
-    maps_[p][pp] = Mapping{ip, port, 1, 0, 0};
-    maps_used_++;
-    st.map_created++;
-    return pp;
+    add_mapping(p, pub, ip, port);
+    return pub;
 }
 
-void Nat::free_mapping(Proto p, uint16_t pp) {
-    Mapping& m = maps_[p][pp];
-    MapKey k{m.inside_ip, m.inside_port, p, 0};
-    rte_hash_del_key(map_h_, &k);
+void Nat::free_mapping(Proto p, PubRef pub) {
+    Mapping& m = map(p, pub);
+    if (m.used == M_LIVE) {
+        MapKey k{m.inside_ip, m.inside_port, p, 0};
+        rte_hash_del_key(map_h_, &k);
+    } else {
+        orphans_--;  // its inside endpoint has another mapping by now, or none
+    }
     m = Mapping{};
-    free_[p].push(pp);  // FIFO: the port is reused as late as possible
+    free_[ref_up(pub)][p].push(ref_port(pub));  // FIFO: the port is reused as late as possible
     maps_used_--;
+    maps_on_[ref_up(pub)]--;
     st.map_freed++;
 }
 
-void Nat::drop_if_idle(Proto p, uint16_t pp) {
-    if (maps_[p][pp].used && maps_[p][pp].sessions == 0 && !maps_[p][pp].pinned) free_mapping(p, pp);
+void Nat::drop_if_idle(Proto p, PubRef pub) {
+    const Mapping& m = map(p, pub);
+    if (m.used && m.sessions == 0 && !m.pinned) free_mapping(p, pub);
 }
 
-void Nat::guess_out(const MapKey* keys, unsigned n, uint16_t* pp) const {
+void Nat::orphan(Proto p, PubRef pub) {
+    Mapping& m = map(p, pub);
+    if (m.used != M_LIVE) return;
+    st.map_moved++;
+    if (m.pinned) {  // the host asks again when its time is over, and is told the new public address
+        for (unsigned i = 0; i < npins_; i++)
+            if (pins_[i].pub == ref_port(pub) && pins_[i].up == ref_up(pub) && pins_[i].proto == p) {
+                pins_[i] = pins_[--npins_];
+                break;
+            }
+        m.pinned = 0;
+    }
+    if (m.sessions == 0) return free_mapping(p, pub);
+    MapKey k{m.inside_ip, m.inside_port, p, 0};
+    rte_hash_del_key(map_h_, &k);
+    m.used = M_ORPHAN;
+    orphans_++;
+}
+
+void Nat::guess_out(const MapKey* keys, unsigned n, PubRef* pp) const {
     const void* kp[RTE_HASH_LOOKUP_BULK_MAX];
     void* d[RTE_HASH_LOOKUP_BULK_MAX];
     uint64_t hits = 0;
     for (unsigned i = 0; i < n; i++) kp[i] = &keys[i];
     if (rte_hash_lookup_bulk_data(map_h_, kp, n, &hits, d) < 0) hits = 0;
     for (unsigned i = 0; i < n; i++) {
-        pp[i] = hits >> i & 1 ? static_cast<uint16_t>(reinterpret_cast<uintptr_t>(d[i])) : 0;
-        if (pp[i]) rte_prefetch0(&maps_[keys[i].proto][pp[i]]);  // find_out() checks the guess there
+        pp[i] = hits >> i & 1 ? static_cast<PubRef>(reinterpret_cast<uintptr_t>(d[i])) : 0;
+        if (pp[i]) rte_prefetch0(&maps_[ref_up(pp[i])][keys[i].proto][ref_port(pp[i])]);  // find_out() checks the guess there
     }
 }
 
@@ -117,12 +159,14 @@ void Nat::guess_sessions(const SesKey* keys, unsigned n, const Session** s) cons
     }
 }
 
-Session* Nat::session(Proto p, uint16_t pp, rte_be32_t rip, rte_be16_t rport, bool create, uint64_t now,
+Session* Nat::session(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rport, bool create, uint64_t now,
                       const Session* guess) {
+    const uint16_t pp = ref_port(pub);
+    const uint8_t up = static_cast<uint8_t>(ref_up(pub));
     if (guess && guess->used && guess->remote_ip == rip && guess->remote_port == rport && guess->public_port == pp &&
-        guess->proto == p)
+        guess->proto == p && guess->up == up)
         return &ses_[guess - ses_.data()];
-    SesKey k{rip, rport, pp, p, {0, 0, 0}};
+    SesKey k{rip, rport, pp, p, up, {0, 0}};
     void* d;
     if (rte_hash_lookup_data(ses_h_, &k, &d) >= 0) return &ses_[reinterpret_cast<uintptr_t>(d)];
     if (!create) return nullptr;
@@ -134,8 +178,8 @@ Session* Nat::session(Proto p, uint16_t pp, rte_be32_t rip, rte_be16_t rport, bo
     }
     Session& s = ses_[idx];
     free_head_ = s.next_free;
-    s = Session{rip, rport, pp, p, 0, 1, UINT32_MAX, now};
-    maps_[p][pp].sessions++;
+    s = Session{rip, rport, pp, p, 0, 1, up, UINT32_MAX, now};
+    map(p, pub).sessions++;
     sess_used_++;
     st.sess_created++;
     return &s;
@@ -155,10 +199,13 @@ void track(uint8_t proto, uint8_t& flags, bool outbound, uint8_t tf) {
     flags |= outbound ? S_OUT : S_IN;
 }
 
-uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags) {
+uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags, rte_be16_t remote_port) {
     uint32_t sec;
-    if (proto == P_UDP) sec = cfg.udp_timeout_s;
-    else if (proto == P_ICMP) sec = cfg.icmp_timeout_s;
+    if (proto == P_UDP) {
+        sec = cfg.udp_timeout_s;
+        if ((flags & (S_OUT | S_IN)) != (S_OUT | S_IN)) sec = RTE_MIN(sec, cfg.udp_unanswered_timeout_s);
+        if (remote_port == DNS_PORT) sec = RTE_MIN(sec, cfg.udp_dns_timeout_s);
+    } else if (proto == P_ICMP) sec = cfg.icmp_timeout_s;
     else if (tcp_closed(flags)) sec = cfg.tcp_closed_timeout_s;
     else if ((flags & (S_OUT | S_IN)) == (S_OUT | S_IN) && !(flags & (S_FIN_OUT | S_FIN_IN)))
         sec = cfg.tcp_est_timeout_s;
@@ -173,16 +220,17 @@ void Nat::touch(Session& s, bool outbound, uint8_t tf, uint64_t now) {
 
 void Nat::remove(uint32_t idx) {
     Session& s = ses_[idx];
-    SesKey k{s.remote_ip, s.remote_port, s.public_port, s.proto, {0, 0, 0}};
+    SesKey k{s.remote_ip, s.remote_port, s.public_port, s.proto, s.up, {0, 0}};
     rte_hash_del_key(ses_h_, &k);
     Proto p = static_cast<Proto>(s.proto);
-    uint16_t pp = s.public_port;
+    const PubRef pub = pub_ref(s.up, s.public_port);
     s = Session{};
     s.next_free = free_head_;
     free_head_ = idx;
     sess_used_--;
     st.sess_expired++;
-    if (--maps_[p][pp].sessions == 0 && !maps_[p][pp].pinned) free_mapping(p, pp);
+    Mapping& m = map(p, pub);
+    if (--m.sessions == 0 && !m.pinned) free_mapping(p, pub);
 }
 
 void Nat::expire(uint64_t now, bool full) {
@@ -194,7 +242,11 @@ void Nat::expire(uint64_t now, bool full) {
         uint32_t idx = cursor_;
         cursor_ = cursor_ + 1 == n ? 0 : cursor_ + 1;
         const Session& s = ses_[idx];
-        if (s.used && static_cast<int64_t>(now - s.last_ms) > static_cast<int64_t>(idle_timeout_ms(cfg_, s.proto, s.flags))) remove(idx);
+        if (!s.used) continue;
+        // Idle for too long, or left on a mapping whose endpoint moved to another uplink.
+        if (static_cast<int64_t>(now - s.last_ms) > static_cast<int64_t>(idle_timeout_ms(cfg_, s.proto, s.flags, s.remote_port)) ||
+            (unlikely(orphans_) && maps_[s.up][s.proto][s.public_port].used == M_ORPHAN))
+            remove(idx);
     }
     if (npins_ && (full || now >= pins_next_)) expire_pins(now);
 }
@@ -208,11 +260,13 @@ void Nat::expire(uint64_t now, bool full) {
 // a mapping, so one that is not used is somewhere in the queue. It changes
 // places with the port at the head, which is then given out a little later
 // than its turn.
-bool Nat::take(Proto p, uint16_t pp) {
-    if (pp < cfg_.nat_port_first || pp > cfg_.nat_port_last || steer_.pub[pp] != id_ || maps_[p][pp].used ||
-        cfg_.snat.reserved(p, pp))
+bool Nat::take(Proto p, PubRef pub) {
+    const unsigned up = ref_up(pub);
+    const uint16_t pp = ref_port(pub);
+    if (pp < cfg_.nat_port_first || pp > cfg_.nat_port_last || steer_.pub[up][pp] != id_ || maps_[up][p][pp].used ||
+        cfg_.snat.reserved(up, p, pp) || (p == P_ICMP && pp == PROBE_ID && cfg_.nwan > 1))
         return false;
-    PortFifo& f = free_[p];
+    PortFifo& f = free_[up][p];
     for (size_t i = 0, at = f.head; i < f.count; i++, at = at + 1 == f.v.size() ? 0 : at + 1)
         if (f.v[at] == pp) {
             f.v[at] = f.v[f.head];
@@ -223,63 +277,64 @@ bool Nat::take(Proto p, uint16_t pp) {
 }
 
 PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, const uint8_t* nonce, uint64_t until_ms,
-                   uint16_t& public_port) {
-    uint16_t pp = find_out(p, ip, port);
+                   uint16_t& public_port, unsigned up) {
+    PubRef pub = find_out(p, ip, port);
     unsigned of_host = 0;
     for (unsigned i = 0; i < npins_; i++) {
         Pin& q = pins_[i];
-        if (pp && q.pub == pp && q.proto == p) {  // asked again: the same port, for a new time
+        if (pub && pub_ref(q.up, q.pub) == pub && q.proto == p) {  // asked again: the same port, for a new time
             if (q.has_nonce && nonce && std::memcmp(q.nonce, nonce, sizeof q.nonce) != 0) return PinResult::NONCE;
             if (nonce && !q.has_nonce) {
                 q.has_nonce = true;
                 std::memcpy(q.nonce, nonce, sizeof q.nonce);
             }
             q.until_ms = until_ms;
-            public_port = pp;
+            public_port = ref_port(pub);
             return PinResult::OK;
         }
         of_host += q.host == ip;
     }
     if (npins_ == PIN_SLOTS) return PinResult::FULL;
     if (of_host >= PIN_PER_HOST) return PinResult::QUOTA;
-    if (!pp) {
+    if (!pub) {
         const Proto other = p == P_TCP ? P_UDP : P_TCP;
-        if (suggested && take(p, suggested)) pp = suggested;
-        else if (uint16_t twin = find_out(other, ip, port); twin && take(p, twin)) pp = twin;
-        else if (free_[p].count) pp = free_[p].pop();
+        PortFifo& f = free_[up][p];
+        uint16_t pp;
+        if (suggested && take(p, pub_ref(up, suggested))) pp = suggested;
+        else if (PubRef twin = find_out(other, ip, port); twin && ref_up(twin) == up && take(p, twin)) pp = ref_port(twin);
+        else if (f.count) pp = f.pop();
         else { st.port_exhausted++; return PinResult::NO_PORT; }
+        pub = pub_ref(up, pp);
         MapKey k{ip, port, p, 0};
-        if (rte_hash_add_key_data(map_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(pp))) < 0) {
-            free_[p].push(pp);
+        if (rte_hash_add_key_data(map_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(pub))) < 0) {
+            f.push(pp);
             st.port_exhausted++;
             return PinResult::NO_PORT;
         }
-        maps_[p][pp] = Mapping{ip, port, 1, 0, 0};
-        maps_used_++;
-        st.map_created++;
+        add_mapping(p, pub, ip, port);
     }
-    maps_[p][pp].pinned = 1;
+    map(p, pub).pinned = 1;
     Pin& q = pins_[npins_++];
-    q = Pin{ip, pp, p, nonce != nullptr, {}, until_ms};
+    q = Pin{ip, ref_port(pub), p, static_cast<uint8_t>(ref_up(pub)), nonce != nullptr, {}, until_ms};
     if (nonce) std::memcpy(q.nonce, nonce, sizeof q.nonce);
     if (npins_ == 1) pins_next_ = 0;
-    public_port = pp;
+    public_port = ref_port(pub);
     return PinResult::OK;
 }
 
 void Nat::drop_pin(unsigned i) {
     const Proto p = static_cast<Proto>(pins_[i].proto);
-    const uint16_t pp = pins_[i].pub;
+    const PubRef pub = pub_ref(pins_[i].up, pins_[i].pub);
     pins_[i] = pins_[--npins_];
-    maps_[p][pp].pinned = 0;
-    if (maps_[p][pp].sessions == 0) free_mapping(p, pp);
+    map(p, pub).pinned = 0;
+    if (map(p, pub).sessions == 0) free_mapping(p, pub);
 }
 
 PinResult Nat::unpin(Proto p, rte_be32_t ip, rte_be16_t port, const uint8_t* nonce) {
-    const uint16_t pp = find_out(p, ip, port);
-    for (unsigned i = 0; pp && i < npins_; i++) {
+    const PubRef pub = find_out(p, ip, port);
+    for (unsigned i = 0; pub && i < npins_; i++) {
         const Pin& q = pins_[i];
-        if (q.pub != pp || q.proto != p) continue;
+        if (pub_ref(q.up, q.pub) != pub || q.proto != p) continue;
         if (q.has_nonce && nonce && std::memcmp(q.nonce, nonce, sizeof q.nonce) != 0) return PinResult::NONCE;
         drop_pin(i);
         break;

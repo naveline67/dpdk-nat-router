@@ -3,11 +3,13 @@
 
 #include <arpa/inet.h>
 #include <getopt.h>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <cmath>
 #include <string>
 
 #include <rte_ethdev.h>
@@ -22,30 +24,58 @@ static void usage(const char* prog) {
         "                          a comment. Lines named \"eal\" carry EAL options, e.g. \"eal -l 2-6\",\n"
         "                          given to the EAL before those of the command line. Settings apply in\n"
         "                          the order read: an option after --config overrides the file\n"
-        "Required, in the file or as options: lan-ip, wan-ip (both A.B.C.D/len) and wan-gw (A.B.C.D)\n"
+        "Required, in the file or as options: lan-ip (A.B.C.D/len) and one uplink: wan-ip (A.B.C.D/len) and\n"
+        "wan-gw (A.B.C.D), or an uplink line\n"
         "  --lan-port P            LAN side: DPDK port id or device name (default 0)\n"
         "  --wan-port P            WAN side: DPDK port id or device name, e.g. 0000:04:00.1 (default 1)\n"
+        "                          The wan-* settings, nat-ip and shape-up/down describe the uplink named \"wan\"\n"
+        "  --uplink \"NAME KEY=VALUE ...\"\n"
+        "                          an uplink (a way out to the Internet), up to 4; may be repeated, and a\n"
+        "                          second line for one name changes its keys. Keys:\n"
+        "                            port=P ip=A.B.C.D/len gw=A.B.C.D   required (port: id or device name)\n"
+        "                            vlan=VLAN nat=A.B.C.D               tag of the link, public address for NAT\n"
+        "                            priority=N   1-255, default 1: among the uplinks found alive, those\n"
+        "                                         with the lowest number carry the traffic\n"
+        "                            weight=N     1-1000, default 1: share of the LAN hosts among the\n"
+        "                                         uplinks of one priority\n"
+        "                            probe=A.B.C.D  address pinged through the uplink once per second; the\n"
+        "                                         uplink is alive while it answers (default: link and gateway)\n"
+        "                            up=MBIT down=MBIT   shape what leaves and what comes in by this uplink\n"
+        "                            ip6=ADDR/LEN gw6=ADDR   IPv6, on one uplink only\n"
+        "                          e.g. \"fibre port=0000:04:00.1 ip=203.0.113.2/24 gw=203.0.113.1 weight=3\"\n"
+        "  --uplink-rule \"ADDR[/LEN] NAME [only]\"\n"
+        "                          LAN hosts tied to an uplink while it is alive (may be repeated, first match\n"
+        "                          decides); with \"only\" they are cut off when it is not, e.g.\n"
+        "                          \"192.168.20.0/24 cable\"\n"
+        "  --failback keep|move    when a better uplink is alive again: keep (default) leaves the existing\n"
+        "                          mappings where they are, only new ones use it; move takes them back at\n"
+        "                          once, which ends their connections\n"
         "  --lan-vlan VLAN         802.1Q VLAN of the LAN network of --lan-ip (default: untagged frames)\n"
         "  --wan-vlan VLAN         802.1Q VLAN of the WAN side (default: untagged frames)\n"
         "                          VLAN is [OUTER.]ID[:PRIO]: ID 1-4094; PRIO 0-7 is the priority written\n"
         "                          in sent frames (default 0); OUTER.ID is two stacked tags, e.g. 100.832:6\n"
-        "  --lan-net VLAN=A.B.C.D/len[,ADDR6/LEN]\n"
-        "                          one more network on the LAN port, on its own VLAN, with its own subnet\n"
-        "                          and optionally its own IPv6 prefix (may be repeated), e.g. 20=192.168.20.1/24\n"
+        "  --lan-net \"VLAN=A.B.C.D/len[,ADDR6/LEN] [port=P]\"\n"
+        "                          one more LAN network, with its own subnet and optionally its own IPv6\n"
+        "                          prefix (may be repeated): on its own VLAN of the LAN port, e.g.\n"
+        "                          20=192.168.20.1/24, or on another port, where VLAN may be \"untagged\",\n"
+        "                          e.g. \"untagged=192.168.30.1/24 port=0000:04:00.3\"\n"
         "  --outer-tpid 88a8|8100  EtherType of the outer tag of stacked tags (default 88a8)\n"
         "  --lan-mtu BYTES         largest IP packet on the LAN link, 1500 (default) to 9000. Above 1500 the\n"
         "                          LAN port takes jumbo frames and every packet buffer grows to hold one;\n"
         "                          the WAN link stays at 1500\n"
-        "  --mbufs N               packet buffers (default 16384, 8192 more per worker, 24576 more when shaping)\n"
+        "  --mbufs N               packet buffers (default 16384, 4096 more per worker and port, 24576 more when\n"
+        "                          shaping)\n"
         "  --workers N             NAT worker lcores, each with its own NAT table and RX queues (default 4).\n"
         "                          -l must list the main lcore, N more, and one more when shaping\n"
         "  --nat-ip A.B.C.D        public address for NAT (default: the WAN address)\n"
         "  --nat-ports FIRST-LAST  public port range (default 1024-65535)\n"
         "  --filtering apdf|eif    inbound filtering: address-and-port dependent (default)\n"
         "                          or endpoint independent (full cone)\n"
-        "  --forward SPEC          publish ports of a LAN host: tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT],\n"
-        "                          e.g. tcp:8080:192.168.10.5:80 (may be repeated)\n"
-        "  --dmz-host A.B.C.D      LAN host that receives every inbound packet nothing else claims\n"
+        "  --forward SPEC          publish ports of a LAN host: tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT][@UPLINK],\n"
+        "                          e.g. tcp:8080:192.168.10.5:80 (may be repeated). On one uplink: the\n"
+        "                          first one, or the one named, which must be defined above\n"
+        "  --dmz-host A.B.C.D[@UPLINK]\n"
+        "                          LAN host that receives every inbound packet nothing else claims (on one uplink)\n"
         "  --portmap on|off|ADDR[/LEN]\n"
         "                          LAN hosts that may ask the router to open a port for them (NAT-PMP and\n"
         "                          PCP, UDP port 5351), as torrent clients do: on = every LAN network, or\n"
@@ -53,7 +83,11 @@ static void usage(const char* prog) {
         "  --fw RULE               firewall rule, first match decides (may be repeated):\n"
         "                          out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port N[-M]]]\n"
         "                          [to ADDR[/LEN] [port N[-M]]], e.g. \"out deny tcp to any port 25\"\n"
-        "  --udp-timeout S         (default 120)\n"
+        "  --udp-timeout S         idle time after which a UDP flow is forgotten (default 120)\n"
+        "  --udp-unanswered-timeout S\n"
+        "                          the same for a UDP flow seen in one direction only (default 30)\n"
+        "  --udp-dns-timeout S     the same for a UDP flow to port 53 (default 10). Neither is ever longer\n"
+        "                          than --udp-timeout: give them its value to treat every UDP flow alike\n"
         "  --tcp-est-timeout S     (default 7440)\n"
         "  --tcp-trans-timeout S   (default 240)\n"
         "  --icmp-timeout S        (default 60)\n"
@@ -170,9 +204,97 @@ static bool parse_cidr(const char* s, rte_be32_t& ip, rte_be32_t& mask) {
     return true;
 }
 
-enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, TCPE, TCPT, ICMPT,
+// The uplink a setting names, made when it is new. The first uplink named
+// takes the first place; null when there is no place left.
+static Uplink* uplink_named(Config& c, const std::string& name, bool create) {
+    for (unsigned i = 0; i < c.nwan; i++)
+        if (c.wan[i].set && c.wan[i].name == name) return &c.wan[i];
+    if (!create) return nullptr;
+    Uplink* u;
+    if (!c.wan[0].set) u = &c.wan[0];
+    else if (c.nwan == MAX_WAN) return nullptr;
+    else u = &c.wan[c.nwan++];
+    *u = Uplink{};
+    u->name = name;
+    u->set = true;
+    return u;
+}
+
+// Splits "VALUE@UPLINK": the uplink a forward or the DMZ host is on. Without
+// a name, the first uplink.
+static bool split_uplink(Config& c, std::string& v, unsigned& up, std::string& err) {
+    up = 0;
+    auto at = v.rfind('@');
+    if (at == std::string::npos) return true;
+    const Uplink* u = uplink_named(c, v.substr(at + 1), false);
+    if (!u) {
+        err = "unknown uplink " + v.substr(at + 1) + " (an uplink is defined above the settings that name it)";
+        return false;
+    }
+    up = static_cast<unsigned>(u - c.wan);
+    v.resize(at);
+    return true;
+}
+
+static bool parse_prefix4(const std::string& s, Prefix4& r) {
+    auto slash = s.find('/');
+    uint32_t len = 32;
+    if (!parse_ip(s.substr(0, slash).c_str(), r.ip) ||
+        (slash != std::string::npos && (!parse_u32(s.c_str() + slash + 1, len) || len < 1 || len > 32)))
+        return false;
+    r.mask = rte_cpu_to_be_32(0xffffffffu << (32 - len));
+    r.ip &= r.mask;
+    return true;
+}
+
+static std::vector<std::string> words(const char* v) {
+    std::vector<std::string> t;
+    std::string s(v);
+    for (size_t a = 0, e; (a = s.find_first_not_of(" \t", a)) != std::string::npos; a = e) {
+        e = RTE_MIN(s.find_first_of(" \t", a), s.size());
+        t.push_back(s.substr(a, e - a));
+    }
+    return t;
+}
+
+// "NAME KEY=VALUE ...": makes the uplink NAME or changes it.
+static bool parse_uplink(const char* v, Config& c, std::string& err) {
+    std::vector<std::string> t = words(v);
+    if (t.empty()) { err = "expected NAME KEY=VALUE ..."; return false; }
+    const std::string& name = t[0];
+    bool good = name.size() <= 15 && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z'));
+    for (char ch : name) good = good && (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_');
+    if (!good) { err = "an uplink name starts with a letter and has up to 15 letters, digits, - or _"; return false; }
+    Uplink* u = uplink_named(c, name, true);
+    if (!u) { err = "too many uplinks (" + std::to_string(MAX_WAN) + " at most)"; return false; }
+    for (size_t i = 1; i < t.size(); i++) {
+        auto eq = t[i].find('=');
+        const std::string k = t[i].substr(0, eq), val = eq == std::string::npos ? "" : t[i].substr(eq + 1);
+        const char* x = val.c_str();
+        uint32_t n = 0;
+        bool ok;
+        if (k == "port") ok = u->dev_set = parse_port(x, u->dev);
+        else if (k == "ip") ok = parse_cidr(x, u->ip, u->mask);
+        else if (k == "gw") ok = parse_ip(x, u->gw);
+        else if (k == "nat") ok = parse_ip(x, u->nat_ip);
+        else if (k == "vlan") ok = parse_tag(x, u->tag);
+        else if (k == "probe") ok = parse_ip(x, u->probe) && u->probe;
+        else if (k == "priority") { ok = parse_u32(x, n) && n >= 1 && n <= 255; if (ok) u->priority = static_cast<uint8_t>(n); }
+        else if (k == "weight") { ok = parse_u32(x, n) && n >= 1 && n <= 1000; if (ok) u->weight = static_cast<uint16_t>(n); }
+        else if (k == "up") ok = parse_mbit(x, u->shape_bps[WAN]);
+        else if (k == "down") ok = parse_mbit(x, u->shape_bps[LAN]);
+        else if (k == "ip6") ok = parse_cidr6(x, u->ip6, u->plen6);
+        else if (k == "gw6") ok = parse_ip6(x, u->gw6) && !u->gw6.multicast();
+        else { err = "unknown key: " + t[i]; return false; }
+        if (!ok) { err = "bad value: " + t[i]; return false; }
+    }
+    return true;
+}
+
+enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UDPD, TCPE, TCPT, ICMPT,
        MAXS, UP, DOWN, HOST, OVH, STATS, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
-       LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, CONFIG, HELP };
+       LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
+       CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
 // file each is a line that starts with the same name.
@@ -182,6 +304,7 @@ static const option opts[] = {
     {"wan-gw", required_argument, nullptr, GW}, {"nat-ip", required_argument, nullptr, NATIP},
     {"nat-ports", required_argument, nullptr, NATPORTS}, {"filtering", required_argument, nullptr, FILT},
     {"udp-timeout", required_argument, nullptr, UDPT}, {"tcp-est-timeout", required_argument, nullptr, TCPE},
+    {"udp-unanswered-timeout", required_argument, nullptr, UDPU}, {"udp-dns-timeout", required_argument, nullptr, UDPD},
     {"tcp-trans-timeout", required_argument, nullptr, TCPT}, {"icmp-timeout", required_argument, nullptr, ICMPT},
     {"max-sessions", required_argument, nullptr, MAXS}, {"shape-up", required_argument, nullptr, UP},
     {"shape-down", required_argument, nullptr, DOWN}, {"shape-host", required_argument, nullptr, HOST},
@@ -196,7 +319,8 @@ static const option opts[] = {
     {"outer-tpid", required_argument, nullptr, TPID}, {"lan-mtu", required_argument, nullptr, LANMTU},
     {"mbufs", required_argument, nullptr, MBUFS}, {"otlp-endpoint", required_argument, nullptr, OTLPEP},
     {"otlp-interval", required_argument, nullptr, OTLPINT}, {"otlp-attr", required_argument, nullptr, OTLPATTR},
-    {"portmap", required_argument, nullptr, PORTMAP},
+    {"portmap", required_argument, nullptr, PORTMAP}, {"uplink", required_argument, nullptr, UPLINK},
+    {"uplink-rule", required_argument, nullptr, UPRULE}, {"failback", required_argument, nullptr, FAILBACK},
     {"config", required_argument, nullptr, CONFIG},
     {"help", no_argument, nullptr, HELP},
     {nullptr, 0, nullptr, 0}};
@@ -218,13 +342,39 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         return false;
     };
     std::string err;
+    // The settings that describe the one uplink of a router without uplink lines: it is named "wan".
+    Uplink* wan = nullptr;
     switch (id) {
-    case LANP: if (!parse_port(v, c.port[LAN])) return bad(); break;
-    case WANP: if (!parse_port(v, c.port[WAN])) return bad(); break;
+    case WANP: case WANIP: case GW: case NATIP: case UP: case DOWN: case WANIP6: case GW6: case WANVLAN:
+        if (!(wan = uplink_named(c, "wan", true))) return bad("too many uplinks");
+        break;
+    default: break;
+    }
+    switch (id) {
+    case LANP: if (!parse_port(v, c.lan[0].dev)) return bad(); break;
+    case WANP: if (!parse_port(v, wan->dev)) return bad(); wan->dev_set = true; break;
     case LANIP: if (!parse_cidr(v, c.lan[0].ip, c.lan[0].mask)) return bad(); break;
-    case WANIP: if (!parse_cidr(v, c.wan.ip, c.wan.mask)) return bad(); break;
-    case GW: if (!parse_ip(v, c.wan_gw)) return bad(); break;
-    case NATIP: if (!parse_ip(v, c.nat_ip)) return bad(); break;
+    case WANIP: if (!parse_cidr(v, wan->ip, wan->mask)) return bad(); break;
+    case GW: if (!parse_ip(v, wan->gw)) return bad(); break;
+    case NATIP: if (!parse_ip(v, wan->nat_ip)) return bad(); break;
+    case UPLINK: if (!parse_uplink(v, c, err)) return bad(err); break;
+    case UPRULE: {  // ADDR[/LEN] NAME [only]
+        std::vector<std::string> t = words(v);
+        UplinkRule r;
+        if (t.size() < 2 || t.size() > 3 || !parse_prefix4(t[0], r.src) || (t.size() == 3 && t[2] != "only"))
+            return bad("expected ADDR[/LEN] UPLINK [only]");
+        const Uplink* u = uplink_named(c, t[1], false);
+        if (!u) return bad("unknown uplink " + t[1] + " (an uplink is defined above the settings that name it)");
+        r.up = static_cast<uint8_t>(u - c.wan);
+        r.only = t.size() == 3;
+        c.up_rules.push_back(r);
+        break;
+    }
+    case FAILBACK:
+        if (std::string(v) == "move") c.failback_move = true;
+        else if (std::string(v) == "keep") c.failback_move = false;
+        else return bad("keep or move");
+        break;
     case NATPORTS: {
         unsigned a = 0, b = 0;
         if (std::sscanf(v, "%u-%u", &a, &b) != 2 || a < 1 || b > 65535 || a > b) return bad();
@@ -238,18 +388,20 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         else return bad();
         break;
     case UDPT: if (!parse_u32(v, c.udp_timeout_s)) return bad(); break;
+    case UDPU: if (!parse_u32(v, c.udp_unanswered_timeout_s)) return bad(); break;
+    case UDPD: if (!parse_u32(v, c.udp_dns_timeout_s)) return bad(); break;
     case TCPE: if (!parse_u32(v, c.tcp_est_timeout_s)) return bad(); break;
     case TCPT: if (!parse_u32(v, c.tcp_trans_timeout_s)) return bad(); break;
     case ICMPT: if (!parse_u32(v, c.icmp_timeout_s)) return bad(); break;
     case MAXS: if (!parse_u32(v, c.max_sessions)) return bad(); break;
-    case UP: if (!parse_mbit(v, c.shape_bps[WAN])) return bad(); break;
-    case DOWN: if (!parse_mbit(v, c.shape_bps[LAN])) return bad(); break;
+    case UP: if (!parse_mbit(v, wan->shape_bps[WAN])) return bad(); break;
+    case DOWN: if (!parse_mbit(v, wan->shape_bps[LAN])) return bad(); break;
     case HOST: if (!parse_ip(v, c.shape_host)) return bad(); break;
     case OVH: if (!parse_u32(v, c.shape_overhead)) return bad(); break;
     case STATS: if (!parse_u32(v, c.stats_interval_s)) return bad(); break;
     case LANIP6: if (!parse_cidr6(v, c.lan[0].ip6, c.lan[0].plen6)) return bad(); break;
-    case WANIP6: if (!parse_cidr6(v, c.wan.ip6, c.wan.plen6)) return bad(); break;
-    case GW6: if (!parse_ip6(v, c.gw6) || c.gw6.multicast()) return bad(); break;
+    case WANIP6: if (!parse_cidr6(v, wan->ip6, wan->plen6)) return bad(); break;
+    case GW6: if (!parse_ip6(v, wan->gw6) || wan->gw6.multicast()) return bad(); break;
     case FW6: if (!parse_onoff(v, c.fw6)) return bad(); break;
     case RA: if (!parse_onoff(v, c.ra)) return bad(); break;
     case RAINT: {
@@ -265,8 +417,20 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         c.workers = n;
         break;
     }
-    case FORWARD: if (!parse_forward(v, c.snat, err)) return bad(err); break;
-    case DMZ: if (!parse_ip(v, c.snat.dmz) || !c.snat.dmz) return bad(); break;
+    case FORWARD: {  // SPEC[@UPLINK]
+        std::string spec(v);
+        unsigned up;
+        if (!split_uplink(c, spec, up, err) || !parse_forward(spec.c_str(), c.snat, err, up)) return bad(err);
+        break;
+    }
+    case DMZ: {  // ADDR[@UPLINK]
+        std::string host(v);
+        unsigned up;
+        if (!split_uplink(c, host, up, err)) return bad(err);
+        if (!parse_ip(host.c_str(), c.snat.dmz) || !c.snat.dmz) return bad();
+        c.snat.dmz_up = static_cast<uint8_t>(up);
+        break;
+    }
     case PORTMAP: {  // on, off, or ADDR[/LEN]
         std::string s(v);
         if (s == "on" || s == "off") {
@@ -274,30 +438,31 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
             c.portmap.clear();
             break;
         }
-        auto slash = s.find('/');
-        uint32_t len = 32;
         Prefix4 r;
-        if (!parse_ip(s.substr(0, slash).c_str(), r.ip) ||
-            (slash != std::string::npos && (!parse_u32(s.c_str() + slash + 1, len) || len < 1 || len > 32)))
-            return bad();
-        r.mask = rte_cpu_to_be_32(0xffffffffu << (32 - len));
-        r.ip &= r.mask;
+        if (!parse_prefix4(s, r)) return bad();
         c.portmap_all = false;
         c.portmap.push_back(r);
         break;
     }
     case LANVLAN: if (!parse_tag(v, c.lan[0].tag)) return bad(); break;
-    case WANVLAN: if (!parse_tag(v, c.wan.tag)) return bad(); break;
-    case LANNET: {  // VLAN=ADDR/LEN[,ADDR6/LEN]
-        std::string s(v);
+    case WANVLAN: if (!parse_tag(v, wan->tag)) return bad(); break;
+    case LANNET: {  // VLAN=ADDR/LEN[,ADDR6/LEN] [port=P]
+        std::vector<std::string> t = words(v);
+        if (t.empty() || t.size() > 2) return bad();
+        const std::string& s = t[0];
         auto eq = s.find('='), comma = s.find(',');
         if (eq == std::string::npos) return bad();
         if (c.nlan == MAX_LAN) return bad("too many LAN networks");
         Net n;
-        if (!parse_tag(s.substr(0, eq).c_str(), n.tag) ||
+        const std::string vlan = s.substr(0, eq);
+        if ((vlan != "untagged" && !parse_tag(vlan.c_str(), n.tag)) ||
             !parse_cidr(s.substr(eq + 1, comma == std::string::npos ? comma : comma - eq - 1).c_str(), n.ip, n.mask) ||
             (comma != std::string::npos && !parse_cidr6(s.c_str() + comma + 1, n.ip6, n.plen6)))
             return bad();
+        if (t.size() == 2) {
+            if (t[1].compare(0, 5, "port=") != 0 || !parse_port(t[1].c_str() + 5, n.dev)) return bad("expected port=P after the network");
+            n.dev_set = true;
+        }
         c.lan[c.nlan++] = n;
         break;
     }
@@ -439,39 +604,87 @@ bool parse_args(int argc, char** argv, Config& c) {
         std::fprintf(stderr, "unexpected argument: %s\n", argv[optind]);
         return false;
     }
-    c.v6 = false;
-    for (unsigned i = 0; i < c.nlan; i++) c.v6 = c.v6 || c.lan[i].plen6 != 0;
-    if (!c.v6 && (c.wan.plen6 || !c.gw6.zero())) {
-        std::fprintf(stderr, "--wan-ip6 and --wan-gw6 need an IPv6 prefix on the LAN (--lan-ip6 or --lan-net)\n");
-        return false;
-    }
-    if (c.v6) {
-        if (c.gw6.zero()) {
-            std::fprintf(stderr, "an IPv6 prefix on the LAN needs --wan-gw6\n");
+    // The ports. A LAN network without a port of its own is on the LAN port.
+    for (unsigned i = 1; i < c.nlan; i++)
+        if (!c.lan[i].dev_set) c.lan[i].dev = c.lan[0].dev;
+    for (unsigned i = 0; i < c.nwan; i++) {
+        const Uplink& u = c.wan[i];
+        if (!c.lan[0].ip || !u.ip || !u.gw) {
+            if (c.nwan == 1 && u.name == "wan") std::fprintf(stderr, "--lan-ip, --wan-ip and --wan-gw are required\n");
+            else if (!c.lan[0].ip) std::fprintf(stderr, "--lan-ip is required\n");
+            else std::fprintf(stderr, "uplink %s needs ip= and gw=\n", u.name.c_str());
             return false;
         }
-        if (!c.gw6.link_local() && !c.on_link6(WAN, c.gw6)) {
+        if (!u.dev_set && u.name != "wan") {
+            std::fprintf(stderr, "uplink %s needs port=\n", u.name.c_str());
+            return false;
+        }
+        if (!u.has(u.gw)) {
+            if (u.name == "wan") std::fprintf(stderr, "--wan-gw must be inside the WAN subnet\n");
+            else std::fprintf(stderr, "uplink %s: gw= must be inside the subnet of ip=\n", u.name.c_str());
+            return false;
+        }
+        // Two uplinks may well have the same subnet and the same gateway
+        // address (two access boxes with the same factory settings): what
+        // tells them apart is the link, so that must differ.
+        for (unsigned j = 0; j < i; j++)
+            if (c.wan[j].dev == u.dev && c.wan[j].tag.carries(u.tag.vid, u.tag.outer)) {
+                std::fprintf(stderr, "uplinks %s and %s are on the same port and the same VLAN\n", c.wan[j].name.c_str(),
+                             u.name.c_str());
+                return false;
+            }
+        if (!u.nat_ip) c.wan[i].nat_ip = u.ip;
+    }
+    std::string perr;
+    if (!c.build_ports(perr)) {
+        std::fprintf(stderr, "%s\n", perr.c_str());
+        return false;
+    }
+    c.build_pick();
+    // IPv6 leaves by one uplink: the LAN prefixes are routed to the router by one provider.
+    c.v6 = false;
+    for (unsigned i = 0; i < c.nlan; i++) c.v6 = c.v6 || c.lan[i].plen6 != 0;
+    unsigned with6 = 0;
+    c.up6 = 0;
+    for (unsigned i = 0; i < c.nwan; i++) {
+        const Uplink& u = c.wan[i];
+        if (!c.v6 && (u.plen6 || !u.gw6.zero())) {
+            std::fprintf(stderr, "--wan-ip6 and --wan-gw6 need an IPv6 prefix on the LAN (--lan-ip6 or --lan-net)\n");
+            return false;
+        }
+        if (u.gw6.zero() && u.plen6) {
+            std::fprintf(stderr, "uplink %s: an IPv6 address needs an IPv6 gateway\n", u.name.c_str());
+            return false;
+        }
+        if (u.gw6.zero()) continue;
+        if (with6++) {
+            std::fprintf(stderr, "IPv6 on more than one uplink is not supported: the LAN prefixes belong to one provider\n");
+            return false;
+        }
+        c.up6 = i;
+        if (!u.gw6.link_local() && !u.has6(u.gw6)) {
             std::fprintf(stderr, "--wan-gw6 must be link-local or inside the --wan-ip6 prefix\n");
             return false;
         }
     }
-    if (!c.lan[0].ip || !c.wan.ip || !c.wan_gw) {
-        std::fprintf(stderr, "--lan-ip, --wan-ip and --wan-gw are required\n");
+    if (c.v6 && !with6) {
+        std::fprintf(stderr, "an IPv6 prefix on the LAN needs --wan-gw6\n");
         return false;
     }
-    // Every network of the router is a different link with different addresses.
+    // Every LAN network is a different link with different addresses, and none of them is an uplink's.
     auto overlap4 = [](const Net& a, const Net& b) { return ((a.ip ^ b.ip) & a.mask & b.mask) == 0; };
     auto overlap6 = [](const Net& a, const Net& b) {
         return a.plen6 && b.plen6 && in6_match(a.ip6, b.ip6, RTE_MIN(a.plen6, b.plen6));
     };
     for (unsigned i = 0; i < c.nlan; i++) {
-        if (overlap4(c.lan[i], c.wan) || overlap6(c.lan[i], c.wan)) {
-            std::fprintf(stderr, "a LAN network overlaps the WAN subnet or prefix\n");
-            return false;
-        }
+        for (unsigned j = 0; j < c.nwan; j++)
+            if (overlap4(c.lan[i], c.wan[j]) || overlap6(c.lan[i], c.wan[j])) {
+                std::fprintf(stderr, "a LAN network overlaps the WAN subnet or prefix\n");
+                return false;
+            }
         for (unsigned j = 0; j < i; j++) {
-            if (c.lan[i].tag.carries(c.lan[j].tag.vid, c.lan[j].tag.outer)) {
-                std::fprintf(stderr, "two LAN networks on the same VLAN%s\n", c.lan[i].tag.vid ? "" : " (untagged)");
+            if (c.lan[i].dev == c.lan[j].dev && c.lan[i].tag.carries(c.lan[j].tag.vid, c.lan[j].tag.outer)) {
+                std::fprintf(stderr, "two LAN networks on the same VLAN%s of one port\n", c.lan[i].tag.vid ? "" : " (untagged)");
                 return false;
             }
             if (overlap4(c.lan[i], c.lan[j]) || overlap6(c.lan[i], c.lan[j])) {
@@ -480,15 +693,16 @@ bool parse_args(int argc, char** argv, Config& c) {
             }
         }
     }
-    if (!c.nat_ip) c.nat_ip = c.wan.ip;
-    if (!c.in_subnet(WAN, c.wan_gw)) {
-        std::fprintf(stderr, "--wan-gw must be inside the WAN subnet\n");
-        return false;
+    // An uplink rule names LAN hosts.
+    for (const UplinkRule& r : c.up_rules) {
+        bool lan = false;
+        for (unsigned i = 0; i < c.nlan; i++) lan = lan || ((r.src.ip ^ c.lan[i].ip) & r.src.mask & c.lan[i].mask) == 0;
+        if (!lan) {
+            std::fprintf(stderr, "--uplink-rule: the addresses are in no LAN subnet\n");
+            return false;
+        }
     }
-    if (c.port[LAN] == c.port[WAN]) {
-        std::fprintf(stderr, "LAN and WAN must be different ports\n");
-        return false;
-    }
+    if (c.snat.dmz && c.snat.dmz_up >= c.nwan) c.snat.dmz_up = 0;
     // A forward or the DMZ host names a host the router reaches on the LAN.
     auto lan_host = [&c](rte_be32_t a) {
         int i = c.lan_of(a);
@@ -519,6 +733,64 @@ bool parse_args(int argc, char** argv, Config& c) {
         std::fprintf(stderr, "warning: --ip6-firewall off: the --fw rules do not apply to IPv6\n");
     if (c.max_sessions < 16) c.max_sessions = 16;
     return true;
+}
+
+bool Config::build_ports(std::string& err) {
+    nports = 0;
+    std::memset(dev_side, LAN, sizeof dev_side);
+    auto place = [&](Net& n, Side side, const char* what) {
+        for (unsigned i = 0; i < nports; i++)
+            if (ports[i].id == n.dev) {
+                if (ports[i].side != side) {
+                    err = "port " + std::to_string(n.dev) + " carries both a LAN network and an uplink: " + what +
+                          " needs a port of its own side";
+                    return false;
+                }
+                n.port = static_cast<uint8_t>(i);
+                return true;
+            }
+        if (n.dev >= RTE_MAX_ETHPORTS) { err = "port " + std::to_string(n.dev) + " does not exist"; return false; }
+        if (nports == MAX_PORTS) { err = "too many ports (" + std::to_string(MAX_PORTS) + " at most)"; return false; }
+        ports[nports] = Port{n.dev, side};
+        dev_side[n.dev] = side;
+        n.port = static_cast<uint8_t>(nports++);
+        return true;
+    };
+    // The LAN port first, then the first uplink's: the order of a router with two ports.
+    if (!place(lan[0], LAN, "the LAN") || !place(wan[0], WAN, ("uplink " + wan[0].name).c_str())) return false;
+    for (unsigned i = 1; i < nlan; i++)
+        if (!place(lan[i], LAN, "a LAN network")) return false;
+    for (unsigned i = 1; i < nwan; i++)
+        if (!place(wan[i], WAN, ("uplink " + wan[i].name).c_str())) return false;
+    return true;
+}
+
+// For each set of alive uplinks, which uplink each of 256 groups of hosts
+// uses. Every (group, uplink) pair has a fixed score, a random number drawn
+// once and stretched by the weight of the uplink; a group goes to the best
+// score among the uplinks it may use. So an uplink that dies moves its own
+// hosts only, they come back to it when it returns, and the shares follow
+// the weights (weighted rendezvous hashing).
+void Config::build_pick() {
+    for (uint32_t alive = 0; alive < (1u << MAX_WAN); alive++) {
+        const uint32_t use = alive & all_up() ? alive & all_up() : all_up();  // none alive: as if all were
+        unsigned best = 255;
+        for (unsigned u = 0; u < nwan; u++)
+            if ((use >> u & 1) && wan[u].priority < best) best = wan[u].priority;
+        for (unsigned g = 0; g < 256; g++) {
+            double top = -1;
+            uint8_t who = 0;
+            for (unsigned u = 0; u < nwan; u++) {
+                if (!(use >> u & 1) || wan[u].priority != best) continue;
+                uint32_t h = (g * 0x9E3779B1u) ^ ((u + 1) * 0x85EBCA6Bu);
+                h ^= h >> 15; h *= 0xC2B2AE35u; h ^= h >> 13; h *= 0x27D4EB2Fu; h ^= h >> 16;
+                const double x = (h + 1.0) / 4294967297.0;  // in (0, 1)
+                const double score = -static_cast<double>(wan[u].weight) / std::log(x);
+                if (score > top) { top = score; who = static_cast<uint8_t>(u); }
+            }
+            pick_tab_[alive][g] = who;
+        }
+    }
 }
 
 }  // namespace nr

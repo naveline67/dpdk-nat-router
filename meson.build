@@ -16,7 +16,7 @@ dpdk = dependency('libdpdk', static : true)
 
 lib = static_library('natrouter',
   files('src/config.cpp', 'src/fw6.cpp', 'src/nat.cpp', 'src/portmap.cpp', 'src/rules.cpp', 'src/shaper.cpp', 'src/telemetry.cpp',
-        'src/worker.cpp', 'src/worker6.cpp'),
+        'src/uplink.cpp', 'src/worker.cpp', 'src/worker6.cpp'),
   dependencies : dpdk)
 
 executable('natrouter', 'src/main.cpp', link_with : lib, dependencies : dpdk, install : true)
@@ -36,9 +36,9 @@ pkglibdir = get_option('prefix') / 'lib' / 'natrouter'
 executable('hw-steer-test', 'tests/hw_steer_test.cpp', dependencies : dpdk, include_directories : 'src',
   install : true, install_dir : pkglibdir)
 
-# What an installation has besides the binary: the service unit, the helper
-# that gives the ports to vfio-pci, the example configuration, the Grafana
-# dashboard and the documents. /etc/natrouter/natrouter.conf itself is the
+# What an installation has besides the binary: the service unit, the helpers
+# that give the ports to vfio-pci and reserve the hugepages, the example
+# configuration, the Grafana dashboard and the documents. /etc/natrouter/natrouter.conf itself is the
 # administrator's: packaging/install.sh creates it once from the example.
 confdir = get_option('prefix') / get_option('sysconfdir') / 'natrouter'
 datadir = get_option('prefix') / get_option('datadir') / 'natrouter'
@@ -51,7 +51,8 @@ unit_conf = configuration_data({
 })
 configure_file(input : 'dist/systemd/natrouter.service.in', output : 'natrouter.service', configuration : unit_conf,
   install_dir : get_option('prefix') / 'lib' / 'systemd' / 'system')
-install_data('dist/natrouter-bind', install_dir : pkglibdir, install_mode : 'rwxr-xr-x')
+install_data('dist/natrouter-bind', 'dist/natrouter-hugepages', install_dir : pkglibdir, install_mode : 'rwxr-xr-x')
 install_data('natrouter.conf.example', install_dir : datadir)
 install_data('dist/grafana/natrouter-dashboard.json', 'dist/grafana/provisioning-example.yaml', install_dir : datadir / 'grafana')
+install_data('dist/prometheus/natrouter-alerts.yml', install_dir : datadir / 'prometheus')
 install_data('README.md', 'docs/SPEC.md', install_dir : docdir)

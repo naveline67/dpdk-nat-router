@@ -19,6 +19,8 @@
 
 #include <rte_ethdev.h>
 
+#include "net.hpp"
+
 namespace nr {
 
 struct Config;
@@ -71,13 +73,16 @@ struct PortSample {
     rte_eth_stats st{};
     bool link_up = false;
     uint32_t speed_mbps = 0;
+    std::string name;    // value of the "port" attribute; empty: "lan" for the first port, "wan" for the second
 };
 
 struct MetricsInput {
     const Config* cfg = nullptr;
     std::vector<const Worker*> workers;
-    const Shaper* shaper[2] = {nullptr, nullptr};  // indexed by egress Side, as Config::shape_bps
-    PortSample port[2];                            // indexed by Side
+    const Shaper* shaper[MAX_WAN][2] = {};         // [uplink][egress Side], as Uplink::shape_bps
+    PortSample port[MAX_PORTS];                    // as Config::ports: the LAN port, the first uplink's, then the others
+    unsigned nports = 2;
+    uint32_t up_mask = ~0u;                        // with several uplinks: the ones found alive (Shared::up_mask)
     uint32_t mbufs_in_use = 0, mbufs_total = 0;
     std::vector<std::pair<std::string, std::string>> resource;
     uint64_t start_ns = 0, now_ns = 0;             // Unix time

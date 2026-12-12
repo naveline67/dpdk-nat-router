@@ -87,7 +87,7 @@ void Fw6::expire(uint64_t now, bool full) {
         cursor_ = cursor_ + 1 == n ? 0 : cursor_ + 1;
         Session6& s = ses_[idx];
         if (!s.used || static_cast<int64_t>(now - s.last_ms) <=
-                           static_cast<int64_t>(idle_timeout_ms(cfg_, s.key.proto, s.flags)))
+                           static_cast<int64_t>(idle_timeout_ms(cfg_, s.key.proto, s.flags, s.key.remote_port)))
             continue;
         rte_hash_del_key(h_, &s.key);
         s = Session6{};

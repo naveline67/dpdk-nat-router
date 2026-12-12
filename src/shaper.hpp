@@ -75,6 +75,10 @@ private:
 struct Shared;
 // Body of the shaper lcore: drains the workers' rings into the shapers and
 // transmits what the token buckets release. txq is the shaper's own TX queue.
-void shaper_loop(Shared& sh, Shaper* shapers[2], uint16_t txq);
+// There is one shaper per uplink and direction, [uplink][egress Side]: the
+// upload of an uplink is what leaves by it, its download what came in by it
+// and leaves to the LAN. A worker writes in each buffer the uplink
+// (m->vlan_tci_outer) and the port to send on (m->port).
+void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq);
 
 }  // namespace nr

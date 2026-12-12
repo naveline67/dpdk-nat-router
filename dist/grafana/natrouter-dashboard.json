@@ -6,7 +6,7 @@
     "dpdk"
   ],
   "schemaVersion": 39,
-  "version": 1,
+  "version": 3,
   "editable": true,
   "graphTooltip": 1,
   "refresh": "10s",
@@ -944,7 +944,7 @@
             "uid": "${datasource}"
           },
           "expr": "8 * rate(natrouter_shaper_io_bytes_total{job=\"natrouter\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "{{direction}} sent",
+          "legendFormat": "{{uplink}} {{direction}} sent",
           "refId": "A",
           "editorMode": "code",
           "range": true,
@@ -956,7 +956,7 @@
             "uid": "${datasource}"
           },
           "expr": "natrouter_shaper_rate_bit_per_second{job=\"natrouter\",instance=~\"$instance\"}",
-          "legendFormat": "{{direction}} limit",
+          "legendFormat": "{{uplink}} {{direction}} limit",
           "refId": "B",
           "editorMode": "code",
           "range": true,
@@ -1014,7 +1014,7 @@
             "uid": "${datasource}"
           },
           "expr": "natrouter_shaper_backlog{job=\"natrouter\",instance=~\"$instance\"}",
-          "legendFormat": "{{direction}} backlog (packets)",
+          "legendFormat": "{{uplink}} {{direction}} backlog (packets)",
           "refId": "A",
           "editorMode": "code",
           "range": true,
@@ -1025,8 +1025,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (direction, reason) (rate(natrouter_shaper_dropped_total{job=\"natrouter\",instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{direction}} drops/s ({{reason}})",
+          "expr": "sum by (uplink, direction, reason) (rate(natrouter_shaper_dropped_total{job=\"natrouter\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{uplink}} {{direction}} drops/s ({{reason}})",
           "refId": "B",
           "editorMode": "code",
           "range": true,
@@ -1094,6 +1094,253 @@
       "fieldConfig": {
         "defaults": {
           "unit": "pps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Public ports free, fullest pool",
+      "description": "Share of its public ports that the fullest pool still has free, by protocol. A pool belongs to one worker (and one uplink) and runs dry on its own: at 0 new inside endpoints of that worker are refused (no_port) while the other workers still have ports.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "min by (protocol) (natrouter_nat_ports_free{job=\"natrouter\",instance=~\"$instance\"} / natrouter_nat_ports_limit{job=\"natrouter\",instance=~\"$instance\"})",
+          "legendFormat": "{{protocol}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "New flows refused: no port, no session",
+      "description": "Packets dropped because their worker had no public port left for a new inside endpoint (no_port), or no room in its session table (no_session). Both should stay at 0.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 36,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (worker, reason) (rate(natrouter_packets_dropped_total{job=\"natrouter\",instance=~\"$instance\",reason=~\"no_port|no_session\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}, worker {{worker}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "pps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Uplinks alive",
+      "description": "1 while the watch finds the uplink alive (link, gateway, probe address), 0 when not. Only with several uplinks.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 44,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "natrouter_uplink_up{job=\"natrouter\",instance=~\"$instance\"}",
+          "legendFormat": "{{uplink}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "stepAfter"
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "NAT mappings by uplink",
+      "description": "Where the LAN hosts are: after a failover the mappings of the dead uplink go, and come again on another. Only with several uplinks.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 44,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (uplink) (natrouter_uplink_mappings{job=\"natrouter\",instance=~\"$instance\"})",
+          "legendFormat": "{{uplink}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(natrouter_packets_handled_total{job=\"natrouter\",instance=~\"$instance\",kind=\"failover\"}[$__rate_interval]))",
+          "legendFormat": "mappings moved per second",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "lineWidth": 1,

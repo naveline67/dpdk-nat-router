@@ -28,7 +28,7 @@ struct FragKey {
     rte_be32_t src, dst;  // as received, before any translation
     rte_be16_t id;
     uint8_t proto;
-    uint8_t side;         // the port the datagram came in by (a hairpinned one: LAN, then WAN)
+    uint8_t side;         // the link the datagram came in by: 0 the LAN, 1 + u uplink u (a hairpinned one: the LAN, then the uplink)
     bool operator==(const FragKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
 };
 static_assert(sizeof(FragKey) == 12);
@@ -37,6 +37,7 @@ struct FragEntry {
     FragKey k;
     rte_be32_t addr;      // translated: the new source (from the LAN) or destination (from the WAN)
     uint8_t owner;        // the worker that owns the flow of the datagram
+    uint8_t up;           // from the LAN: the uplink the datagram leaves by
     bool used, translated;
     uint64_t until;
 };
@@ -62,7 +63,7 @@ public:
             if (b[i].used && b[i].k == k) { e = &b[i]; break; }
             if (ends(b[i]) < ends(*e)) e = &b[i];
         }
-        *e = FragEntry{k, 0, 0, true, false, now + FRAG_STATE_MS};
+        *e = FragEntry{k, 0, 0, 0, true, false, now + FRAG_STATE_MS};
         return *e;
     }
 

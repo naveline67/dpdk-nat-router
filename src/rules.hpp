@@ -17,67 +17,80 @@
 
 namespace nr {
 
-// One forward: public ports pub_first..pub_last of one protocol go to the
-// same number of ports of one inside host, starting at in_first.
+// One forward: public ports pub_first..pub_last of one protocol, on the public
+// address of one uplink, go to the same number of ports of one inside host,
+// starting at in_first.
 struct Forward {
     Proto proto;
     uint16_t pub_first, pub_last, in_first;  // host order
     rte_be32_t host;
+    uint8_t up = 0;  // the uplink it is published on
 };
 
 class StaticNat {
 public:
     rte_be32_t dmz = 0;        // host that receives what nothing else claims; 0 = none
-    std::vector<Forward> fwd;  // each inside endpoint and each public port appears once
+    uint8_t dmz_up = 0;        // on that uplink only
+    // Each inside endpoint appears once, and each public port once per uplink.
+    // A forward or the DMZ host belongs to one uplink: without a session,
+    // nothing but the rule itself tells which uplink an answer must leave by.
+    std::vector<Forward> fwd;
 
     // Adds a forward. Returns false, with the reason in err, when it overlaps an earlier one.
     bool add(const Forward& f, std::string& err);
     bool active() const { return dmz || !fwd.empty(); }
-    // True when a forward owns that public port: it is then never used for a dynamic mapping.
-    bool reserved(Proto p, uint16_t pub_port) const { return p < 2 && !by_pub_[p].empty() && by_pub_[p][pub_port]; }
+    // True when a forward owns that public port of that uplink: it is then never used for a dynamic mapping.
+    bool reserved(unsigned up, Proto p, uint16_t pub_port) const {
+        return p < 2 && !by_pub_[up][p].empty() && by_pub_[up][p][pub_port];
+    }
 
     enum Kind : uint8_t { NONE, FORWARD, DMZ, CLASH };
-    // Inbound: where a packet for a public port (an echo identifier for ICMP)
-    // goes when no dynamic mapping claims it. Ports in host order.
-    Kind in(Proto p, uint16_t pub_port, rte_be32_t& host, uint16_t& port) const {
-        if (p < 2 && !by_pub_[p].empty())
-            if (uint16_t i = by_pub_[p][pub_port]) {
+    // Inbound: where a packet for a public port of an uplink (an echo
+    // identifier for ICMP) goes when no dynamic mapping claims it. Ports in
+    // host order.
+    Kind in(unsigned up, Proto p, uint16_t pub_port, rte_be32_t& host, uint16_t& port) const {
+        if (p < 2 && !by_pub_[up][p].empty())
+            if (uint16_t i = by_pub_[up][p][pub_port]) {
                 const Forward& f = fwd[i - 1];
                 host = f.host;
                 port = static_cast<uint16_t>(f.in_first + (pub_port - f.pub_first));
                 return FORWARD;
             }
-        if (!dmz) return NONE;
+        if (!dmz || up != dmz_up) return NONE;
         // The DMZ host keeps its port numbers. An endpoint of it that a forward
         // publishes under another port cannot be reached under its own number:
         // its answers would leave from the forward's port.
         uint16_t other;
-        if (forward_of(p, dmz, pub_port, other)) return CLASH;
+        unsigned other_up;
+        if (forward_of(p, dmz, pub_port, other, other_up)) return CLASH;
         host = dmz;
         port = pub_port;
         return DMZ;
     }
-    // Outbound: the fixed public port of an inside endpoint, when it has one.
-    Kind out(Proto p, rte_be32_t host, uint16_t port, uint16_t& pub_port) const {
-        if (forward_of(p, host, port, pub_port)) return FORWARD;
+    // Outbound: the fixed public port of an inside endpoint, when it has one,
+    // and the uplink it is on.
+    Kind out(Proto p, rte_be32_t host, uint16_t port, uint16_t& pub_port, unsigned& up) const {
+        if (forward_of(p, host, port, pub_port, up)) return FORWARD;
         if (host != dmz || !dmz) return NONE;
         // A public port that a forward gives to another host is not the DMZ host's to send from.
-        if (reserved(p, port)) return CLASH;
+        if (reserved(dmz_up, p, port)) return CLASH;
         pub_port = port;
+        up = dmz_up;
         return DMZ;
     }
 
 private:
-    bool forward_of(Proto p, rte_be32_t host, uint16_t port, uint16_t& pub_port) const {
+    bool forward_of(Proto p, rte_be32_t host, uint16_t port, uint16_t& pub_port, unsigned& up) const {
         if (p >= 2 || by_in_[p].empty() || !(by_in_[p][port >> 6] >> (port & 63) & 1)) return false;
         for (const Forward& f : fwd)
             if (f.proto == p && f.host == host && port >= f.in_first && port - f.in_first <= f.pub_last - f.pub_first) {
                 pub_port = static_cast<uint16_t>(f.pub_first + (port - f.in_first));
+                up = f.up;
                 return true;
             }
         return false;
     }
-    std::vector<uint16_t> by_pub_[2];  // [TCP, UDP][public port] -> index in fwd plus one
+    std::vector<uint16_t> by_pub_[MAX_WAN][2];  // [uplink][TCP, UDP][public port] -> index in fwd plus one
     std::vector<uint64_t> by_in_[2];   // one bit per inside port that some forward targets
 };
 
@@ -136,7 +149,7 @@ private:
     size_t count_ = 0;
 };
 
-// Parses "tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT]" into one or two forwards.
-bool parse_forward(const char* text, StaticNat& nat, std::string& err);
+// Parses "tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT]" into one or two forwards on uplink `up`.
+bool parse_forward(const char* text, StaticNat& nat, std::string& err, unsigned up = 0);
 
 }  // namespace nr

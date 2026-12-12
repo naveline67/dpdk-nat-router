@@ -294,7 +294,7 @@ const Named DROPS[] = {
     {&WorkerStats::no_port, "no_port"}, {&WorkerStats::no_session, "no_session"}, {&WorkerStats::ttl, "ttl"},
     {&WorkerStats::neigh_miss, "neigh_miss"}, {&WorkerStats::wrong_vlan, "wrong_vlan"},
     {&WorkerStats::too_big, "too_big"}, {&WorkerStats::fw_out, "fw_out"}, {&WorkerStats::fw_in, "fw_in"},
-    {&WorkerStats::portmap_drop, "portmap_drop"},
+    {&WorkerStats::portmap_drop, "portmap_drop"}, {&WorkerStats::no_uplink, "no_uplink"},
 };
 const Named HANDLED[] = {
     {&WorkerStats::hairpin, "hairpin"}, {&WorkerStats::arp_rx, "arp_rx"}, {&WorkerStats::arp_req_tx, "arp_req_tx"},
@@ -304,7 +304,8 @@ const Named HANDLED[] = {
     {&WorkerStats::frag_out, "frag_out"}, {&WorkerStats::fwd, "forward"}, {&WorkerStats::dmz, "dmz"},
     {&WorkerStats::v6_fwd, "v6_fwd"}, {&WorkerStats::nd_rx, "nd_rx"}, {&WorkerStats::ns_tx, "ns_tx"},
     {&WorkerStats::ra_tx, "ra_tx"}, {&WorkerStats::portmap, "portmap"},
-    {&WorkerStats::portmap_refused, "portmap_refused"},
+    {&WorkerStats::portmap_refused, "portmap_refused"}, {&WorkerStats::failover, "failover"},
+    {&WorkerStats::probe_tx, "probe_tx"},
 };
 }  // namespace
 
@@ -347,60 +348,97 @@ std::string otlp_metrics_json(const MetricsInput& in) {
     for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->nat.pins_in_use(), {{"worker", wid[w]}});
     m.gauge("natrouter.nat.sessions.limit", "{session}", "Size of each worker's session table (max-sessions)");
     m.point(in.cfg->max_sessions);
+    // A worker gives out the ports the NIC delivers to it and no others, so
+    // each pool runs dry on its own: per worker, protocol and uplink.
+    static const char* proto[P_COUNT] = {"tcp", "udp", "icmp"};
+    auto per_pool = [&](auto&& f) {
+        for (unsigned u = 0; u < in.cfg->nwan; u++)
+            for (size_t w = 0; w < nw; w++)
+                for (int p = 0; p < P_COUNT; p++)
+                    m.point(f(in.workers[w]->nat, static_cast<Proto>(p), u),
+                            {{"worker", wid[w]}, {"protocol", proto[p]}, {"uplink", in.cfg->wan[u].name}});
+    };
+    m.gauge("natrouter.nat.ports.free", "{port}",
+            "Public ports of the worker's pool that no mapping holds; at 0 a new inside endpoint is refused (no_port)");
+    per_pool([](const Nat& n, Proto p, unsigned u) { return n.free_ports(p, u); });
+    m.gauge("natrouter.nat.ports.limit", "{port}", "Public ports in the worker's pool");
+    per_pool([](const Nat& n, Proto p, unsigned u) { return n.pool_ports(p, u); });
     if (in.cfg->v6) {
         m.gauge("natrouter.ipv6.sessions", "{session}", "IPv6 firewall sessions in the worker's table");
         for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->fw6.sessions_in_use(), {{"worker", wid[w]}});
     }
 
-    static const char* side[2] = {"lan", "wan"};
+    const unsigned nwan = in.cfg->nwan;
+    if (nwan > 1) {
+        m.gauge("natrouter.uplink.up", "", "1 while the uplink is found alive (link, gateway, probe), 0 when not");
+        for (unsigned u = 0; u < nwan; u++) m.point(in.up_mask >> u & 1, {{"uplink", in.cfg->wan[u].name}});
+        m.gauge("natrouter.uplink.mappings", "{mapping}", "IPv4 NAT mappings on each uplink");
+        for (unsigned u = 0; u < nwan; u++)
+            for (size_t w = 0; w < nw; w++)
+                m.point(in.workers[w]->nat.mappings_on(u), {{"worker", wid[w]}, {"uplink", in.cfg->wan[u].name}});
+    }
+
+    std::vector<std::string> pname(in.nports);
+    for (unsigned i = 0; i < in.nports; i++) pname[i] = !in.port[i].name.empty() ? in.port[i].name : i == 0 ? "lan" : "wan";
     m.sum("natrouter.port.packets", "{packet}", "Frames the NIC counted on a port");
-    for (int s = 0; s < 2; s++) {
+    for (unsigned s = 0; s < in.nports; s++) {
         if (!in.port[s].valid) continue;
-        m.point(in.port[s].st.ipackets, {{"port", side[s]}, {"direction", "receive"}});
-        m.point(in.port[s].st.opackets, {{"port", side[s]}, {"direction", "transmit"}});
+        m.point(in.port[s].st.ipackets, {{"port", pname[s]}, {"direction", "receive"}});
+        m.point(in.port[s].st.opackets, {{"port", pname[s]}, {"direction", "transmit"}});
     }
     m.sum("natrouter.port.io", "By", "Bytes the NIC counted on a port");
-    for (int s = 0; s < 2; s++) {
+    for (unsigned s = 0; s < in.nports; s++) {
         if (!in.port[s].valid) continue;
-        m.point(in.port[s].st.ibytes, {{"port", side[s]}, {"direction", "receive"}});
-        m.point(in.port[s].st.obytes, {{"port", side[s]}, {"direction", "transmit"}});
+        m.point(in.port[s].st.ibytes, {{"port", pname[s]}, {"direction", "receive"}});
+        m.point(in.port[s].st.obytes, {{"port", pname[s]}, {"direction", "transmit"}});
     }
     m.sum("natrouter.port.errors", "{packet}", "Frames a port lost or refused, by the NIC's counter");
-    for (int s = 0; s < 2; s++) {
+    for (unsigned s = 0; s < in.nports; s++) {
         if (!in.port[s].valid) continue;
-        m.point(in.port[s].st.imissed, {{"port", side[s]}, {"kind", "rx_missed"}});
-        m.point(in.port[s].st.ierrors, {{"port", side[s]}, {"kind", "rx_errors"}});
-        m.point(in.port[s].st.rx_nombuf, {{"port", side[s]}, {"kind", "rx_nombuf"}});
-        m.point(in.port[s].st.oerrors, {{"port", side[s]}, {"kind", "tx_errors"}});
+        m.point(in.port[s].st.imissed, {{"port", pname[s]}, {"kind", "rx_missed"}});
+        m.point(in.port[s].st.ierrors, {{"port", pname[s]}, {"kind", "rx_errors"}});
+        m.point(in.port[s].st.rx_nombuf, {{"port", pname[s]}, {"kind", "rx_nombuf"}});
+        m.point(in.port[s].st.oerrors, {{"port", pname[s]}, {"kind", "tx_errors"}});
     }
     m.gauge("natrouter.port.link.up", "", "1 when the port has link, 0 without");
-    for (int s = 0; s < 2; s++)
-        if (in.port[s].valid) m.point(in.port[s].link_up ? 1 : 0, {{"port", side[s]}});
+    for (unsigned s = 0; s < in.nports; s++)
+        if (in.port[s].valid) m.point(in.port[s].link_up ? 1 : 0, {{"port", pname[s]}});
     m.gauge("natrouter.port.link.speed", "bit/s", "Speed of the link, 0 without link");
-    for (int s = 0; s < 2; s++)
-        if (in.port[s].valid) m.point(in.port[s].link_up ? uint64_t(in.port[s].speed_mbps) * 1000000 : 0, {{"port", side[s]}});
+    for (unsigned s = 0; s < in.nports; s++)
+        if (in.port[s].valid) m.point(in.port[s].link_up ? uint64_t(in.port[s].speed_mbps) * 1000000 : 0, {{"port", pname[s]}});
 
-    // The shaper of traffic leaving by the WAN port shapes the upload.
+    // One shaper per uplink and direction: what leaves by the uplink is its
+    // upload, what came in by it and leaves to the LAN its download.
     static const char* dir[2] = {"down", "up"};
-    if (in.shaper[0] || in.shaper[1]) {
+    bool shaping = false;
+    for (unsigned u = 0; u < nwan; u++) shaping = shaping || in.shaper[u][0] || in.shaper[u][1];
+    if (shaping) {
+        auto each = [&](auto&& f) {
+            for (unsigned u = 0; u < nwan; u++)
+                for (int s = 0; s < 2; s++)
+                    if (in.shaper[u][s]) f(*in.shaper[u][s], in.cfg->wan[u], dir[s], s);
+        };
         m.sum("natrouter.shaper.packets", "{packet}", "Packets the shaper released");
-        for (int s = 0; s < 2; s++)
-            if (in.shaper[s]) m.point(in.shaper[s]->sent_pkts, {{"direction", dir[s]}});
+        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
+            m.point(sh.sent_pkts, {{"direction", d}, {"uplink", up.name}});
+        });
         m.sum("natrouter.shaper.io", "By", "Bytes the shaper released");
-        for (int s = 0; s < 2; s++)
-            if (in.shaper[s]) m.point(in.shaper[s]->sent_bytes, {{"direction", dir[s]}});
+        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
+            m.point(sh.sent_bytes, {{"direction", d}, {"uplink", up.name}});
+        });
         m.sum("natrouter.shaper.dropped", "{packet}", "Packets the shaper's queue dropped, by reason");
-        for (int s = 0; s < 2; s++) {
-            if (!in.shaper[s]) continue;
-            m.point(in.shaper[s]->q.drops_codel, {{"direction", dir[s]}, {"reason", "codel"}});
-            m.point(in.shaper[s]->q.drops_overflow, {{"direction", dir[s]}, {"reason", "overflow"}});
-        }
+        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
+            m.point(sh.q.drops_codel, {{"direction", d}, {"uplink", up.name}, {"reason", "codel"}});
+            m.point(sh.q.drops_overflow, {{"direction", d}, {"uplink", up.name}, {"reason", "overflow"}});
+        });
         m.gauge("natrouter.shaper.backlog", "{packet}", "Packets waiting in the shaper's queue");
-        for (int s = 0; s < 2; s++)
-            if (in.shaper[s]) m.point(in.shaper[s]->q.backlog_pkts, {{"direction", dir[s]}});
+        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
+            m.point(sh.q.backlog_pkts, {{"direction", d}, {"uplink", up.name}});
+        });
         m.gauge("natrouter.shaper.rate", "bit/s", "Rate the shaper is set to");
-        for (int s = 0; s < 2; s++)
-            if (in.shaper[s]) m.point(in.cfg->shape_bps[s], {{"direction", dir[s]}});
+        each([&](const Shaper&, const Uplink& up, const char* d, int s) {
+            m.point(up.shape_bps[s], {{"direction", d}, {"uplink", up.name}});
+        });
     }
 
     m.gauge("natrouter.mbufs.in_use", "{buffer}", "Packet buffers out of the pool");

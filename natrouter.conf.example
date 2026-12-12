@@ -2,8 +2,10 @@
 #
 #     sudo build/natrouter -- --config natrouter.conf
 #
-# The service (natrouter.service) reads /etc/natrouter/natrouter.conf and
-# binds the PCI devices of the "eal -a" lines to vfio-pci before it starts.
+# The service (natrouter.service) reads /etc/natrouter/natrouter.conf.
+# Before it starts it makes sure the machine has hugepages (512 MB, or the
+# "eal -m" given here) and binds the PCI devices of the "eal -a" lines to
+# vfio-pci.
 #
 # One setting per line: its name, then its value. The names are those of the
 # command line options without the dashes (natrouter -- --help lists them).
@@ -26,8 +28,24 @@ wan-gw 203.0.113.1
 #lan-net 20=192.168.20.1/24
 #wan-vlan 832:6
 
+# A LAN network on another port (add its device to the "eal -a" lines):
+#lan-net untagged=192.168.30.1/24 port=2
+
+# Several uplinks instead of wan-port, wan-ip and wan-gw: a name, then
+# port=, ip=, gw= and what else the uplink has. The alive uplinks with the
+# lowest priority number carry the traffic and share the LAN hosts by
+# weight; the others are backups. probe= is an address behind the uplink
+# that answers ping: the uplink is alive only while it does.
+#uplink fibre port=1 ip=203.0.113.2/24  gw=203.0.113.1  probe=1.1.1.1 up=90 down=900
+#uplink lte   port=3 ip=198.51.100.2/24 gw=198.51.100.1 probe=1.1.1.1 priority=2
+#uplink-rule 192.168.10.50 lte only     # this host by lte and by nothing else
+#uplink-rule 192.168.20.0/24 fibre      # these hosts by fibre, while it is alive
+#failback keep                          # or move: mappings go back to the better uplink at once
+
 # Jumbo frames on the LAN (the WAN stays at 1500). Every packet buffer then
-# holds a jumbo frame: give the EAL hugepages, or fewer buffers with mbufs.
+# holds a jumbo frame: give the EAL more hugepages (for the service:
+# NATROUTER_HUGEPAGES_MB=1024 in /etc/natrouter/environment), or fewer
+# buffers with mbufs.
 #lan-mtu 9000
 #mbufs 20480
 
@@ -41,10 +59,19 @@ shape-up 90
 shape-down 900
 
 # Ports of LAN hosts published on the public address, and the host that
-# receives every inbound packet nothing else claims.
+# receives every inbound packet nothing else claims. With several uplinks,
+# on the first one, or on the one named after an @ (forward ...@lte).
 forward tcp:8080:192.168.10.5:80
 forward both:5000-5010:192.168.10.7
 dmz-host 192.168.10.9
+
+# How long an idle UDP flow is remembered, in seconds, and with it the
+# public port of its LAN host: any flow; one that only one side ever sent
+# on; one to port 53 (a DNS query). These are the defaults. The last two
+# are never longer than the first: give them its value to turn them off.
+#udp-timeout 120
+#udp-unanswered-timeout 30
+#udp-dns-timeout 10
 
 # LAN hosts that may ask the router for a public port themselves (NAT-PMP
 # and PCP, as torrent clients do): on for every LAN network, or ranges.

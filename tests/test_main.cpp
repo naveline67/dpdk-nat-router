@@ -63,20 +63,26 @@ struct Harness {
         static unsigned inst = 0;
         Config& c = sh.cfg;
         c.lan[0].ip = LAN_IP; c.lan[0].mask = IP4(255, 255, 255, 0);
-        c.wan.ip = WAN_IP; c.wan.mask = IP4(255, 255, 255, 0);
-        c.wan_gw = GW; c.nat_ip = WAN_IP; c.eif = eif;
+        c.wan[0].ip = WAN_IP; c.wan[0].mask = IP4(255, 255, 255, 0);
+        c.wan[0].gw = GW; c.wan[0].nat_ip = WAN_IP; c.eif = eif;
         c.nat_port_first = first; c.nat_port_last = last; c.max_sessions = 4096;
         c.v6 = true; c.fw6 = fw6;
         c.lan[0].ip6 = LAN6; c.lan[0].plen6 = 64;
-        c.wan.ip6 = WAN6; c.wan.plen6 = 64;
-        c.gw6 = GW6;  // link-local next hop, as an access router usually is
+        c.wan[0].ip6 = WAN6; c.wan[0].plen6 = 64;
+        c.wan[0].gw6 = GW6;  // link-local next hop, as an access router usually is
         if (setup) setup(c);
         sh.pool = g_pool;
-        sh.mac[LAN] = MAC(1); sh.mac[WAN] = MAC(2);
-        sh.ll6[LAN] = link_local_of(sh.mac[LAN]); sh.ll6[WAN] = link_local_of(sh.mac[WAN]);
+        // The ports as Config::ports lists them: the LAN port, the port of
+        // the first uplink, then any other. Their MAC addresses end in 1, 2, ...
         sh.nworkers = nw;
-        sh.steer.init(nw, 9, 9, WAN_IP);
-        sh.steer.v6_nic[LAN] = sh.steer.v6_nic[WAN] = true;  // the simulated NIC (nic_rx6) hashes IPv6 too
+        rte_be32_t nat_ips[MAX_WAN];
+        for (unsigned u = 0; u < c.nwan; u++) nat_ips[u] = c.wan[u].nat_ip;
+        sh.steer.init(nw, 9, 9, nat_ips, c.nwan);
+        for (unsigned p = 0; p < c.nports; p++) {
+            sh.mac[p] = MAC(static_cast<uint8_t>(1 + p));
+            sh.ll6[p] = link_local_of(sh.mac[p]);
+            sh.steer.v6_nic[p] = true;  // the simulated NIC (nic_rx6) hashes IPv6 too
+        }
         sh.tx = [](void* ctx, uint16_t port, uint16_t, rte_mbuf** p, uint16_t n) {
             for (uint16_t i = 0; i < n; i++) static_cast<Harness*>(ctx)->out.push_back({port, p[i]});
             return n;
@@ -91,13 +97,15 @@ struct Harness {
                 sh.handoff[a][b] = rte_ring_create(name, 256, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
             }
         for (unsigned i = 0; i < nw; i++) w.push_back(std::make_unique<Worker>(i, sh, SOCKET_ID_ANY));
-        sh.neigh.learn(WAN, GW, MAC(0x99), now, true);
+        // The gateway of uplink u has the MAC address that ends in 0x99 - u.
+        for (unsigned u = 0; u < c.nwan; u++) sh.neigh.learn(1 + u, c.wan[u].gw, gw_mac(u), now, true);
         sh.neigh.learn(LAN, A, MAC(0x25), now, true);
         sh.neigh.learn(LAN, B, MAC(0x26), now, true);
-        sh.neigh6.learn(WAN, GW6, MAC(0x99), now, true);
+        sh.neigh6.learn(1 + c.up6, c.wan[c.up6].gw6, gw_mac(c.up6), now, true);
         sh.neigh6.learn(LAN, A6, MAC(0x25), now, true);
         sh.neigh6.learn(LAN, B6, MAC(0x26), now, true);
     }
+    static rte_ether_addr gw_mac(unsigned up) { return MAC(static_cast<uint8_t>(0x99 - up)); }
     ~Harness() {
         clear();
         w.clear();
@@ -134,6 +142,7 @@ struct Harness {
             t.wrong_vlan += x->st.wrong_vlan; t.bad_csum += x->st.bad_csum; t.csum_sw += x->st.csum_sw;
             t.too_big += x->st.too_big; t.frag_out += x->st.frag_out; t.local_echo += x->st.local_echo;
             t.frag_fwd += x->st.frag_fwd; t.frag_wait += x->st.frag_wait;
+            t.no_uplink += x->st.no_uplink; t.failover += x->st.failover; t.probe_tx += x->st.probe_tx;
         }
         return t;
     }
@@ -143,10 +152,10 @@ struct Harness {
     // Moves the clock; the known hosts keep answering ARP meanwhile.
     void advance(uint64_t ms) {
         now += ms;
-        sh.neigh.learn(WAN, GW, MAC(0x99), now, false);
+        for (unsigned u = 0; u < sh.cfg.nwan; u++) sh.neigh.learn(1 + u, sh.cfg.wan[u].gw, gw_mac(u), now, false);
         sh.neigh.learn(LAN, A, MAC(0x25), now, false);
         sh.neigh.learn(LAN, B, MAC(0x26), now, false);
-        sh.neigh6.learn(WAN, GW6, MAC(0x99), now, false);
+        sh.neigh6.learn(1 + sh.cfg.up6, sh.cfg.wan[sh.cfg.up6].gw6, gw_mac(sh.cfg.up6), now, false);
         sh.neigh6.learn(LAN, A6, MAC(0x25), now, false);
         sh.neigh6.learn(LAN, B6, MAC(0x26), now, false);
     }
@@ -174,7 +183,7 @@ static rte_mbuf* mk_ip(Harness& h, Side side, uint8_t smac, rte_be32_t sip, rte_
     put(ip + IPH_DST, dip);
     put<uint16_t>(ip + IPH_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ip, 20)));
     std::memcpy(ip + 20, l4, l4len);
-    m->port = h.sh.cfg.port[side];
+    m->port = h.sh.cfg.ports[side].id;
     return m;
 }
 static uint8_t* iph(rte_mbuf* m) { return rte_pktmbuf_mtod_offset(m, uint8_t*, 14); }
@@ -297,7 +306,7 @@ static rte_mbuf* mk_arp_reply(Harness& h, rte_be32_t sip, uint8_t smac) {
     auto* arp = reinterpret_cast<rte_arp_hdr*>(eth + 1);
     arp->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
     arp->arp_data.arp_tha = h.sh.mac[WAN];
-    m->port = h.sh.cfg.port[WAN];
+    m->port = h.sh.cfg.ports[WAN].id;
     return m;
 }
 
@@ -405,6 +414,7 @@ static void test_unresolved_gateway() {
         Harness h(1);
         rte_ring* ring = rte_ring_create("t_wait_shape", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
         h.sh.shape[0][WAN] = ring;
+        h.sh.cfg.wan[0].shape_bps[WAN] = 1000000;
         rte_be32_t far = wan_host(50);
         h.in(0, mk_udp(h, LAN, 0x25, A, 5000, far, 1));
         h.clear();
@@ -489,7 +499,7 @@ static void test_multi_worker() {
         if (h.out.size() != 1) return;
         uint16_t pp = sport(h.out[0].m);
         CHECK(csums_ok(h.out[0].m));
-        CHECK(h.sh.steer.pub[pp] == owner);                 // port comes from the owner's pool
+        CHECK(h.sh.steer.pub[0][pp] == owner);                 // port comes from the owner's pool
         CHECK(h.w[owner]->nat.mapping(P_UDP, pp) != nullptr);
         h.clear();
         h.in((rx + 1) % 4, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp));
@@ -543,7 +553,7 @@ static void test_steering() {
             icmp_ok &= st.queue_of(LAN, toeplitz(st.key[LAN], 52, t, 8)) == st.inside(ld32(t), 0);
             put(t + 4, WAN_IP);
             uint16_t port = static_cast<uint16_t>(t[10] << 8 | t[11]);
-            if (port >= 1024) wan_ok &= st.queue_of(WAN, toeplitz(st.key[WAN], 52, t, 12)) == st.pub[port];
+            if (port >= 1024) wan_ok &= st.queue_of(WAN, toeplitz(st.key[WAN], 52, t, 12)) == st.pub[0][port];
         }
         CHECK(lan_ok);
         CHECK(wan_ok);
@@ -552,7 +562,7 @@ static void test_steering() {
         // ports, and of the hosts of a /24.
         std::vector<unsigned> pool(nw), ports(nw), hosts(nw);
         for (unsigned p = 1024; p <= 65535; p++) {
-            pool[st.pub[p]]++;
+            pool[st.pub[0][p]]++;
             ports[st.inside(A, rte_cpu_to_be_16(static_cast<uint16_t>(p)))]++;
         }
         for (unsigned hst = 1; hst < 255; hst++) hosts[st.inside(IP4(192, 168, 10, hst), RTE_BE16(5000))]++;
@@ -573,7 +583,7 @@ static void test_steering() {
         ok &= st.queue_of(LAN, toeplitz(st.key[LAN], 40, t, 12)) == st.inside(ld32(t), ld16(t + 8));
         put(t + 4, WAN_IP);
         uint16_t port = static_cast<uint16_t>(t[10] << 8 | t[11]);
-        if (port >= 1024) ok &= st.queue_of(WAN, toeplitz(st.key[WAN], 40, t, 12)) == st.pub[port];
+        if (port >= 1024) ok &= st.queue_of(WAN, toeplitz(st.key[WAN], 40, t, 12)) == st.pub[0][port];
     }
     CHECK(ok);
 }
@@ -598,7 +608,7 @@ static void test_nic_steering() {
                 if (h.out.size() != 1) return;
                 if (!pp) pp = sport(h.out[0].m);
                 CHECK(sport(h.out[0].m) == pp);        // one mapping whatever the remote
-                CHECK(h.sh.steer.pub[pp] == q);        // its public port belongs to the same worker
+                CHECK(h.sh.steer.pub[0][pp] == q);        // its public port belongs to the same worker
                 used[q]++;
                 h.clear();
                 // The reply, and a packet from a stranger, both land on that worker.
@@ -652,8 +662,10 @@ static void test_tcp_and_expiry() {
     h.in(0, mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, pp, TCP_ACK));
     CHECK(h.out.empty());
 
-    // UDP idle timeout (120 s).
-    h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+    // UDP idle timeout (120 s) of a flow that was answered. The shorter ones: test_udp_timeouts.
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+    if (h.out.size() == 1) h.in(0, mk_udp(h, WAN, 0x99, R1, 4000, WAN_IP, sport(h.out[0].m)));
+    CHECK(h.out.size() == 2);
     h.clear();
     h.advance(119000); h.expire_all();
     CHECK(h.sessions() == 1);
@@ -673,6 +685,9 @@ static void test_port_exhaustion() {
     for (uint16_t p = 0; p < 5; p++) h.in(0, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 53));
     CHECK(h.out.size() == 4 && h.total().no_port == 1);
     for (Out& o : h.out) CHECK(sport(o.m) >= 2000 && sport(o.m) <= 2003);
+    // What the metrics show of it: no free port left in that pool, the others untouched.
+    CHECK(h.w[0]->nat.free_ports(P_UDP) == 0 && h.w[0]->nat.pool_ports(P_UDP) == 4);
+    CHECK(h.w[0]->nat.free_ports(P_TCP) == 4 && h.w[0]->nat.free_ports(P_ICMP) == 4);
 }
 
 static void test_icmp_echo() {
@@ -841,7 +856,7 @@ static rte_mbuf* mk_ip6(Harness& h, Side side, uint8_t smac, const In6& sip, con
     put(ip + V6_SRC, sip);
     put(ip + V6_DST, dip);
     std::memcpy(ip + 40, l4, l4len);
-    m->port = h.sh.cfg.port[side];
+    m->port = h.sh.cfg.ports[side].id;
     return m;
 }
 static uint8_t* l6h(rte_mbuf* m) { return iph(m) + 40; }
@@ -1014,7 +1029,7 @@ static void test_nd() {
     CHECK(h.out.size() == 1);
     if (h.out.size() != 1) return;
     rte_mbuf* m = h.out[0].m;
-    CHECK(h.out[0].port == h.sh.cfg.port[LAN] && etype(m) == RTE_ETHER_TYPE_IPV6 && same_mac(edst(m), MAC(0x77)));
+    CHECK(h.out[0].port == h.sh.cfg.ports[LAN].id && etype(m) == RTE_ETHER_TYPE_IPV6 && same_mac(edst(m), MAC(0x77)));
     CHECK(src6(m) == LAN6 && dst6(m) == C6 && iph(m)[V6_HLIM] == 255 && iph(m)[V6_NH] == IPPROTO_ICMPV6);
     CHECK(l6h(m)[0] == I6_NA && l6h(m)[4] == 0xe0 && ld6(l6h(m) + 8) == LAN6 && csum6_ok(m));
     CHECK(nd_opt(m, 24, 2) && std::memcmp(nd_opt(m, 24, 2), h.sh.mac[LAN].addr_bytes, 6) == 0);
@@ -1054,7 +1069,7 @@ static void test_nd() {
     CHECK(h.out.size() == 1 && h.total().neigh_wait == 2 && h.total().neigh_miss == 0 && h.total().ns_tx == ns0 + 1);
     if (h.out.size() != 1) return;
     m = h.out[0].m;
-    CHECK(h.out[0].port == h.sh.cfg.port[WAN] && src6(m) == h.sh.ll6[WAN] && dst6(m) == IP6("ff02::1:ff00:abcd"));
+    CHECK(h.out[0].port == h.sh.cfg.ports[WAN].id && src6(m) == h.sh.ll6[WAN] && dst6(m) == IP6("ff02::1:ff00:abcd"));
     CHECK(same_mac(edst(m), rte_ether_addr{{0x33, 0x33, 0xff, 0x00, 0xab, 0xcd}}) && iph(m)[V6_HLIM] == 255);
     CHECK(l6h(m)[0] == I6_NS && ld6(l6h(m) + 8) == W6 && csum6_ok(m));
     CHECK(nd_opt(m, 24, 1) && std::memcmp(nd_opt(m, 24, 1), h.sh.mac[WAN].addr_bytes, 6) == 0);
@@ -1062,7 +1077,7 @@ static void test_nd() {
     h.in(1, mk_na(h, WAN, 0x50, W6, h.sh.ll6[WAN], W6));
     CHECK(h.out.size() == 2 && h.total().neigh_miss == 0 && h.total().handoff == 0);
     for (Out& o : h.out)
-        CHECK(o.port == h.sh.cfg.port[WAN] && same_mac(edst(o.m), MAC(0x50)) && src6(o.m) == A6 && dst6(o.m) == W6 &&
+        CHECK(o.port == h.sh.cfg.ports[WAN].id && same_mac(edst(o.m), MAC(0x50)) && src6(o.m) == A6 && dst6(o.m) == W6 &&
               iph(o.m)[V6_HLIM] == 63);
     h.clear();
     h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, W6, 53));
@@ -1083,7 +1098,7 @@ static void test_nd() {
     CHECK(h.out.size() == 1);
     if (h.out.size() != 1) return;
     m = h.out[0].m;
-    CHECK(h.out[0].port == h.sh.cfg.port[LAN] && src6(m) == LL_LAN && dst6(m) == IP6("ff02::1") && iph(m)[V6_HLIM] == 255);
+    CHECK(h.out[0].port == h.sh.cfg.ports[LAN].id && src6(m) == LL_LAN && dst6(m) == IP6("ff02::1") && iph(m)[V6_HLIM] == 255);
     CHECK(l6h(m)[0] == I6_RA && l6h(m)[4] == 64 && rte_be_to_cpu_16(ld16(l6h(m) + 6)) == 1800 && csum6_ok(m));
     const uint8_t* pi = nd_opt(m, 16, 3);
     CHECK(pi && pi[0] == 64 && pi[1] == 0xc0 && ld6(pi + 14) == IP6("fd00:10::"));
@@ -1116,7 +1131,7 @@ static void test_nd() {
         CHECK(h.out.size() == 1);
         if (h.out.size() != 1) return;
         m = h.out[0].m;
-        CHECK(h.out[0].port == h.sh.cfg.port[pg.side] && same_mac(edst(m), MAC(pg.mac)));
+        CHECK(h.out[0].port == h.sh.cfg.ports[pg.side].id && same_mac(edst(m), MAC(pg.mac)));
         CHECK(src6(m) == pg.to && dst6(m) == pg.from && l6h(m)[0] == I6_ECHO_REP && csum6_ok(m));
         h.clear();
     }
@@ -1126,7 +1141,7 @@ static void test_nd() {
 
 static void test_fw6() {
     Harness h(1);
-    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
     // Out: forwarded as it is, only the hop limit changes.
     h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53));
     CHECK(h.out.size() == 1 && h.sessions6() == 1 && h.sessions() == 0);
@@ -1235,6 +1250,171 @@ static void test_fw6() {
     off.in(0, mk_udp6(off, LAN, 0x25, A6, 5000, R6a, 53));
     off.in(0, mk_ns(off, LAN, 0x25, A6, LAN6));
     CHECK(off.out.empty() && off.total().not_ip == 2);
+}
+
+// UDP has no state to follow, so two kinds of flow are forgotten sooner than
+// the others: one seen in one direction only, and one to the DNS port.
+static void test_udp_timeouts() {
+    {   // The rule, for every kind of session.
+        Config c;
+        const rte_be16_t dns = RTE_BE16(53), other = RTE_BE16(4000);
+        const uint8_t both = S_OUT | S_IN;
+        CHECK(idle_timeout_ms(c, P_UDP, both, other) == 120000);
+        CHECK(idle_timeout_ms(c, P_UDP, S_OUT, other) == 30000 && idle_timeout_ms(c, P_UDP, S_IN, other) == 30000);
+        CHECK(idle_timeout_ms(c, P_UDP, both, dns) == 10000 && idle_timeout_ms(c, P_UDP, S_OUT, dns) == 10000);
+        CHECK(idle_timeout_ms(c, P_UDP, both, RTE_BE16(5353)) == 120000 && idle_timeout_ms(c, P_UDP, both, 53) == 120000);
+        // Nothing of it reaches TCP or echo, whatever the port.
+        CHECK(idle_timeout_ms(c, P_TCP, S_OUT, dns) == 240000 && idle_timeout_ms(c, P_TCP, both, dns) == 7440000);
+        CHECK(idle_timeout_ms(c, P_ICMP, S_OUT, dns) == 60000 && idle_timeout_ms(c, P_ICMP, both, 0) == 60000);
+        // The shorter of those that apply, and never longer than the UDP timeout.
+        c.udp_dns_timeout_s = 45;
+        CHECK(idle_timeout_ms(c, P_UDP, S_OUT, dns) == 30000 && idle_timeout_ms(c, P_UDP, both, dns) == 45000);
+        c.udp_timeout_s = 20;
+        CHECK(idle_timeout_ms(c, P_UDP, both, other) == 20000 && idle_timeout_ms(c, P_UDP, S_OUT, other) == 20000 &&
+              idle_timeout_ms(c, P_UDP, both, dns) == 20000);
+        // With the value of the UDP timeout, every UDP flow is treated alike.
+        c.udp_timeout_s = c.udp_unanswered_timeout_s = c.udp_dns_timeout_s = 120;
+        CHECK(idle_timeout_ms(c, P_UDP, S_OUT, dns) == 120000 && idle_timeout_ms(c, P_UDP, S_IN, other) == 120000);
+    }
+    Harness h(1);
+    Nat& nat = h.w[0]->nat;
+    const size_t free0 = nat.free_ports(P_UDP);
+    CHECK(free0 == 64512 && nat.pool_ports(P_UDP) == free0);
+    auto out_port = [&h]() { return h.out.empty() ? uint16_t(0) : sport(h.out.back().m); };
+
+    // A question nobody answers: 30 s, then the session, the mapping and the public port are free again.
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+    uint16_t pp = out_port();
+    CHECK(h.out.size() == 1 && pp);
+    h.clear();
+    h.advance(29000); h.expire_all();
+    CHECK(h.sessions() == 1 && h.mappings() == 1 && nat.free_ports(P_UDP) == free0 - 1 && nat.pool_ports(P_UDP) == free0);
+    h.advance(2000); h.expire_all();
+    CHECK(h.sessions() == 0 && h.mappings() == 0 && nat.free_ports(P_UDP) == free0);
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 4000, WAN_IP, pp));  // an answer that comes after that
+    CHECK(h.out.empty() && h.total().no_mapping == 1);
+
+    // Sending refreshes it: a stream that goes one way lives as long as it sends.
+    for (int i = 0; i < 6; i++) {
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+        h.advance(25000); h.expire_all();
+    }
+    CHECK(h.out.size() == 6 && h.sessions() == 1 && h.mappings() == 1 && nat.st.map_created == 2);
+    pp = out_port();
+    for (Out& o : h.out) CHECK(sport(o.m) == pp);
+    h.clear();
+    // Once answered it has the two minutes of any UDP flow, whichever side spoke last.
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 4000, WAN_IP, pp));
+    CHECK(h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 5000);
+    h.clear();
+    h.advance(119000); h.expire_all();
+    CHECK(h.sessions() == 1);
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+    h.clear();
+    h.advance(119000); h.expire_all();
+    CHECK(h.sessions() == 1);
+    h.advance(2000); h.expire_all();
+    CHECK(h.sessions() == 0 && h.mappings() == 0);
+
+    // A DNS query: 10 s, answered ...
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5001, R1, 53));
+    pp = out_port();
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp));
+    CHECK(h.out.size() == 2 && dst(h.out[1].m) == A && dport(h.out[1].m) == 5001);
+    h.clear();
+    h.advance(9000); h.expire_all();
+    CHECK(h.sessions() == 1 && h.mappings() == 1);
+    h.advance(2000); h.expire_all();
+    CHECK(h.sessions() == 0 && h.mappings() == 0 && nat.free_ports(P_UDP) == free0);
+    // ... or not, and the query repeated in between counts from its last packet.
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5001, R1, 53));
+    h.advance(6000); h.expire_all();
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5001, R1, 53));
+    h.advance(6000); h.expire_all();
+    CHECK(h.out.size() == 2 && sport(h.out[0].m) == sport(h.out[1].m) && h.sessions() == 1);
+    h.clear();
+    h.advance(5000); h.expire_all();
+    CHECK(h.sessions() == 0 && h.mappings() == 0);
+    // The same port number over TCP is a connection like any other.
+    h.in(0, mk_tcp(h, LAN, 0x25, A, 5001, R1, 53, TCP_SYN));
+    h.clear();
+    h.advance(239000); h.expire_all();
+    CHECK(h.sessions() == 1);
+    h.advance(2000); h.expire_all();
+    CHECK(h.sessions() == 0);
+
+    // One socket that asks a DNS server and talks to a peer: the session of the
+    // query goes, the mapping stays for the other one, with its public port.
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5002, R1, 53));
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5002, R2, 4000));
+    pp = out_port();
+    h.in(0, mk_udp(h, WAN, 0x99, R2, 4000, WAN_IP, pp));
+    CHECK(h.out.size() == 3 && sport(h.out[0].m) == pp && h.sessions() == 2 && h.mappings() == 1);
+    h.clear();
+    h.advance(11000); h.expire_all();
+    CHECK(h.sessions() == 1 && h.mappings() == 1);
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp));  // the DNS server, too late: the filtering no longer knows it
+    CHECK(h.out.empty() && h.total().filtered == 1);
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5002, R1, 53));
+    CHECK(h.out.size() == 1 && sport(h.out[0].m) == pp && h.sessions() == 2);
+    h.clear();
+
+    {   // A packet from outside that the inside host does not answer (endpoint-independent filtering lets it in).
+        Harness e(1, true);
+        e.in(0, mk_udp(e, LAN, 0x25, A, 5000, R1, 4000));
+        pp = e.out.empty() ? 0 : sport(e.out[0].m);
+        e.in(0, mk_udp(e, WAN, 0x99, R1, 4000, WAN_IP, pp));
+        e.in(0, mk_udp(e, WAN, 0x99, IP4(9, 9, 9, 9), 4444, WAN_IP, pp));
+        CHECK(e.out.size() == 3 && e.sessions() == 2 && e.mappings() == 1);
+        e.advance(31000); e.expire_all();
+        CHECK(e.sessions() == 1 && e.mappings() == 1);
+        e.advance(90000); e.expire_all();
+        CHECK(e.sessions() == 0 && e.mappings() == 0);
+    }
+    {   // Both settings at the value of the UDP timeout: as it was before them.
+        Harness o(1, false, 1024, 65535, true, [](Config& c) { c.udp_unanswered_timeout_s = c.udp_dns_timeout_s = 120; });
+        o.in(0, mk_udp(o, LAN, 0x25, A, 5000, R1, 53));
+        o.clear();
+        o.advance(119000); o.expire_all();
+        CHECK(o.sessions() == 1);
+        o.advance(2000); o.expire_all();
+        CHECK(o.sessions() == 0);
+    }
+    {   // The round that runs in production, a slice of the table per millisecond, finds them as well.
+        Harness p(1);
+        for (uint16_t i = 0; i < 200; i++) p.in(0, mk_udp(p, LAN, 0x25, A, static_cast<uint16_t>(6000 + i), R1, 53));
+        p.clear();
+        CHECK(p.sessions() == 200);
+        p.advance(9000);
+        for (int i = 0; i < 400; i++) p.w[0]->nat.expire(++p.now);
+        CHECK(p.sessions() == 200);
+        p.advance(1000);
+        for (int i = 0; i < 400; i++) p.w[0]->nat.expire(++p.now);
+        CHECK(p.sessions() == 0 && p.mappings() == 0 && p.w[0]->nat.free_ports(P_UDP) == free0);
+    }
+
+    // The IPv6 firewall follows the same rule.
+    h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4000));   // never answered
+    h.in(0, mk_udp6(h, LAN, 0x25, A6, 5001, R6a, 53));     // a DNS query and its answer
+    h.in(0, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5001));
+    h.in(0, mk_udp6(h, LAN, 0x25, A6, 5002, R6b, 4000));   // a flow both ways
+    h.in(0, mk_udp6(h, WAN, 0x99, R6b, 4000, A6, 5002));
+    CHECK(h.out.size() == 5 && h.sessions6() == 3);
+    h.clear();
+    const uint64_t refused = h.total().filtered;
+    h.advance(11000); h.expire_all();
+    CHECK(h.sessions6() == 2);
+    h.in(0, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5001));
+    CHECK(h.out.empty() && h.total().filtered == refused + 1);
+    h.advance(20000); h.expire_all();
+    CHECK(h.sessions6() == 1);
+    h.in(0, mk_udp6(h, WAN, 0x99, R6a, 4000, A6, 5000));
+    CHECK(h.out.empty() && h.total().filtered == refused + 2);
+    h.in(0, mk_udp6(h, WAN, 0x99, R6b, 4000, A6, 5002));
+    CHECK(h.out.size() == 1);
+    h.clear();
+    h.advance(121000); h.expire_all();
+    CHECK(h.sessions6() == 0);
 }
 
 // What the NIC does with an IPv6 frame, as nic_rx for IPv4.
@@ -1372,7 +1552,7 @@ static unsigned nic_rx_tagged(Harness& h, Side side, rte_mbuf* m) {
 
 static void test_vlan() {
     const uint16_t VL = 10, VW = 832;
-    auto both = [](Config& c) { c.lan[0].tag.vid = 10; c.wan.tag.vid = 832; };
+    auto both = [](Config& c) { c.lan[0].tag.vid = 10; c.wan[0].tag.vid = 832; };
     {   // A tag on each side: NAT works as before, and every frame leaves with the tag of its port.
         Harness h(1, false, 1024, 65535, true, both);
         h.in(0, tagged(mk_udp(h, LAN, 0x25, A, 5000, R1, 53), VL));
@@ -1485,7 +1665,7 @@ static void test_vlan() {
         CHECK(h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_IPV4 && src(h.out[0].m) == WAN_IP && csums_ok(h.out[0].m));
     }
     {   // A tag on the WAN side only, as an access provider asks for.
-        Harness h(1, false, 1024, 65535, true, [](Config& c) { c.wan.tag.vid = 832; });
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { c.wan[0].tag.vid = 832; });
         h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
         CHECK(h.out.size() == 1 && h.out[0].port == 1 && take_tag(h.out[0].m, VW));
         if (h.out.size() != 1) return;
@@ -1511,7 +1691,7 @@ static void test_vlan() {
                 CHECK(h.out.size() == 1 && take_tag(h.out[0].m, VW));
                 if (h.out.size() != 1) return;
                 uint16_t pp = sport(h.out[0].m);
-                CHECK(h.sh.steer.pub[pp] == q);
+                CHECK(h.sh.steer.pub[0][pp] == q);
                 used[q]++;
                 h.clear();
                 CHECK(nic_rx_tagged(h, WAN, tcp ? mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, pp, TCP_SYN | TCP_ACK)
@@ -1567,10 +1747,10 @@ static void test_vlan() {
             return parse_args(static_cast<int>(a.size()), const_cast<char**>(a.data()), c);
         };
         Config c;
-        CHECK(parse({}, c) && c.lan[0].tag.vid == 0 && c.wan.tag.vid == 0 && c.nlan == 1);
+        CHECK(parse({}, c) && c.lan[0].tag.vid == 0 && c.wan[0].tag.vid == 0 && c.nlan == 1);
         Config d;
-        CHECK(parse({"--lan-vlan", "10", "--wan-vlan", "832"}, d) && d.lan[0].tag.vid == 10 && d.wan.tag.vid == 832 &&
-              d.wan.tag.outer == 0 && d.wan.tag.prio == 0 && d.outer_tpid == 0x88a8);
+        CHECK(parse({"--lan-vlan", "10", "--wan-vlan", "832"}, d) && d.lan[0].tag.vid == 10 && d.wan[0].tag.vid == 832 &&
+              d.wan[0].tag.outer == 0 && d.wan[0].tag.prio == 0 && d.outer_tpid == 0x88a8);
         for (const char* bad : {"0", "4095", "-1", "ten", "10x", "", "10:8", "10:", "10:1x", "0.10", "4095.10", "100.", ".10",
                                 "100.0", "100.20.30", "12345"}) {
             Config e;
@@ -1579,7 +1759,7 @@ static void test_vlan() {
         // Priority, stacked tags, the type of the outer tag.
         Config f;
         CHECK(parse({"--wan-vlan", "100.832:6", "--lan-vlan", "10:3", "--outer-tpid", "8100"}, f));
-        CHECK(f.wan.tag.vid == 832 && f.wan.tag.outer == 100 && f.wan.tag.prio == 6 && f.wan.tag.bytes() == 8);
+        CHECK(f.wan[0].tag.vid == 832 && f.wan[0].tag.outer == 100 && f.wan[0].tag.prio == 6 && f.wan[0].tag.bytes() == 8);
         CHECK(f.lan[0].tag.vid == 10 && f.lan[0].tag.outer == 0 && f.lan[0].tag.prio == 3 && f.outer_tpid == 0x8100);
         Config g;
         CHECK(!parse({"--outer-tpid", "9100"}, g));
@@ -1659,15 +1839,25 @@ static void test_config_file() {
                              "fw out deny tcp to any port 25   # no mail\n"
                              "fw in allow tcp from 198.51.100.0/24 to any port 22\n"
                              "filtering eif\nshape-up 1.5\nshape-down 900\nudp-timeout 30\nmax-sessions 4096\nra off\n"
+                             "udp-unanswered-timeout 15\nudp-dns-timeout 5\n"
                              "#fw in deny\n");
         Config c;
         CHECK(parse({"--config", f.c_str()}, c));
-        CHECK(c.lan[0].ip == IP4(192, 168, 10, 1) && c.wan.ip == IP4(203, 0, 113, 2) && c.wan_gw == IP4(203, 0, 113, 1));
-        CHECK(c.workers == 3 && c.wan.tag.vid == 832 && c.wan.tag.outer == 100 && c.wan.tag.prio == 6);
+        CHECK(c.lan[0].ip == IP4(192, 168, 10, 1) && c.wan[0].ip == IP4(203, 0, 113, 2) && c.wan[0].gw == IP4(203, 0, 113, 1));
+        CHECK(c.workers == 3 && c.wan[0].tag.vid == 832 && c.wan[0].tag.outer == 100 && c.wan[0].tag.prio == 6);
         CHECK(c.nlan == 3 && c.lan[1].tag.vid == 20 && c.lan[1].plen6 == 64 && c.lan[2].tag.prio == 5 && c.v6);
         CHECK(c.snat.fwd.size() == 3 && c.snat.dmz == IP4(192, 168, 10, 9) && c.fw.count() == 2);
-        CHECK(c.eif && c.shape_bps[WAN] == 1500000 && c.shape_bps[LAN] == 900000000 && c.udp_timeout_s == 30 &&
+        CHECK(c.eif && c.wan[0].shape_bps[WAN] == 1500000 && c.wan[0].shape_bps[LAN] == 900000000 && c.udp_timeout_s == 30 &&
               c.max_sessions == 4096 && !c.ra);
+        CHECK(c.udp_unanswered_timeout_s == 15 && c.udp_dns_timeout_s == 5);
+        Config d, o;  // left out: the defaults; as options
+        const std::string b = file(base);
+        CHECK(parse({"--config", b.c_str()}, d) && d.udp_timeout_s == 120 && d.udp_unanswered_timeout_s == 30 &&
+              d.udp_dns_timeout_s == 10);
+        CHECK(parse({"--config", b.c_str(), "--udp-unanswered-timeout", "120", "--udp-dns-timeout", "60"}, o) &&
+              o.udp_unanswered_timeout_s == 120 && o.udp_dns_timeout_s == 60 && o.udp_timeout_s == 120);
+        CHECK(!parse({"--config", b.c_str(), "--udp-dns-timeout", "10s"}, o) &&
+              !parse({"--config", b.c_str(), "--udp-unanswered-timeout", ""}, o));
     }
     {   // Read in order: an option after the file overrides it, one before it does not; repeated ones add up.
         std::string f = file(base + "udp-timeout 30\nfw out deny udp\n");
@@ -1734,8 +1924,8 @@ static void test_config_file() {
     {   // The example file of the repository stays valid.
         Config c;
         CHECK(parse({"--config", NR_EXAMPLE_CONF}, c));
-        CHECK(c.port[LAN] == 0 && c.port[WAN] == 1 && c.workers == 4 && c.snat.fwd.size() == 3 && c.fw.count() == 3 &&
-              c.shape_bps[WAN] == 90000000);
+        CHECK(c.ports[LAN].id == 0 && c.ports[WAN].id == 1 && c.workers == 4 && c.snat.fwd.size() == 3 && c.fw.count() == 3 &&
+              c.wan[0].shape_bps[WAN] == 90000000);
         std::vector<std::string> out;
         const char* a[] = {"t", "--", "--config", NR_EXAMPLE_CONF};
         CHECK(eal_args_from_config(4, const_cast<char**>(a), out) && out.size() == 6 && out[1] == "0-5");
@@ -1748,7 +1938,7 @@ static void test_vlan_more() {
     {   // Priority: written in every sent frame of that network, ignored on reception.
         Harness h(1, false, 1024, 65535, true, [](Config& c) {
             c.lan[0].tag.vid = 10; c.lan[0].tag.prio = 2;
-            c.wan.tag.vid = 832; c.wan.tag.prio = 6;
+            c.wan[0].tag.vid = 832; c.wan[0].tag.prio = 6;
         });
         h.in(0, tagged(mk_udp(h, LAN, 0x25, A, 5000, R1, 53), 10));
         CHECK(h.out.size() == 1 && h.out[0].port == 1 && pop(h.out[0].m) == (6 << 13 | 832) && src(h.out[0].m) == WAN_IP);
@@ -1769,7 +1959,7 @@ static void test_vlan_more() {
         static uint16_t s_tpid;
         s_tpid = tpid;
         Harness h(1, false, 1024, 65535, true, [](Config& c) {
-            c.wan.tag.vid = 832; c.wan.tag.outer = 100; c.wan.tag.prio = 3;
+            c.wan[0].tag.vid = 832; c.wan[0].tag.outer = 100; c.wan[0].tag.prio = 3;
             c.outer_tpid = s_tpid;
         });
         const uint16_t other = tpid == 0x88a8 ? 0x8100 : 0x88a8;
@@ -2044,7 +2234,7 @@ static void test_vlan_more() {
             CHECK(h.out.size() == 1 && h.out[0].port == 1);
             if (h.out.size() != 1) return;
             uint16_t pp = sport(h.out[0].m);
-            CHECK(h.sh.steer.pub[pp] == owner);
+            CHECK(h.sh.steer.pub[0][pp] == owner);
             h.clear();
             h.in((owner + 2) % 4, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp));
             CHECK(h.out.size() == 1 && h.out[0].port == 0 && on_net(h.out[0].m, 1) && dst(h.out[0].m) == C && dport(h.out[0].m) == sp);
@@ -2123,14 +2313,14 @@ static void test_rule_parsing() {
                             "tcp:65000-65535:192.168.10.25:65001", "tcp:80", "tcp:80:192.168.10.25:80:9"})
         CHECK(!parse_forward(bad, sn, e));
     CHECK(sn.fwd.size() == 4);
-    CHECK(sn.reserved(P_TCP, 8080) && !sn.reserved(P_UDP, 8080) && sn.reserved(P_UDP, 5003) && !sn.reserved(P_UDP, 5004) &&
-          !sn.reserved(P_ICMP, 8080));
-    rte_be32_t host; uint16_t port;
-    CHECK(sn.in(P_UDP, 5002, host, port) == StaticNat::FORWARD && host == B && port == 6002);
-    CHECK(sn.in(P_UDP, 6002, host, port) == StaticNat::NONE);
-    CHECK(sn.out(P_UDP, B, 6003, port) == StaticNat::FORWARD && port == 5003);
-    CHECK(sn.out(P_UDP, B, 6004, port) == StaticNat::NONE && sn.out(P_UDP, A, 6003, port) == StaticNat::NONE &&
-          sn.out(P_TCP, B, 6003, port) == StaticNat::NONE);
+    CHECK(sn.reserved(0, P_TCP, 8080) && !sn.reserved(0, P_UDP, 8080) && sn.reserved(0, P_UDP, 5003) && !sn.reserved(0, P_UDP, 5004) &&
+          !sn.reserved(0, P_ICMP, 8080));
+    rte_be32_t host; uint16_t port; unsigned up = 9;
+    CHECK(sn.in(0, P_UDP, 5002, host, port) == StaticNat::FORWARD && host == B && port == 6002);
+    CHECK(sn.in(0, P_UDP, 6002, host, port) == StaticNat::NONE);
+    CHECK(sn.out(P_UDP, B, 6003, port, up) == StaticNat::FORWARD && port == 5003);
+    CHECK(sn.out(P_UDP, B, 6004, port, up) == StaticNat::NONE && sn.out(P_UDP, A, 6003, port, up) == StaticNat::NONE &&
+          sn.out(P_TCP, B, 6003, port, up) == StaticNat::NONE);
 }
 
 // A forward is a fixed rule, not a session: the worker that gets the inbound
@@ -2142,11 +2332,13 @@ static void test_forward() {
         add_fwd(c, "udp:5000-5003:192.168.10.26:6000");
         add_fwd(c, "both:53:192.168.10.25");
     });
-    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
     // Forwarded ports are out of every pool, for their protocol only.
     size_t tcp = 0, udp = 0, icmp = 0;
     for (auto& x : h.w) { tcp += x->nat.free_ports(P_TCP); udp += x->nat.free_ports(P_UDP); icmp += x->nat.free_ports(P_ICMP); }
     CHECK(tcp == 64512 - 1 && udp == 64512 - 4 && icmp == 64512);
+    for (auto& x : h.w)  // and they do not count in the size of a pool
+        for (Proto p : {P_TCP, P_UDP, P_ICMP}) CHECK(x->nat.pool_ports(p) == x->nat.free_ports(p));
 
     rte_be32_t remotes[] = {R1, R2, IP4(9, 9, 9, 9), IP4(151, 101, 1, 69)};
     unsigned in_q[4] = {}, out_q[4] = {};
@@ -2167,7 +2359,7 @@ static void test_forward() {
             h.clear();
         }
     // One public port: one worker inbound. One inside endpoint: one worker outbound.
-    CHECK(in_q[h.sh.steer.pub[8080]] == 64 && out_q[h.sh.steer.inside(A, RTE_BE16(80))] == 64);
+    CHECK(in_q[h.sh.steer.pub[0][8080]] == 64 && out_q[h.sh.steer.inside(A, RTE_BE16(80))] == 64);
     CHECK(h.sessions() == 0 && h.mappings() == 0);
     // A range keeps its offsets, in both directions.
     for (uint16_t k = 0; k < 4; k++) {
@@ -2237,7 +2429,7 @@ static void test_dmz(bool eif) {
         add_fwd(c, "tcp:2222:192.168.10.25:22");  // to another host: wins over the DMZ host
         add_fwd(c, "tcp:8022:192.168.10.26:22");  // the DMZ host's own port 22, published as 8022
     });
-    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
     // Unsolicited inbound, any port, TCP and UDP; and the answers.
     for (uint16_t port : {443, 80, 51820, 30000}) {
         nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 40000, WAN_IP, port, TCP_SYN));
@@ -2432,7 +2624,7 @@ static void test_firewall6() {
     };
     Harness h(4, false, 1024, 65535, true, rules);
     const In6 BAD = IP6("2001:db8:bad::1");
-    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
     nic_rx6(h, LAN, mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 25, TCP_SYN));
     nic_rx6(h, LAN, mk_udp6(h, LAN, 0x25, A6, 5000, R6b, 53));
     nic_rx(h, LAN, mk_tcp(h, LAN, 0x25, A, 40000, R1, 25, TCP_SYN));
@@ -2648,8 +2840,8 @@ static void test_bursts() {
         Session* s = nat.session(P_UDP, pp, R1, r53, true, h.now);
         CHECK(pp && s);
         MapKey mk{A, ip5000, P_UDP, 0};
-        SesKey sk{R1, r53, pp, P_UDP, {0, 0, 0}};
-        uint16_t gpp = 0;
+        SesKey sk{R1, r53, static_cast<uint16_t>(pp), P_UDP, 0, {0, 0}};
+        PubRef gpp = 0;
         const Session* gs = nullptr;
         nat.guess_out(&mk, 1, &gpp);
         nat.guess_sessions(&sk, 1, &gs);
@@ -2815,7 +3007,7 @@ static rte_mbuf* mk_big(Harness& h, uint8_t smac, rte_be32_t sip, uint16_t sp, r
         put<uint16_t>(l4 + ICMP_CSUM, 0);
         put<uint16_t>(l4 + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(l4, l4len)));
     }
-    m->port = h.sh.cfg.port[LAN];
+    m->port = h.sh.cfg.ports[LAN].id;
     return m;
 }
 static rte_mbuf* mk_big_udp6(Harness& h, uint8_t smac, const In6& sip, uint16_t sp, const In6& dip, uint16_t dp,
@@ -2840,7 +3032,7 @@ static rte_mbuf* mk_big_udp6(Harness& h, uint8_t smac, const In6& sip, uint16_t 
     put<uint16_t>(l4, rte_cpu_to_be_16(sp));
     put<uint16_t>(l4 + 2, rte_cpu_to_be_16(dp));
     put<uint16_t>(l4 + 4, rte_cpu_to_be_16(static_cast<uint16_t>(ip_len - 40)));
-    m->port = h.sh.cfg.port[LAN];
+    m->port = h.sh.cfg.ports[LAN].id;
     return seal6(m);
 }
 
@@ -2854,7 +3046,7 @@ static void test_jumbo() {
         add_fwd(c, "udp:7000:192.168.10.26:7000");
     };
     Harness h(1, false, 1024, 65535, true, setup);
-    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
 
     // "Don't fragment" set: fragmentation needed, with the MTU of the WAN link and the packet as it was sent. No state.
     h.in(0, mk_big(h, 0x25, A, 5000, R1, 53, 3000, true));
@@ -3103,7 +3295,7 @@ static std::vector<rte_mbuf*> cut(Harness& h, Side side, uint8_t smac, const std
         put<uint16_t>(ip + IPH_CSUM, 0);
         put<uint16_t>(ip + IPH_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ip, 20)));
         std::memcpy(ip + 20, d.data() + 20 + off, len);
-        m->port = h.sh.cfg.port[side];
+        m->port = h.sh.cfg.ports[side].id;
         out.push_back(m);
     }
     return out;
@@ -3171,7 +3363,7 @@ static void test_fragments() {
             std::string e;
             must(c.fw.add("out deny udp to any port 9", e), e);
         });
-        const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
 
         // From the LAN: three fragments leave as three fragments, from the public address, and make a valid datagram.
         std::vector<uint8_t> d = datagram(A, 5000, R1, 53, 3000, 100);
@@ -3316,7 +3508,7 @@ static void test_fragments() {
         CHECK(f.size() == 3);
         for (rte_mbuf* m : f) h.in(0, m);
         unsigned pieces = 0;
-        std::vector<uint8_t> r = reassemble(h, h.sh.cfg.port[WAN], 900, 1500, &pieces);
+        std::vector<uint8_t> r = reassemble(h, h.sh.cfg.ports[WAN].id, 900, 1500, &pieces);
         CHECK(pieces == 16 && h.out.size() == 16 && datagram_ok(r) && dsrc(r) == WAN_IP && same_data(r, d));
         CHECK(h.total().frag_fwd == 3 && h.total().frag_out == 3);
     }
@@ -3325,8 +3517,8 @@ static void test_fragments() {
         // worker the NIC picks from the addresses, and only what another worker
         // owns crosses to it. Outbound, then the answers.
         Harness h(4);
-        const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
-        const unsigned lan_q = h.sh.steer.inside(A, 0), wan_q = h.sh.steer.pub[0];
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
+        const unsigned lan_q = h.sh.steer.inside(A, 0), wan_q = h.sh.steer.pub[0][0];
         unsigned crossing = 0, owners = 0;
         std::vector<uint16_t> pub(64);
         for (uint16_t i = 0; i < 64; i++) {
@@ -3339,7 +3531,7 @@ static void test_fragments() {
             CHECK(h.out.size() == 3 && datagram_ok(r) && dsrc(r) == WAN_IP && same_data(r, d));
             pub[i] = dsport(r);
             unsigned owner = h.sh.steer.inside(A, rte_cpu_to_be_16(sp));
-            CHECK(h.sh.steer.pub[pub[i]] == owner && h.w[owner]->nat.mapping(P_UDP, pub[i]));
+            CHECK(h.sh.steer.pub[0][pub[i]] == owner && h.w[owner]->nat.mapping(P_UDP, pub[i]));
             crossing += owner != lan_q ? 3 : 0;
             owners |= 1u << owner;
             h.clear();
@@ -3354,7 +3546,7 @@ static void test_fragments() {
             for (rte_mbuf* m : f) CHECK(nic_rx_frag(h, WAN, m) == wan_q);
             std::vector<uint8_t> r = reassemble(h, LANP, static_cast<uint16_t>(2000 + i));
             CHECK(h.out.size() == 3 && datagram_ok(r) && ddst(r) == A && ddport(r) == 5000 + i && same_data(r, d));
-            crossing += h.sh.steer.pub[pub[i]] != wan_q ? 3 : 0;
+            crossing += h.sh.steer.pub[0][pub[i]] != wan_q ? 3 : 0;
             h.clear();
         }
         CHECK(h.total().handoff == out_handoff + crossing && h.total().rss_mismatch == 0 && h.total().frag == 0);
@@ -3542,13 +3734,13 @@ static void test_telemetry() {
         h.w[0]->st.rx = 100; h.w[1]->st.rx = 250; h.w[1]->st.tx = 240;
         h.w[1]->st.filtered = 9; h.w[0]->st.rss_mismatch = 2;
         h.w[0]->st.handoff = 12; h.w[0]->st.handoff_wan = 5; h.w[1]->st.hairpin = 4;
-        h.sh.cfg.shape_bps[WAN] = 50000000;
+        h.sh.cfg.wan[0].shape_bps[WAN] = 50000000;
         Shaper up(50000000, 24);
         up.sent_pkts = 77; up.sent_bytes = 7700; up.q.drops_codel = 3;
         MetricsInput in;
         in.cfg = &h.sh.cfg;
         for (auto& w : h.w) in.workers.push_back(w.get());
-        in.shaper[WAN] = &up;
+        in.shaper[0][WAN] = &up;
         in.port[LAN].valid = true; in.port[LAN].link_up = true; in.port[LAN].speed_mbps = 10000;
         in.port[LAN].st.ipackets = 350; in.port[LAN].st.ibytes = 35000; in.port[LAN].st.imissed = 1;
         in.port[WAN].valid = false;  // statistics that could not be read: the port is left out
@@ -3580,21 +3772,32 @@ static void test_telemetry() {
         CHECK(has("natrouter.nat.sessions.limit", "", "4096"));
         CHECK(has("natrouter.nat.sessions", attr("worker", "0"), "0"));
         CHECK(has("natrouter.ipv6.sessions", attr("worker", "1"), "0"));
+        // The pools of public ports: per worker and protocol, on the one uplink. Nothing is mapped yet.
+        size_t pool = 0;
+        for (unsigned w = 0; w < 2; w++) {
+            const std::string n = std::to_string(h.w[w]->nat.pool_ports(P_UDP));
+            pool += h.w[w]->nat.pool_ports(P_UDP);
+            for (const char* p : {"tcp", "udp", "icmp"}) {
+                const std::string a = attr("worker", w ? "1" : "0") + "," + attr("protocol", p) + "," + attr("uplink", "wan");
+                CHECK(has("natrouter.nat.ports.free", a, n) && has("natrouter.nat.ports.limit", a, n));
+            }
+        }
+        CHECK(pool == 64512);
         CHECK(has("natrouter.port.packets", attr("port", "lan") + "," + attr("direction", "receive"), "350"));
         CHECK(has("natrouter.port.io", attr("port", "lan") + "," + attr("direction", "receive"), "35000"));
         CHECK(has("natrouter.port.errors", attr("port", "lan") + "," + attr("kind", "rx_missed"), "1"));
         CHECK(has("natrouter.port.link.up", attr("port", "lan"), "1"));
         CHECK(has("natrouter.port.link.speed", attr("port", "lan"), "10000000000"));
         CHECK(j.find(attr("port", "wan") + "," + attr("direction", "receive")) == std::string::npos);
-        CHECK(has("natrouter.shaper.packets", attr("direction", "up"), "77"));
-        CHECK(has("natrouter.shaper.io", attr("direction", "up"), "7700"));
-        CHECK(has("natrouter.shaper.dropped", attr("direction", "up") + "," + attr("reason", "codel"), "3"));
-        CHECK(has("natrouter.shaper.rate", attr("direction", "up"), "50000000"));
+        CHECK(has("natrouter.shaper.packets", attr("direction", "up") + "," + attr("uplink", "wan"), "77"));
+        CHECK(has("natrouter.shaper.io", attr("direction", "up") + "," + attr("uplink", "wan"), "7700"));
+        CHECK(has("natrouter.shaper.dropped", attr("direction", "up") + "," + attr("uplink", "wan") + "," + attr("reason", "codel"), "3"));
+        CHECK(has("natrouter.shaper.rate", attr("direction", "up") + "," + attr("uplink", "wan"), "50000000"));
         CHECK(j.find(attr("direction", "down")) == std::string::npos);  // no download shaper
         CHECK(has("natrouter.mbufs.in_use", "", "64") && has("natrouter.mbufs.limit", "", "16383"));
         // Without IPv6 and without a shaper their metrics are not sent at all.
         h.sh.cfg.v6 = false;
-        in.shaper[WAN] = nullptr;
+        in.shaper[0][WAN] = nullptr;
         j = otlp_metrics_json(in);
         CHECK(json_ok(j) && j.find("natrouter.ipv6.sessions") == std::string::npos && j.find("natrouter.shaper") == std::string::npos);
     }
@@ -3765,7 +3968,7 @@ static std::vector<uint8_t> pm_answer(Harness& h, rte_be32_t host, uint16_t sp, 
     if (h.out.size() == 1) {
         rte_mbuf* o = h.out[0].m;
         unsigned ulen = rte_be_to_cpu_16(ld16(l4h(o) + 4));
-        CHECK(h.out[0].port == h.sh.cfg.port[LAN] && etype(o) == RTE_ETHER_TYPE_IPV4 && same_mac(edst(o), MAC(mac)));
+        CHECK(h.out[0].port == h.sh.cfg.ports[LAN].id && etype(o) == RTE_ETHER_TYPE_IPV4 && same_mac(edst(o), MAC(mac)));
         CHECK(src(o) == LAN_IP && dst(o) == host && sport(o) == 5351 && dport(o) == sp && csums_ok(o));
         CHECK(rte_pktmbuf_pkt_len(o) == RTE_MAX(14 + 20 + ulen, 60u) && o->nb_segs == 1);
         CHECK(rte_be_to_cpu_16(ld16(iph(o) + IPH_TOTLEN)) == 20 + ulen && ulen >= 8);
@@ -3789,7 +3992,7 @@ static void test_portmap() {
         CHECK(h.out.empty() && h.total().not_for_us == 1 && h.mappings() == 0);
     }
     Harness h(4, false, 1024, 65535, true, portmap_lan);
-    const uint16_t LANP = h.sh.cfg.port[LAN], WANP = h.sh.cfg.port[WAN];
+    const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
     auto ask = [&h](uint16_t sp, const std::vector<uint8_t>& q) {
         nic_rx(h, LAN, mk_pm(h, 0x25, A, sp, q));
         return pm_answer(h, A, sp, 0x25);
@@ -3804,12 +4007,12 @@ static void test_portmap() {
     // the inside endpoint: a suggested port of another worker is not given.
     const unsigned own = h.sh.steer.inside(A, RTE_BE16(6881));
     uint16_t foreign = 6881;
-    while (h.sh.steer.pub[foreign] == own) foreign++;
+    while (h.sh.steer.pub[0][foreign] == own) foreign++;
     r = ask(4000, pmp_map(1, 6881, foreign, 3600));
     CHECK(r.size() == 16 && r[0] == 0 && r[1] == 129 && r16(r, 2) == 0 && r16(r, 8) == 6881 && r32(r, 12) == 3600);
     if (r.size() != 16) return;
     const uint16_t E = r16(r, 10);
-    CHECK(E >= 1024 && E != foreign && h.sh.steer.pub[E] == own);
+    CHECK(E >= 1024 && E != foreign && h.sh.steer.pub[0][E] == own);
     CHECK(h.mappings() == 1 && h.sessions() == 0 && h.w[own]->nat.pins_in_use() == 1 && pins(h) == 1);
     // The request is the only thing that crossed, when the NIC put it on another queue than the owner's.
     CHECK(h.total().handoff == (h.sh.steer.inside(A, RTE_BE16(4000)) != own));
@@ -3900,11 +4103,11 @@ static void test_portmap() {
     // A suggested port is given when the owner of the endpoint owns it and it is free.
     const unsigned own2 = h.sh.steer.inside(A, RTE_BE16(7100));
     uint16_t S = 20000;
-    while (h.sh.steer.pub[S] != own2) S++;
+    while (h.sh.steer.pub[0][S] != own2) S++;
     r = ask(4005, pmp_map(1, 7100, S, 600));
     CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) == S);
     r = ask(4005, pmp_map(1, port_of(h, A, own2, 7101), S, 600));  // taken now
-    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) != S && r16(r, 10) != 0 && h.sh.steer.pub[r16(r, 10)] == own2);
+    CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 10) != S && r16(r, 10) != 0 && h.sh.steer.pub[0][r16(r, 10)] == own2);
 
     // The time asked is kept between two minutes and a day.
     r = ask(4006, pmp_map(1, 7200, 0, 5));
@@ -4040,7 +4243,7 @@ static void test_portmap() {
         const uint16_t P = r16(r, 42);
         CHECK(std::all_of(r.begin() + 12, r.begin() + 24, [](uint8_t b) { return b == 0; }));
         CHECK(std::memcmp(r.data() + 24, q.data() + 24, 12) == 0 && r[36] == IPPROTO_UDP && r16(r, 40) == 6900);
-        CHECK(P >= 1024 && g.sh.steer.pub[P] == g.sh.steer.inside(A, RTE_BE16(6900)));
+        CHECK(P >= 1024 && g.sh.steer.pub[0][P] == g.sh.steer.inside(A, RTE_BE16(6900)));
         CHECK(std::memcmp(r.data() + 44, wan_mapped, 16) == 0 && pins(g) == 1);
         nic_rx(g, WAN, mk_udp(g, WAN, 0x99, R1, 5000, WAN_IP, P));
         CHECK(g.out.size() == 1);
@@ -4119,7 +4322,7 @@ static void test_portmap() {
             for (size_t i = 0; i < g.out.size(); i++) {
                 rte_mbuf* o = g.out[i].m;
                 const uint8_t* pl = l4h(o) + 8;
-                CHECK(g.out[i].port == g.sh.cfg.port[LAN] && same_mac(edst(o), rte_ether_addr{{1, 0, 0x5e, 0, 0, 1}}));
+                CHECK(g.out[i].port == g.sh.cfg.ports[LAN].id && same_mac(edst(o), rte_ether_addr{{1, 0, 0x5e, 0, 0, 1}}));
                 CHECK(src(o) == LAN_IP && dst(o) == IP4(224, 0, 0, 1) && sport(o) == 5351 && dport(o) == 5350 && csums_ok(o));
                 CHECK(iph(o)[IPH_TTL] == 1 && rte_pktmbuf_pkt_len(o) >= 60);
                 const unsigned n = rte_be_to_cpu_16(ld16(l4h(o) + 4)) - 8u;
@@ -4176,6 +4379,1050 @@ static void test_portmap() {
     }
 }
 
+// ---- several uplinks, networks on any port -------------------------------------
+
+static const rte_be32_t WAN2_IP = IP4(198, 51, 100, 2), GW2 = IP4(198, 51, 100, 1);
+
+// A configuration from settings, as the router reads them.
+static bool conf(Config& c, std::vector<const char*> a) {
+    a.insert(a.begin(), "t");
+    Config n;
+    if (!parse_args(static_cast<int>(a.size()), const_cast<char**>(a.data()), n)) return false;
+    c = n;
+    return true;
+}
+// One LAN, two uplinks on a port each: "fibre" has the addresses of the one
+// uplink of the other tests, "lte" is the second. Then whatever a test adds.
+static std::vector<const char*> dual_args(std::initializer_list<const char*> more = {}) {
+    std::vector<const char*> a{"--lan-ip", "192.168.10.1/24", "--max-sessions", "4096",
+                               "--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1",
+                               "--uplink", "lte port=2 ip=198.51.100.2/24 gw=198.51.100.1"};
+    a.insert(a.end(), more);
+    return a;
+}
+static void dual(Config& c) { must(conf(c, dual_args()), "dual"); }
+static void dual_move(Config& c) { must(conf(c, dual_args({"--failback", "move"})), "dual_move"); }
+
+static rte_ether_addr esrc(rte_mbuf* m) { return rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr; }
+// Turns a frame built for the WAN side into one that arrives by uplink u: on
+// its port, to the router's MAC address there, with its tag.
+static rte_mbuf* by(Harness& h, unsigned u, rte_mbuf* m) {
+    const Uplink& up = h.sh.cfg.wan[u];
+    m->port = up.dev;
+    rte_pktmbuf_mtod(m, rte_ether_hdr*)->dst_addr = h.sh.mac[up.port];
+    if (up.tag.vid) { m = tagged(m, up.tag.vid); m->port = up.dev; }
+    return m;
+}
+// The same for a frame built for the LAN side and LAN network i.
+static rte_mbuf* on_net(Harness& h, unsigned i, rte_mbuf* m) {
+    const Net& n = h.sh.cfg.lan[i];
+    m->port = n.dev;
+    rte_pktmbuf_mtod(m, rte_ether_hdr*)->dst_addr = h.sh.mac[n.port];
+    if (n.tag.vid) { m = tagged(m, n.tag.vid); m->port = n.dev; }
+    return m;
+}
+// The simulated NIC of nic_rx for a frame that arrives by uplink u.
+static unsigned nic_by(Harness& h, unsigned u, rte_mbuf* m) {
+    uint8_t* ip = iph(m);
+    uint8_t t[12];
+    std::memcpy(t, ip + IPH_SRC, 8);
+    bool ports = ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP;
+    if (ports) std::memcpy(t + 8, l4h(m), 4);
+    uint32_t hash = toeplitz(h.sh.steer.key[WAN], 52, t, ports ? 12 : 8);
+    m = by(h, u, m);
+    m->hash.rss = hash;
+    m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+    unsigned q = h.sh.steer.queue_of(WAN, hash);
+    h.in(q, m);
+    return q;
+}
+// Did this sent frame leave by uplink u: on its port, from the router's MAC
+// address there to the gateway's, with the public address of that uplink?
+static bool left_by(Harness& h, const Out& o, unsigned u) {
+    const Uplink& up = h.sh.cfg.wan[u];
+    return o.port == up.dev && same_mac(esrc(o.m), h.sh.mac[up.port]) && same_mac(edst(o.m), Harness::gw_mac(u)) &&
+           src(o.m) == up.nat_ip && csums_ok(o.m);
+}
+// A LAN host of 192.168.10.0/24 that the configuration puts on uplink u
+// while the uplinks of `alive` are; the harness is told its MAC address
+// (the last byte of its address).
+static rte_be32_t host_on(Harness& h, unsigned u, uint32_t alive = 3, unsigned from = 30) {
+    for (unsigned x = from; x < 255; x++)
+        if (h.sh.cfg.pick(IP4(192, 168, 10, x), alive) == static_cast<int>(u)) {
+            h.sh.neigh.learn(LAN, IP4(192, 168, 10, x), MAC(static_cast<uint8_t>(x)), h.now, true);
+            return IP4(192, 168, 10, x);
+        }
+    CHECK(false);
+    return 0;
+}
+static uint8_t last(rte_be32_t a) { return static_cast<uint8_t>(rte_be_to_cpu_32(a)); }
+static unsigned on_uplink(Harness& h, unsigned u) { unsigned n = 0; for (auto& x : h.w) n += x->nat.mappings_on(u); return n; }
+
+static void test_uplink_config() {
+    auto parse = [](std::vector<const char*> a, Config& c) {
+        a.insert(a.begin(), "t");
+        return parse_args(static_cast<int>(a.size()), const_cast<char**>(a.data()), c);
+    };
+    {   // Everything an uplink can be given, networks on four ports, forwards and the DMZ host on a named uplink.
+        Config c;
+        CHECK(parse({"--lan-ip", "192.168.10.1/24", "--lan-port", "2",
+                     "--uplink", "fibre port=0 ip=203.0.113.2/24 gw=203.0.113.1 priority=1 weight=3 probe=9.9.9.9 up=100 down=900",
+                     "--uplink", "lte port=3 ip=198.51.100.2/24 gw=198.51.100.1 nat=198.51.100.7 vlan=832:6 priority=2",
+                     "--uplink", "lte weight=5",  // a second line changes the uplink of that name
+                     "--lan-net", "untagged=192.168.20.1/24 port=1", "--lan-net", "30=192.168.30.1/24",
+                     "--lan-net", "30=192.168.40.1/24 port=1",
+                     "--uplink-rule", "192.168.10.25 lte only", "--uplink-rule", "192.168.20.0/24 fibre",
+                     "--failback", "move", "--forward", "tcp:8080:192.168.10.5:80@lte", "--forward", "udp:5000:192.168.10.6",
+                     "--dmz-host", "192.168.20.9@lte"}, c));
+        CHECK(c.nwan == 2 && c.wan[0].name == "fibre" && c.wan[1].name == "lte" && c.failback_move);
+        CHECK(c.wan[0].dev == 0 && c.wan[0].ip == WAN_IP && c.wan[0].gw == GW && c.wan[0].nat_ip == WAN_IP &&
+              c.wan[0].priority == 1 && c.wan[0].weight == 3 && c.wan[0].probe == IP4(9, 9, 9, 9) &&
+              c.wan[0].shape_bps[WAN] == 100000000 && c.wan[0].shape_bps[LAN] == 900000000);
+        CHECK(c.wan[1].dev == 3 && c.wan[1].ip == WAN2_IP && c.wan[1].gw == GW2 && c.wan[1].nat_ip == IP4(198, 51, 100, 7) &&
+              c.wan[1].tag.vid == 832 && c.wan[1].tag.prio == 6 && c.wan[1].priority == 2 && c.wan[1].weight == 5 &&
+              c.wan[1].probe == 0 && !c.shaped(WAN) == false && c.wan[1].shape_bps[WAN] == 0);
+        // The ports: the LAN port, the port of the first uplink, then the others; each on one side.
+        CHECK(c.nports == 4 && c.ports[0].id == 2 && c.ports[0].side == LAN && c.ports[1].id == 0 && c.ports[1].side == WAN &&
+              c.ports[2].id == 1 && c.ports[2].side == LAN && c.ports[3].id == 3 && c.ports[3].side == WAN);
+        CHECK(c.side_of(2) == LAN && c.side_of(1) == LAN && c.side_of(0) == WAN && c.side_of(3) == WAN);
+        CHECK(c.nlan == 4 && c.lan[0].port == 0 && c.lan[1].dev == 1 && c.lan[1].port == 2 && c.lan[1].tag.vid == 0 &&
+              c.lan[2].dev == 2 && c.lan[2].port == 0 && c.lan[2].tag.vid == 30 && c.lan[3].dev == 1 && c.lan[3].tag.vid == 30 &&
+              c.wan[0].port == 1 && c.wan[1].port == 3);
+        CHECK(c.up_rules.size() == 2 && c.up_rules[0].src.ip == A && c.up_rules[0].up == 1 && c.up_rules[0].only &&
+              c.up_rules[1].src.ip == IP4(192, 168, 20, 0) && c.up_rules[1].src.mask == IP4(255, 255, 255, 0) &&
+              c.up_rules[1].up == 0 && !c.up_rules[1].only);
+        CHECK(c.snat.fwd.size() == 2 && c.snat.fwd[0].up == 1 && c.snat.fwd[1].up == 0 && c.snat.dmz == IP4(192, 168, 20, 9) &&
+              c.snat.dmz_up == 1);
+        // The same public port is free on the uplink that has no forward for it.
+        CHECK(c.snat.reserved(1, P_TCP, 8080) && !c.snat.reserved(0, P_TCP, 8080) && c.snat.reserved(0, P_UDP, 5000) &&
+              !c.snat.reserved(1, P_UDP, 5000));
+    }
+    {   // The settings of a router with one uplink describe an uplink named "wan"; more can be added to it.
+        Config c;
+        CHECK(parse({"--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1"}, c));
+        CHECK(c.nwan == 1 && c.wan[0].name == "wan" && c.wan[0].dev == 1 && c.nports == 2 && c.ports[1].id == 1 &&
+              c.ports[1].side == WAN && c.up_rules.empty() && !c.failback_move);
+        for (unsigned x = 2; x < 255; x++) CHECK(c.pick(IP4(192, 168, 10, x), 1) == 0 && c.pick(IP4(192, 168, 10, x), 0) == 0);
+        Config d;
+        CHECK(parse({"--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--shape-up", "50",
+                     "--uplink", "lte port=2 ip=198.51.100.2/24 gw=198.51.100.1", "--forward", "tcp:80:192.168.10.5@wan",
+                     "--forward", "tcp:81:192.168.10.5@lte"}, d));
+        CHECK(d.nwan == 2 && d.wan[0].name == "wan" && d.wan[0].shape_bps[WAN] == 50000000 && d.wan[1].name == "lte" &&
+              d.wan[1].shape_bps[WAN] == 0 && d.nports == 3 && d.snat.fwd[0].up == 0 && d.snat.fwd[1].up == 1);
+        // Two uplinks on one port, each in its VLAN; and two that have the same subnet and gateway on two ports.
+        Config e;
+        CHECK(parse({"--lan-ip", "192.168.10.1/24", "--uplink", "a port=1 vlan=100 ip=192.168.1.2/24 gw=192.168.1.1",
+                     "--uplink", "b port=1 vlan=200 ip=192.168.1.3/24 gw=192.168.1.1",
+                     "--uplink", "c port=2 ip=192.168.1.2/24 gw=192.168.1.1"}, e));
+        CHECK(e.nwan == 3 && e.nports == 3 && e.wan[1].port == 1 && e.wan[2].port == 2);
+    }
+    {   // In a file the same settings are lines.
+        char path[] = "/tmp/nr-conf-XXXXXX";
+        int fd = mkstemp(path);
+        const std::string text = "lan-ip 192.168.10.1/24\n"
+                                 "uplink fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1   # the good one\n"
+                                 "uplink lte   port=2 ip=198.51.100.2/24 gw=198.51.100.1 priority=2\n"
+                                 "uplink-rule 192.168.10.64/26 lte only\n"
+                                 "failback keep\n"
+                                 "lan-net untagged=192.168.20.1/24 port=3\n";
+        CHECK(fd >= 0 && write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()));
+        if (fd >= 0) close(fd);
+        Config c;
+        CHECK(parse({"--config", path}, c) && c.nwan == 2 && c.wan[1].priority == 2 && c.up_rules.size() == 1 &&
+              c.up_rules[0].only && c.up_rules[0].src.ip == IP4(192, 168, 10, 64) && !c.failback_move && c.nlan == 2 &&
+              c.lan[1].dev == 3 && c.nports == 4);
+        unlink(path);
+    }
+    // What is refused, each time with the reason.
+    const std::vector<std::vector<const char*>> bad = {
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24"},                                // no gateway
+        {"--uplink", "fibre ip=203.0.113.2/24 gw=203.0.113.1"},                         // no port
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.114.1"},                  // gateway outside the subnet
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 speed=fast"},       // unknown key
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 priority=0"},
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 priority=256"},
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 weight=0"},
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 weight=1001"},
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 probe=0.0.0.0"},
+        {"--uplink", "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 probe"},
+        {"--uplink", "2nd port=1 ip=203.0.113.2/24 gw=203.0.113.1"},                    // a name starts with a letter
+        {"--uplink", "a-name-that-is-too-long port=1 ip=203.0.113.2/24 gw=203.0.113.1"},
+        {"--uplink", ""},
+        // Two uplinks on the same link.
+        {"--uplink", "a port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink", "b port=1 ip=198.51.100.2/24 gw=198.51.100.1"},
+        {"--uplink", "a port=1 vlan=7 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink", "b port=1 vlan=7 ip=198.51.100.2/24 gw=198.51.100.1"},
+        // A port carries LAN networks or uplinks, never both.
+        {"--uplink", "a port=0 vlan=7 ip=203.0.113.2/24 gw=203.0.113.1"},
+        {"--uplink", "a port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--lan-net", "20=192.168.20.1/24 port=1"},
+        // More uplinks than there is room for.
+        {"--uplink", "a port=1 ip=10.1.0.2/24 gw=10.1.0.1", "--uplink", "b port=2 ip=10.2.0.2/24 gw=10.2.0.1",
+         "--uplink", "c port=3 ip=10.3.0.2/24 gw=10.3.0.1", "--uplink", "d port=4 ip=10.4.0.2/24 gw=10.4.0.1",
+         "--uplink", "e port=5 ip=10.5.0.2/24 gw=10.5.0.1"},
+        // Rules, forwards and the DMZ host name an uplink that was defined above them, and LAN hosts.
+        {"--uplink-rule", "192.168.10.25 lte", "--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink-rule", "192.168.10.25 dsl"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink-rule", "192.168.10.25"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink-rule", "192.168.10.25 lte always"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink-rule", "192.168.10.0/33 lte"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--uplink-rule", "10.9.0.0/16 lte"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--forward", "tcp:80:192.168.10.5@dsl"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--dmz-host", "192.168.10.5@dsl"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--failback", "sometimes"},
+        // A LAN network on the subnet of an uplink; a network line with something else than a port behind it.
+        {"--uplink", "lte port=1 ip=192.168.10.2/24 gw=192.168.10.254"},
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--lan-net", "20=192.168.20.1/24 dev=3"},
+        // Two untagged LAN networks on one port.
+        {"--uplink", "lte port=1 ip=203.0.113.2/24 gw=203.0.113.1", "--lan-net", "untagged=192.168.20.1/24"},
+        // IPv6 leaves by one uplink.
+        {"--lan-ip6", "fd00:10::1/64", "--uplink", "a port=1 ip=203.0.113.2/24 gw=203.0.113.1 gw6=fe80::1",
+         "--uplink", "b port=2 ip=198.51.100.2/24 gw=198.51.100.1 gw6=fe80::2"},
+        {"--lan-ip6", "fd00:10::1/64", "--uplink", "a port=1 ip=203.0.113.2/24 gw=203.0.113.1"},
+    };
+    for (const auto& b : bad) {
+        std::vector<const char*> a{"--lan-ip", "192.168.10.1/24"};
+        a.insert(a.end(), b.begin(), b.end());
+        Config c;
+        CHECK(!parse(a, c));
+    }
+
+    // Which uplink a host gets. Equal uplinks share the hosts; each host always has the same one.
+    auto count = [](const Config& c, uint32_t alive, unsigned n[MAX_WAN], int* none = nullptr) {
+        for (unsigned u = 0; u < MAX_WAN; u++) n[u] = 0;
+        for (unsigned x = 0; x < 1024; x++) {
+            int u = c.pick(IP4(192, 168, 8 + x / 256, x % 256), alive);
+            CHECK(u == c.pick(IP4(192, 168, 8 + x / 256, x % 256), alive));
+            if (u >= 0) n[u]++;
+            else if (none) ++*none;
+        }
+    };
+    unsigned n[MAX_WAN];
+    {
+        Config c;
+        CHECK(conf(c, {"--lan-ip", "192.168.8.1/22", "--uplink", "a port=1 ip=10.1.0.2/24 gw=10.1.0.1",
+                       "--uplink", "b port=2 ip=10.2.0.2/24 gw=10.2.0.1", "--uplink", "c port=3 ip=10.3.0.2/24 gw=10.3.0.1"}));
+        count(c, 7, n);
+        CHECK(n[0] + n[1] + n[2] == 1024 && n[0] > 260 && n[1] > 260 && n[2] > 260);
+        // An uplink dies: its hosts are shared out between the others, and nobody else moves.
+        unsigned moved = 0;
+        for (unsigned x = 0; x < 1024; x++) {
+            rte_be32_t ip = IP4(192, 168, 8 + x / 256, x % 256);
+            int before = c.pick(ip, 7), after = c.pick(ip, 5);
+            CHECK(after == 0 || after == 2);
+            if (before != 1) CHECK(after == before);
+            else moved++;
+        }
+        CHECK(moved == n[1]);
+        count(c, 5, n);
+        CHECK(n[1] == 0 && n[0] > 420 && n[2] > 420);
+        count(c, 4, n);
+        CHECK(n[2] == 1024);
+        // With no uplink alive the choice is the one of a router whose uplinks all are: nothing is cut off by the verdict.
+        for (unsigned x = 0; x < 1024; x++)
+            CHECK(c.pick(IP4(192, 168, 8 + x / 256, x % 256), 0) == c.pick(IP4(192, 168, 8 + x / 256, x % 256), 7));
+    }
+    {   // Weights: three quarters of the hosts on the uplink that weighs three times the other.
+        Config c;
+        CHECK(conf(c, {"--lan-ip", "192.168.8.1/22", "--uplink", "a port=1 ip=10.1.0.2/24 gw=10.1.0.1 weight=3",
+                       "--uplink", "b port=2 ip=10.2.0.2/24 gw=10.2.0.1"}));
+        count(c, 3, n);
+        CHECK(n[0] + n[1] == 1024 && n[0] > 700 && n[0] < 840);
+    }
+    {   // Priorities: the uplinks of the best priority that are alive carry everything, by their weights.
+        Config c;
+        CHECK(conf(c, {"--lan-ip", "192.168.8.1/22", "--uplink", "a port=1 ip=10.1.0.2/24 gw=10.1.0.1 priority=1",
+                       "--uplink", "b port=2 ip=10.2.0.2/24 gw=10.2.0.1 priority=1", "--uplink", "c port=3 ip=10.3.0.2/24 gw=10.3.0.1 priority=2",
+                       "--uplink", "d port=4 ip=10.4.0.2/24 gw=10.4.0.1 priority=3"}));
+        count(c, 15, n);
+        CHECK(n[0] > 420 && n[1] > 420 && n[2] == 0 && n[3] == 0);
+        count(c, 14, n);
+        CHECK(n[1] == 1024);
+        count(c, 12, n);
+        CHECK(n[2] == 1024);
+        count(c, 8, n);
+        CHECK(n[3] == 1024);
+        count(c, 9, n);  // the backup of last resort and one of the best: the best
+        CHECK(n[0] == 1024);
+    }
+    {   // Rules come first. A host tied to an uplink follows the others when that uplink is dead, unless the rule says "only".
+        Config c;
+        CHECK(conf(c, {"--lan-ip", "192.168.8.1/22", "--uplink", "a port=1 ip=10.1.0.2/24 gw=10.1.0.1",
+                       "--uplink", "b port=2 ip=10.2.0.2/24 gw=10.2.0.1 priority=2",
+                       "--uplink-rule", "192.168.9.7 a only", "--uplink-rule", "192.168.9.0/24 b", "--uplink-rule", "192.168.10.0/24 b only"}));
+        int none = 0;
+        count(c, 3, n, &none);
+        CHECK(n[1] == 255 + 256 && n[0] == 1024 - 255 - 256 && none == 0 && c.pick(IP4(192, 168, 9, 7), 3) == 0 &&
+              c.pick(IP4(192, 168, 9, 8), 3) == 1 && c.pick(IP4(192, 168, 10, 8), 3) == 1 && c.pick(IP4(192, 168, 8, 8), 3) == 0);
+        count(c, 1, n, &none);  // b is dead: 192.168.9.0/24 goes with the others, 192.168.10.0/24 has no uplink
+        CHECK(n[0] == 1024 - 256 && n[1] == 0 && none == 256 && c.pick(IP4(192, 168, 10, 8), 1) == NO_UPLINK);
+        none = 0;
+        count(c, 2, n, &none);  // a is dead: only its one tied host is cut off
+        CHECK(n[1] == 1023 && none == 1 && c.pick(IP4(192, 168, 9, 7), 2) == NO_UPLINK);
+        none = 0;
+        count(c, 0, n, &none);  // nothing alive: as with everything alive, rules included
+        CHECK(none == 0 && n[1] == 255 + 256 && n[0] == 1024 - 255 - 256 && c.pick(IP4(192, 168, 9, 7), 0) == 0);
+    }
+}
+
+static rte_arp_hdr* arph(rte_mbuf* m) { return reinterpret_cast<rte_arp_hdr*>(rte_pktmbuf_mtod(m, rte_ether_hdr*) + 1); }
+// The gateway of uplink u answers the router's ARP request.
+static rte_mbuf* gw_arp(Harness& h, unsigned u) {
+    const Uplink& up = h.sh.cfg.wan[u];
+    rte_mbuf* m = mk_arp(up.gw, up.ip, static_cast<uint8_t>(0x99 - u));
+    arph(m)->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
+    arph(m)->arp_data.arp_tha = h.sh.mac[up.port];
+    return by(h, u, m);
+}
+// The answer to the router's echo request number `seq` on uplink u (not yet on a port).
+static rte_mbuf* probe_reply(Harness& h, unsigned u, uint16_t seq) {
+    const Uplink& up = h.sh.cfg.wan[u];
+    rte_mbuf* m = mk_echo(h, WAN, static_cast<uint8_t>(0x99 - u), up.probe, up.ip, 0, PROBE_ID);
+    put<uint16_t>(l4h(m) + 6, rte_cpu_to_be_16(seq));
+    put<uint16_t>(l4h(m) + ICMP_CSUM, 0);
+    put<uint16_t>(l4h(m) + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(l4h(m), 40)));
+    return m;
+}
+// The simulated NIC for a frame of LAN network i.
+static unsigned nic_on_net(Harness& h, unsigned i, rte_mbuf* m) {
+    uint8_t t[12];
+    std::memcpy(t, iph(m) + IPH_SRC, 8);
+    std::memcpy(t + 8, l4h(m), 4);
+    uint32_t hash = toeplitz(h.sh.steer.key[LAN], 52, t, 12);
+    m = on_net(h, i, m);
+    m->hash.rss = hash;
+    m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+    unsigned q = h.sh.steer.queue_of(LAN, hash);
+    h.in(q, m);
+    return q;
+}
+
+static void test_dual_wan() {
+    {   // Two uplinks, four workers and the simulated NIC: every packet of both
+        // directions arrives on the worker that owns it, whichever uplink it uses.
+        Harness h(4, false, 1024, 65535, true, dual);
+        const Config& c = h.sh.cfg;
+        CHECK(c.nwan == 2 && c.nports == 3);
+        unsigned hosts[2] = {}, used[4] = {};
+        for (unsigned x = 20; x < 80; x++) {
+            const rte_be32_t ip = IP4(192, 168, 10, x);
+            const uint8_t mac = static_cast<uint8_t>(x);
+            h.sh.neigh.learn(LAN, ip, MAC(mac), h.now, true);
+            const unsigned u = static_cast<unsigned>(c.pick(ip, 3));
+            hosts[u]++;
+            for (uint16_t sp = 40000; sp < 40004; sp++) {
+                const bool tcp = sp & 1;
+                uint16_t pp = 0;
+                for (rte_be32_t r : {R1, R2}) {
+                    unsigned q = nic_rx(h, LAN, tcp ? mk_tcp(h, LAN, mac, ip, sp, r, 443, TCP_SYN) : mk_udp(h, LAN, mac, ip, sp, r, 443));
+                    CHECK(h.out.size() == 1);
+                    if (h.out.size() != 1) return;
+                    // All the flows of a host leave by its uplink, from one public port per inside port.
+                    CHECK(left_by(h, h.out[0], u) && dst(h.out[0].m) == r);
+                    if (!pp) pp = sport(h.out[0].m);
+                    CHECK(sport(h.out[0].m) == pp && h.sh.steer.pub[u][pp] == q);
+                    used[q]++;
+                    h.clear();
+                    // The answer comes by that uplink, to its address, and the NIC gives it to the same worker.
+                    rte_mbuf* in = tcp ? mk_tcp(h, WAN, 0x99, r, 443, c.wan[u].nat_ip, pp, TCP_SYN | TCP_ACK)
+                                       : mk_udp(h, WAN, 0x99, r, 443, c.wan[u].nat_ip, pp);
+                    CHECK(nic_by(h, u, in) == q);
+                    CHECK(h.out.size() == 1 && h.out[0].port == c.lan[0].dev && dst(h.out[0].m) == ip && dport(h.out[0].m) == sp &&
+                          same_mac(edst(h.out[0].m), MAC(mac)) && csums_ok(h.out[0].m));
+                    h.clear();
+                }
+                // The same answer by the other uplink is for an address the router does not have there.
+                const uint64_t nfu = h.total().not_for_us;
+                nic_by(h, 1 - u, mk_udp(h, WAN, 0x99, R1, 443, c.wan[u].nat_ip, pp));
+                CHECK(h.out.empty() && h.total().not_for_us == nfu + 1);
+            }
+        }
+        CHECK(h.total().handoff == 0 && mismatches(h) == 0 && h.total().failover == 0 && h.total().no_uplink == 0);
+        CHECK(hosts[0] >= 15 && hosts[1] >= 15);
+        for (unsigned q = 0; q < 4; q++) CHECK(used[q] > 50);  // 480 flows over 4 workers
+        CHECK(on_uplink(h, 0) == hosts[0] * 4 && on_uplink(h, 1) == hosts[1] * 4 && h.mappings() == 240);
+        // ICMP: the echo leaves by the uplink of the host, and its answer by that uplink finds the host.
+        for (unsigned u : {0u, 1u}) {
+            const rte_be32_t H = host_on(h, u);
+            nic_rx(h, LAN, mk_echo(h, LAN, last(H), H, R1, 8, 77));
+            CHECK(h.out.size() == 1 && left_by(h, h.out[0], u));
+            if (h.out.size() != 1) return;
+            const uint16_t id = rte_be_to_cpu_16(ld16(l4h(h.out[0].m) + ICMP_ID));
+            h.clear();
+            nic_by(h, u, mk_echo(h, WAN, 0x99, R1, c.wan[u].nat_ip, 0, id));
+            CHECK(h.out.size() == 1 && dst(h.out[0].m) == H && ld16(l4h(h.out[0].m) + ICMP_ID) == RTE_BE16(77) && csums_ok(h.out[0].m));
+            h.clear();
+            // An ICMP error about a packet that left by this uplink comes back to the host too.
+            nic_rx(h, LAN, mk_udp(h, LAN, last(H), H, 5000, R2, 53));
+            CHECK(h.out.size() == 1 && left_by(h, h.out[0], u));
+            if (h.out.size() != 1) return;
+            rte_mbuf* q = h.out[0].m;
+            h.out.clear();
+            nic_by(h, u, mk_err(h, WAN, 0x99, IP4(62, 1, 1, 1), c.wan[u].nat_ip, q));
+            CHECK(h.out.size() == 1 && dst(h.out[0].m) == H && iph(h.out[0].m)[IPH_PROTO] == IPPROTO_ICMP && csums_ok(h.out[0].m) &&
+                  ld32(l4h(h.out[0].m) + 8 + IPH_SRC) == H);
+            h.clear();
+        }
+        CHECK(mismatches(h) == 0);
+    }
+
+    // An uplink dies and comes back. Its hosts move to the other one with new
+    // mappings, on the same worker; what the dead uplink still delivers for
+    // the old ones is dropped. Then, by --failback: the mappings stay (keep)
+    // or move back at their next packet (move).
+    for (bool move : {false, true}) {
+        Harness h(2, false, 1024, 65535, true, move ? dual_move : dual);
+        const rte_be32_t X = host_on(h, 0), Y = host_on(h, 1);
+        auto send = [&h](rte_be32_t host, uint16_t sp) { return nic_rx(h, LAN, mk_udp(h, LAN, last(host), host, sp, R1, 53)); };
+        const unsigned q = send(X, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0));
+        if (h.out.size() != 1) return;
+        const uint16_t pp0 = sport(h.out[0].m);
+        h.clear();
+        send(Y, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1));
+        if (h.out.size() != 1) return;
+        const uint16_t ppy = sport(h.out[0].m);
+        h.clear();
+        CHECK(on_uplink(h, 0) == 1 && on_uplink(h, 1) == 1 && h.sessions() == 2);
+
+        h.sh.up_mask.store(2);  // fibre is dead
+        CHECK(send(X, 5000) == q && h.out.size() == 1 && left_by(h, h.out[0], 1));
+        if (h.out.size() != 1) return;
+        const uint16_t pp1 = sport(h.out[0].m);
+        CHECK(h.sh.steer.pub[1][pp1] == q && h.total().failover == 1 && h.w[q]->nat.st.map_moved == 1);
+        h.clear();
+        // The old mapping keeps its port until its sessions are gone, but it is nobody's any more.
+        CHECK(on_uplink(h, 0) == 1 && on_uplink(h, 1) == 2 && h.sessions() == 3 && h.mappings() == 3);
+        CHECK(nic_by(h, 1, mk_udp(h, WAN, 0x98, R1, 53, WAN2_IP, pp1)) == q);
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == X && dport(h.out[0].m) == 5000);
+        h.clear();
+        const uint64_t lost = h.total().no_mapping + h.total().filtered;
+        nic_by(h, 0, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp0));
+        CHECK(h.out.empty() && h.total().no_mapping + h.total().filtered == lost + 1);
+        // Nobody else moved, and X moved once: its next packets and its new flows use lte without more ado.
+        send(Y, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == ppy);
+        h.clear();
+        send(X, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == pp1);
+        h.clear();
+        send(X, 5001);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) != pp1 && h.total().failover == 1);
+        h.clear();
+        // The expiry scan takes the sessions of the abandoned mapping, and its port goes back to the pool.
+        const size_t free0 = h.w[q]->nat.free_ports(P_UDP, 0);
+        for (auto& x : h.w) x->nat.expire(h.now, true);
+        CHECK(on_uplink(h, 0) == 0 && on_uplink(h, 1) == 3 && h.sessions() == 3 && h.mappings() == 3 &&
+              h.w[q]->nat.free_ports(P_UDP, 0) == free0 + 1);
+
+        h.sh.up_mask.store(3);  // fibre is back
+        send(X, 5000);
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        if (!move) {
+            // keep: what exists stays where it is; what is new goes where the host belongs.
+            CHECK(left_by(h, h.out[0], 1) && sport(h.out[0].m) == pp1 && h.total().failover == 1);
+            h.clear();
+            send(X, 5002);
+            CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0));
+        } else {
+            // move: the mapping goes back with the next packet of its endpoint; the other one of X when it is used.
+            CHECK(left_by(h, h.out[0], 0) && h.sh.steer.pub[0][sport(h.out[0].m)] == q && h.total().failover == 2);
+            CHECK(on_uplink(h, 0) == 1 && on_uplink(h, 1) == 3);  // the one of X:5001, Y's, and the one just left (it has a session)
+            h.clear();
+            send(X, 5001);
+            CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0) && h.total().failover == 3);
+            h.clear();
+            send(Y, 5000);  // Y is where it belongs: nothing to move
+            CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == ppy && h.total().failover == 3);
+        }
+        h.clear();
+        // With no uplink alive nothing moves and nothing is cut off.
+        const uint64_t moves = h.total().failover;
+        h.sh.up_mask.store(0);
+        send(X, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], move ? 0 : 1));
+        h.clear();
+        send(Y, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == ppy);
+        h.clear();
+        const rte_be32_t N = host_on(h, 0, 3, 200);  // a host that has no mapping yet
+        send(N, 5000);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0));
+        CHECK(h.total().failover == moves && h.total().no_uplink == 0 && h.total().handoff == 0 && mismatches(h) == 0);
+    }
+
+    {   // A backup uplink (priority 2) and rules: A is tied to lte and to nothing else, B to lte while it is alive.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, dual_args({"--uplink", "lte priority=2", "--uplink-rule", "192.168.10.25 lte only",
+                                    "--uplink-rule", "192.168.10.26 lte"})), "rules");
+        });
+        const rte_be32_t C = IP4(192, 168, 10, 40), D = IP4(192, 168, 10, 41);
+        h.sh.neigh.learn(LAN, C, MAC(40), h.now, true);
+        h.sh.neigh.learn(LAN, D, MAC(41), h.now, true);
+        auto send = [&h](rte_be32_t host) { h.in(0, mk_udp(h, LAN, last(host), host, 5000, R1, 53)); };
+        auto went = [&h](unsigned u) {
+            bool ok = h.out.size() == 1 && left_by(h, h.out[0], u);
+            h.clear();
+            return ok;
+        };
+        send(A);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1));
+        if (h.out.size() != 1) return;
+        const uint16_t ppa = sport(h.out[0].m);
+        h.clear();
+        send(B); CHECK(went(1));
+        send(C); CHECK(went(0));  // everybody else is on the uplink of the best priority
+        send(D); CHECK(went(0));
+        h.sh.up_mask.store(1);    // lte is dead: B follows the others, A has nowhere to go
+        send(A);
+        CHECK(h.out.empty() && h.total().no_uplink == 1 && h.total().failover == 0);
+        send(B); CHECK(went(0) && h.total().failover == 1);
+        send(C); CHECK(went(0));
+        h.sh.up_mask.store(3);    // lte is back: A goes on with the mapping it had; B stays where it is (failback keep)
+        send(A);
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == ppa);
+        h.clear();
+        send(B); CHECK(went(0));
+        h.sh.up_mask.store(2);    // fibre is dead: the backup takes everybody
+        send(C); CHECK(went(1));
+        send(B); CHECK(went(1));
+        send(A); CHECK(went(1));
+        CHECK(h.total().failover == 3 && h.total().no_uplink == 1);
+        h.sh.up_mask.store(3);    // fibre is back: D never sent meanwhile and is where it was, C stays on the backup
+        send(D); CHECK(went(0));
+        send(C); CHECK(went(1));
+        CHECK(h.total().failover == 3);
+    }
+
+    {   // Forwards belong to one uplink: the one named, or the first.
+        Harness h(2, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, dual_args({"--forward", "tcp:8080:192.168.10.25:80@lte", "--forward", "udp:5000:192.168.10.26:5000"})), "forwards");
+        });
+        const Config& c = h.sh.cfg;
+        const uint16_t LANP = c.lan[0].dev;
+        nic_by(h, 1, mk_tcp(h, WAN, 0x98, R1, 4000, WAN2_IP, 8080, TCP_SYN));
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && dst(h.out[0].m) == A && dport(h.out[0].m) == 80 && src(h.out[0].m) == R1);
+        h.clear();
+        // On the other uplink that port is an ordinary one, and nothing has it.
+        nic_by(h, 0, mk_tcp(h, WAN, 0x99, R1, 4000, WAN_IP, 8080, TCP_SYN));
+        CHECK(h.out.empty());
+        // A answers from the forwarded port by lte, wherever its other traffic goes, also while lte is taken for dead.
+        for (uint32_t alive : {3u, 1u}) {
+            h.sh.up_mask.store(alive);
+            nic_rx(h, LAN, mk_tcp(h, LAN, 0x25, A, 80, R1, 4000, TCP_SYN | TCP_ACK));
+            CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == 8080);
+            h.clear();
+        }
+        h.sh.up_mask.store(3);
+        nic_by(h, 0, mk_udp(h, WAN, 0x99, R1, 4000, WAN_IP, 5000));
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && dst(h.out[0].m) == B && dport(h.out[0].m) == 5000);
+        h.clear();
+        nic_by(h, 1, mk_udp(h, WAN, 0x98, R1, 4000, WAN2_IP, 5000));
+        CHECK(h.out.empty());
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x26, B, 5000, R1, 4000));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0) && sport(h.out[0].m) == 5000);
+        h.clear();
+        CHECK(h.total().handoff == 0 && mismatches(h) == 0 && h.mappings() == 0);
+        // Hairpin: a LAN host reaches the forward by the public address of lte,
+        // whichever uplink it uses itself, and is seen with its own public address.
+        for (unsigned u : {0u, 1u}) {
+            const rte_be32_t H = host_on(h, u);
+            nic_rx(h, LAN, mk_tcp(h, LAN, last(H), H, 41000, WAN2_IP, 8080, TCP_SYN));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            rte_mbuf* o = h.out[0].m;
+            const uint16_t pb = sport(o);
+            CHECK(h.out[0].port == LANP && dst(o) == A && dport(o) == 80 && src(o) == c.wan[u].nat_ip && csums_ok(o) &&
+                  same_mac(edst(o), MAC(0x25)));
+            h.clear();
+            nic_rx(h, LAN, mk_tcp(h, LAN, 0x25, A, 80, c.wan[u].nat_ip, pb, TCP_SYN | TCP_ACK));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            o = h.out[0].m;
+            CHECK(h.out[0].port == LANP && dst(o) == H && dport(o) == 41000 && src(o) == WAN2_IP && sport(o) == 8080 && csums_ok(o));
+            h.clear();
+        }
+        CHECK(h.total().hairpin == 4 && mismatches(h) == 0);
+    }
+    {   // The DMZ host gets what arrives by its uplink, and leaves by it with its own ports.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, dual_args({"--dmz-host", "192.168.10.26@lte"})), "dmz");
+        });
+        h.in(0, by(h, 1, mk_udp(h, WAN, 0x98, R1, 4000, WAN2_IP, 7777)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && dst(h.out[0].m) == B && dport(h.out[0].m) == 7777);
+        h.clear();
+        h.in(0, by(h, 0, mk_udp(h, WAN, 0x99, R1, 4000, WAN_IP, 7777)));
+        CHECK(h.out.empty());
+        h.in(0, mk_udp(h, LAN, 0x26, B, 7777, R1, 4000));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && sport(h.out[0].m) == 7777);
+    }
+
+    {   // Two access boxes with the same factory settings: the same subnet and
+        // the same gateway address on both uplinks. The link tells them apart.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, {"--lan-ip", "192.168.10.1/24", "--max-sessions", "4096", "--uplink", "a port=1 ip=192.168.1.2/24 gw=192.168.1.1",
+                          "--uplink", "b port=2 ip=192.168.1.3/24 gw=192.168.1.1"}), "twins");
+        });
+        const rte_be32_t G = IP4(192, 168, 1, 1), IPA = IP4(192, 168, 1, 2), IPB = IP4(192, 168, 1, 3);
+        const rte_be32_t X = host_on(h, 0), Y = host_on(h, 1);
+        h.in(0, mk_udp(h, LAN, last(X), X, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0) && h.out[0].port == 1 && src(h.out[0].m) == IPA && same_mac(edst(h.out[0].m), MAC(0x99)));
+        h.clear();
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && h.out[0].port == 2 && src(h.out[0].m) == IPB && same_mac(edst(h.out[0].m), MAC(0x98)));
+        h.clear();
+        // The box behind b is replaced: its ARP request teaches b, and b alone, the new MAC address.
+        h.in(0, by(h, 1, mk_arp(G, IPB, 0x55)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              arph(h.out[0].m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REPLY) && same_mac(arph(h.out[0].m)->arp_data.arp_sha, h.sh.mac[2]));
+        h.clear();
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && same_mac(edst(h.out[0].m), MAC(0x55)));
+        h.clear();
+        h.in(0, mk_udp(h, LAN, last(X), X, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && same_mac(edst(h.out[0].m), MAC(0x99)));
+        h.clear();
+        // The address the router has on one uplink is not answered for on the other.
+        h.in(0, by(h, 0, mk_arp(IP4(192, 168, 1, 77), IPB, 0x77)));
+        CHECK(h.out.empty());
+        h.in(0, by(h, 0, mk_arp(IP4(192, 168, 1, 77), IPA, 0x77)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && same_mac(arph(h.out[0].m)->arp_data.arp_sha, h.sh.mac[1]));
+        h.clear();
+        // A destination inside that subnet is a neighbour on the uplink of the host that asks.
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5001, IP4(192, 168, 1, 50), 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              ld32(&arph(h.out[0].m)->arp_data.arp_tip) == IP4(192, 168, 1, 50) && ld32(&arph(h.out[0].m)->arp_data.arp_sip) == IPB);
+        h.clear();
+        h.in(0, by(h, 1, [&] {  // .50 answers on b: the held packet leaves there
+            rte_mbuf* m = mk_arp(IP4(192, 168, 1, 50), IPB, 0x50);
+            arph(m)->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
+            return m;
+        }()));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && same_mac(edst(h.out[0].m), MAC(0x50)) && src(h.out[0].m) == IPB &&
+              dst(h.out[0].m) == IP4(192, 168, 1, 50));
+    }
+
+    {   // Two uplinks on one port, each in its VLAN.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, {"--lan-ip", "192.168.10.1/24", "--max-sessions", "4096", "--uplink", "a port=1 vlan=100 ip=203.0.113.2/24 gw=203.0.113.1",
+                          "--uplink", "b port=1 vlan=200 ip=198.51.100.2/24 gw=198.51.100.1"}), "vlans");
+        });
+        const Config& c = h.sh.cfg;
+        CHECK(c.nports == 2 && c.wan[1].port == 1);
+        for (unsigned u : {0u, 1u}) {
+            const uint16_t vid = u ? 200 : 100;
+            const rte_be32_t H = host_on(h, u);
+            const unsigned q = nic_rx(h, LAN, mk_udp(h, LAN, last(H), H, 5000, R1, 53));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            CHECK(h.out[0].port == 1 && take_tag(h.out[0].m, vid) && left_by(h, h.out[0], u));
+            const uint16_t pp = sport(h.out[0].m);
+            CHECK(h.sh.steer.pub[u][pp] == q);
+            h.clear();
+            CHECK(nic_by(h, u, mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp)) == q);
+            CHECK(h.out.size() == 1 && h.out[0].port == 0 && dst(h.out[0].m) == H && dport(h.out[0].m) == 5000);
+            h.clear();
+            // In the VLAN of the other uplink the address is not the router's; in a VLAN nobody has, the frame is nobody's.
+            const uint64_t nfu = h.total().not_for_us, wv = h.total().wrong_vlan;
+            nic_by(h, 1 - u, mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp));
+            rte_mbuf* m = tagged(mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp), 300);
+            m->port = 1;
+            h.in(0, m);
+            m = mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp);  // and without a tag
+            h.in(0, m);
+            CHECK(h.out.empty() && h.total().not_for_us == nfu + 1 && h.total().wrong_vlan == wv + 2);
+        }
+        CHECK(h.total().handoff == 0 && mismatches(h) == 0);
+    }
+
+    {   // The watch on the uplinks: worker 0 asks every second, whoever receives the answers.
+        Harness h(2, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, dual_args({"--uplink", "fibre probe=9.9.9.9", "--uplink", "lte probe=9.9.9.10"})), "watch");
+        });
+        const Config& c = h.sh.cfg;
+        enum Echo { NONE, GOOD, STALE, OTHER };  // no answer; the answer; the answer to an older question; the answer by the other uplink
+        struct Ans { bool arp; Echo echo; };
+        const Ans YES{true, GOOD}, NO{false, NONE};
+        uint16_t seq[2] = {};
+        bool asked_arp[2] = {}, asked_echo[2] = {};
+        // One round: worker 0 judges the answers of the round before and asks
+        // again, the test answers as it is told, and a second passes.
+        unsigned rounds = 0;
+        auto round = [&](Ans a0, Ans a1) {
+            const Ans ans[2] = {a0, a1};
+            rounds++;
+            h.w[1]->tick(h.now);
+            h.pump();
+            CHECK(h.out.empty());  // only worker 0 watches
+            h.w[0]->tick(h.now);
+            h.pump();
+            for (unsigned u = 0; u < 2; u++) asked_arp[u] = asked_echo[u] = false;
+            for (Out& o : h.out) {
+                const unsigned u = o.port == c.wan[0].dev ? 0 : 1;
+                CHECK(o.port == c.wan[u].dev && same_mac(esrc(o.m), h.sh.mac[c.wan[u].port]));
+                if (etype(o.m) == RTE_ETHER_TYPE_ARP) {
+                    CHECK(arph(o.m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REQUEST) && ld32(&arph(o.m)->arp_data.arp_tip) == c.wan[u].gw &&
+                          ld32(&arph(o.m)->arp_data.arp_sip) == c.wan[u].ip);
+                    asked_arp[u] = true;
+                } else {
+                    CHECK(etype(o.m) == RTE_ETHER_TYPE_IPV4 && iph(o.m)[IPH_PROTO] == IPPROTO_ICMP && src(o.m) == c.wan[u].ip &&
+                          dst(o.m) == c.wan[u].probe && l4h(o.m)[ICMP_TYPE] == 8 && ld16(l4h(o.m) + ICMP_ID) == RTE_BE16(PROBE_ID) &&
+                          same_mac(edst(o.m), Harness::gw_mac(u)) && csums_ok(o.m));
+                    seq[u] = rte_be_to_cpu_16(ld16(l4h(o.m) + 6));
+                    asked_echo[u] = true;
+                }
+            }
+            h.clear();
+            for (unsigned u = 0; u < 2; u++) {
+                if (ans[u].arp) h.in(1, gw_arp(h, u));
+                if (ans[u].echo == GOOD) h.in(1, by(h, u, probe_reply(h, u, seq[u])));
+                if (ans[u].echo == STALE) h.in(0, by(h, u, probe_reply(h, u, static_cast<uint16_t>(seq[u] - 1))));
+                if (ans[u].echo == OTHER) h.in(0, by(h, 1 - u, probe_reply(h, u, seq[u])));
+            }
+            CHECK(h.out.empty());  // the answers are for the router: nothing is forwarded, nothing answered
+            h.now += 1000;
+        };
+        auto alive = [&h] { return h.sh.up_mask.load(); };
+        auto why = [&h](unsigned u) { return h.sh.up_why[u].load(); };
+
+        round(YES, YES);  // the first round only asks
+        CHECK(asked_arp[0] && asked_arp[1] && asked_echo[0] && asked_echo[1] && alive() == 3 && h.total().probe_tx == 2);
+        round(YES, NO);   // from here on lte says nothing
+        CHECK(alive() == 3);
+        round(YES, NO);
+        CHECK(alive() == 3);  // one round without an answer
+        round(YES, NO);
+        CHECK(alive() == 3);  // two
+        round(YES, {true, NONE});
+        CHECK(alive() == 1 && why(1) == UP_NO_GATEWAY);  // three: dead. Now its gateway answers, the probe address does not
+        round(YES, YES);
+        CHECK(alive() == 1 && why(1) == UP_NO_PROBE && asked_arp[1] && asked_echo[1]);  // a dead uplink is asked all the same
+        round(YES, YES);
+        CHECK(alive() == 1);  // one good round
+        round(YES, YES);
+        CHECK(alive() == 1);  // two
+        round({true, STALE}, YES);
+        CHECK(alive() == 3);  // three: alive again. Now fibre: an answer to an older question does not count
+        round({true, OTHER}, YES);
+        CHECK(alive() == 3);  // nor does the answer that comes by the other uplink
+        round({true, STALE}, YES);
+        CHECK(alive() == 3);
+        round(YES, YES);
+        CHECK(alive() == 2 && why(0) == UP_NO_PROBE);
+        round(YES, YES);
+        round(YES, YES);
+        CHECK(alive() == 2);
+        round(YES, YES);
+        CHECK(alive() == 3);
+        // A port without link: its uplinks are dead at once, and alive after three good rounds with it.
+        h.sh.link_down[c.wan[1].port].store(true);
+        round(YES, YES);
+        CHECK(alive() == 1 && why(1) == UP_NO_LINK);
+        h.sh.link_down[c.wan[1].port].store(false);
+        round(YES, YES);
+        round(YES, YES);
+        CHECK(alive() == 1);
+        round(YES, YES);
+        CHECK(alive() == 3);
+        CHECK(h.total().handoff == 0 && h.total().probe_tx == 2 * rounds && h.mappings() == 0 && h.sessions() == 0);
+        // The identifier of these echo requests is no host's: it is out of the pools of both uplinks.
+        for (unsigned u = 0; u < 2; u++) {
+            size_t n = 0;
+            for (auto& x : h.w) n += x->nat.free_ports(P_ICMP, u);
+            CHECK(n == 65535 - 1024 + 1 - 1);
+        }
+        // A dead uplink loses its hosts, as when the test says so itself.
+        const rte_be32_t Y = host_on(h, 1);
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1));
+        h.clear();
+        for (int i = 0; i < 4; i++) round(YES, NO);
+        CHECK(alive() == 1);
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0) && h.total().failover == 1);
+    }
+    {   // A router with one uplink watches nothing and keeps the whole pool.
+        Harness h(2);
+        h.w[0]->tick(h.now);
+        h.pump();
+        for (Out& o : h.out) CHECK(etype(o.m) != RTE_ETHER_TYPE_ARP && etype(o.m) != RTE_ETHER_TYPE_IPV4);
+        size_t n = 0;
+        for (auto& x : h.w) n += x->nat.free_ports(P_ICMP, 0);
+        CHECK(n == 65535 - 1024 + 1 && h.total().probe_tx == 0 && h.sh.up_mask.load() == (1u << MAX_WAN) - 1);
+    }
+
+    {   // LAN networks on two ports: untagged ones, and the same VLAN number on each for two different networks.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, {"--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--max-sessions", "4096",
+                          "--lan-net", "untagged=192.168.20.1/24 port=3", "--lan-net", "20=192.168.30.1/24",
+                          "--lan-net", "20=192.168.40.1/24 port=3"}), "lans");
+        });
+        const Config& c = h.sh.cfg;
+        CHECK(c.nports == 3 && c.ports[2].id == 3 && c.ports[2].side == LAN && c.nwan == 1);
+        const rte_be32_t C = IP4(192, 168, 20, 5), E = IP4(192, 168, 30, 7), D = IP4(192, 168, 40, 7);
+        // Each network answers for its address on its port, with the MAC address of that port.
+        h.in(0, on_net(h, 1, mk_arp(C, IP4(192, 168, 20, 1), 0x45)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 3 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              same_mac(arph(h.out[0].m)->arp_data.arp_sha, MAC(3)) && same_mac(esrc(h.out[0].m), MAC(3)));
+        h.clear();
+        h.in(0, on_net(h, 3, mk_arp(D, IP4(192, 168, 40, 1), 0x48)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 3 && take_tag(h.out[0].m, 20) && same_mac(esrc(h.out[0].m), MAC(3)));
+        h.clear();
+        h.in(0, on_net(h, 2, mk_arp(E, IP4(192, 168, 30, 1), 0x47)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && take_tag(h.out[0].m, 20) && same_mac(esrc(h.out[0].m), MAC(1)));
+        h.clear();
+        // Not for the address of a network that is on the other port, or in the other VLAN.
+        h.in(0, on_net(h, 1, mk_arp(C, LAN_IP, 0x45)));
+        h.in(0, mk_arp(A, IP4(192, 168, 20, 1), 0x25));
+        h.in(0, on_net(h, 3, mk_arp(D, IP4(192, 168, 30, 1), 0x48)));
+        CHECK(h.out.empty());
+        // Out through NAT and back: the answer leaves on the port of the host's network, tagged as that network is.
+        const struct { rte_be32_t ip; unsigned net; uint8_t mac; } hosts[] = {{A, 0, 0x25}, {C, 1, 0x45}, {E, 2, 0x47}, {D, 3, 0x48}};
+        for (const auto& x : hosts) {
+            const Net& n = c.lan[x.net];
+            const unsigned q = nic_on_net(h, x.net, mk_udp(h, LAN, x.mac, x.ip, 5000, R1, 53));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            CHECK(h.out[0].port == 1 && src(h.out[0].m) == WAN_IP && same_mac(edst(h.out[0].m), MAC(0x99)) && csums_ok(h.out[0].m));
+            const uint16_t pp = sport(h.out[0].m);
+            CHECK(h.sh.steer.pub[0][pp] == q);
+            h.clear();
+            CHECK(nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp)) == q);
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            CHECK(h.out[0].port == n.dev && same_mac(esrc(h.out[0].m), h.sh.mac[n.port]) && same_mac(edst(h.out[0].m), MAC(x.mac)) &&
+                  (n.tag.vid ? take_tag(h.out[0].m, n.tag.vid) : etype(h.out[0].m) == RTE_ETHER_TYPE_IPV4) &&
+                  dst(h.out[0].m) == x.ip && dport(h.out[0].m) == 5000 && csums_ok(h.out[0].m));
+            h.clear();
+        }
+        CHECK(h.total().handoff == 0 && mismatches(h) == 0 && h.mappings() == 4);
+        // An address of one network arriving on the port of another is a spoof.
+        uint64_t n0 = h.total().spoof;
+        h.in(0, on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5001, R1, 53)));
+        h.in(0, on_net(h, 3, mk_udp(h, LAN, 0x47, E, 5001, R1, 53)));  // VLAN 20 of port 3 is 192.168.40.0/24, not 192.168.30.0/24
+        CHECK(h.out.empty() && h.total().spoof == n0 + 2);
+        // The LAN networks are not routed to each other, on one port or across two.
+        n0 = h.total().not_for_us;
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5001, C, 53));
+        h.in(0, on_net(h, 1, mk_udp(h, LAN, 0x45, C, 5001, A, 53)));
+        h.in(0, on_net(h, 3, mk_udp(h, LAN, 0x48, D, 5001, C, 53)));
+        CHECK(h.out.empty() && h.total().not_for_us == n0 + 3);
+        // A VLAN that port does not have.
+        n0 = h.total().wrong_vlan;
+        rte_mbuf* m = tagged(mk_udp(h, LAN, 0x45, C, 5001, R1, 53), 30);
+        m->port = 3;
+        h.in(0, m);
+        CHECK(h.out.empty() && h.total().wrong_vlan == n0 + 1);
+    }
+
+    {   // Shaping is per uplink: upload limited on fibre, download on lte.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, dual_args({"--uplink", "fibre up=10", "--uplink", "lte down=5"})), "shape");
+        });
+        rte_ring* up = rte_ring_create("t_shape_up2", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+        rte_ring* down = rte_ring_create("t_shape_down2", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+        h.sh.shape[0][WAN] = up;
+        h.sh.shape[0][LAN] = down;
+        const rte_be32_t X = host_on(h, 0), Y = host_on(h, 1);
+        uint16_t ppx = 0, ppy = 0;
+        void* got = nullptr;
+        h.in(0, mk_udp(h, LAN, last(X), X, 5000, R1, 53));
+        CHECK(h.out.empty() && rte_ring_count(up) == 1);
+        if (rte_ring_dequeue(up, &got) == 0) {  // the shaper core finds the uplink and the port to send on in the buffer
+            auto* m = static_cast<rte_mbuf*>(got);
+            CHECK(m->port == 1 && m->vlan_tci_outer == 0 && src(m) == WAN_IP && same_mac(edst(m), MAC(0x99)));
+            ppx = sport(m);
+            rte_pktmbuf_free(m);
+        }
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && rte_ring_count(up) == 0);
+        if (h.out.size() == 1) ppy = sport(h.out[0].m);
+        h.clear();
+        h.in(0, by(h, 1, mk_udp(h, WAN, 0x98, R1, 53, WAN2_IP, ppy)));
+        CHECK(h.out.empty() && rte_ring_count(down) == 1);
+        if (rte_ring_dequeue(down, &got) == 0) {
+            auto* m = static_cast<rte_mbuf*>(got);
+            CHECK(m->port == 0 && m->vlan_tci_outer == 1 && dst(m) == Y && same_mac(edst(m), MAC(last(Y))));
+            rte_pktmbuf_free(m);
+        }
+        h.in(0, by(h, 0, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, ppx)));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == X && rte_ring_count(down) == 0);
+        h.clear();
+        h.sh.shape[0][WAN] = h.sh.shape[0][LAN] = nullptr;
+        rte_ring_free(up);
+        rte_ring_free(down);
+    }
+
+    {   // IPv6 leaves by the one uplink that has an IPv6 gateway, here the second.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, dual_args({"--lan-ip6", "fd00:10::1/64", "--uplink", "lte ip6=2001:db8:51::2/64 gw6=fe80::51"})), "v6");
+        });
+        const Config& c = h.sh.cfg;
+        CHECK(c.v6 && c.up6 == 1);
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && etype(h.out[0].m) == RTE_ETHER_TYPE_IPV6 && same_mac(edst(h.out[0].m), MAC(0x98)) &&
+              same_mac(esrc(h.out[0].m), h.sh.mac[2]) && src6(h.out[0].m) == A6 && dst6(h.out[0].m) == R6a && csum6_ok(h.out[0].m));
+        h.clear();
+        h.in(0, by(h, 1, mk_udp6(h, WAN, 0x98, R6a, 53, A6, 5000)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && dst6(h.out[0].m) == A6 && same_mac(edst(h.out[0].m), MAC(0x25)));
+        h.clear();
+        // The other uplink has no IPv6: what arrives there is not forwarded.
+        const uint64_t nfu = h.total().not_for_us;
+        h.in(0, by(h, 0, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5000)));
+        CHECK(h.out.empty() && h.total().not_for_us == nfu + 1);
+        // The gateway asks for the router's address on that uplink and is answered on its port.
+        h.in(0, by(h, 1, mk_ns(h, WAN, 0x98, IP6("fe80::51"), IP6("2001:db8:51::2"))));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && same_mac(esrc(h.out[0].m), h.sh.mac[2]) && l6h(h.out[0].m)[0] == I6_NA);
+        h.clear();
+        // IPv4 of the same host goes by the uplink that is its own.
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], static_cast<unsigned>(c.pick(A, 3))));
+    }
+
+    {   // Fragments follow their datagram: out by the uplink of the host, in by the uplink they arrive on.
+        Harness h(1, false, 1024, 65535, true, dual);
+        const rte_be32_t Y = host_on(h, 1);
+        std::vector<uint8_t> d = datagram(Y, 5000, R1, 53, 3000, 100);
+        for (rte_mbuf* m : cut(h, LAN, last(Y), d)) h.in(0, m);
+        unsigned pieces = 0;
+        std::vector<uint8_t> r = reassemble(h, 2, 100, 1500, &pieces);
+        CHECK(h.out.size() == 3 && pieces == 3 && datagram_ok(r) && dsrc(r) == WAN2_IP && ddst(r) == R1 && same_data(r, d));
+        for (Out& o : h.out) CHECK(o.port == 2 && same_mac(edst(o.m), MAC(0x98)));
+        const uint16_t pub = dsport(r);
+        h.clear();
+        d = datagram(R1, 53, WAN2_IP, pub, 4000, 200);
+        std::vector<rte_mbuf*> fr = cut(h, WAN, 0x98, d);
+        std::reverse(fr.begin(), fr.end());  // the first fragment last: the others wait for it
+        for (rte_mbuf* m : fr) h.in(0, by(h, 1, m));
+        r = reassemble(h, 0, 200, 1500, &pieces);
+        CHECK(pieces == 3 && datagram_ok(r) && ddst(r) == Y && ddport(r) == 5000 && dsrc(r) == R1 && same_data(r, d));
+        h.clear();
+        // The same datagram by the other uplink is for an address the router does not have there.
+        for (rte_mbuf* m : cut(h, WAN, 0x99, d)) h.in(0, by(h, 0, m));
+        CHECK(h.out.empty());
+    }
+
+    {   // One burst with frames of both uplinks and of the LAN: the look-ahead guesses the uplink of each.
+        Harness h(1, false, 1024, 65535, true, dual);
+        const rte_be32_t X = host_on(h, 0), Y = host_on(h, 1);
+        h.in(0, mk_udp(h, LAN, last(X), X, 5000, R1, 53));
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 2 && left_by(h, h.out[0], 0) && left_by(h, h.out[1], 1));
+        if (h.out.size() != 2) return;
+        const uint16_t pp[2] = {sport(h.out[0].m), sport(h.out[1].m)};
+        h.clear();
+        std::vector<rte_mbuf*> ms;
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned u = i & 1;
+            ms.push_back(by(h, u, mk_udp(h, WAN, static_cast<uint8_t>(0x99 - u), R1, 53, h.sh.cfg.wan[u].nat_ip, pp[u])));
+            if (i == 3) ms.push_back(mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+            if (i == 5) ms.push_back(mk_udp(h, LAN, last(X), X, 5000, R1, 53));
+        }
+        h.in_burst(0, ms);
+        unsigned to_x = 0, to_y = 0, by0 = 0, by1 = 0;
+        for (Out& o : h.out) {
+            if (o.port == 0) { to_x += dst(o.m) == X && dport(o.m) == 5000; to_y += dst(o.m) == Y && dport(o.m) == 5000; }
+            else { by0 += left_by(h, o, 0) && sport(o.m) == pp[0]; by1 += left_by(h, o, 1) && sport(o.m) == pp[1]; }
+        }
+        CHECK(h.out.size() == 10 && to_x == 4 && to_y == 4 && by0 == 1 && by1 == 1 && h.mappings() == 2 && h.sessions() == 2);
+    }
+
+    {   // Port mappings on request: the public address and the port are those of the uplink the host uses now.
+        Harness h(2, false, 1024, 65535, true, [](Config& c) { must(conf(c, dual_args({"--portmap", "on"})), "portmap"); });
+        const Config& c = h.sh.cfg;
+        auto ask = [&h](rte_be32_t host, uint16_t sp, const std::vector<uint8_t>& q) {
+            nic_rx(h, LAN, mk_pm(h, last(host), host, sp, q));
+            return pm_answer(h, host, sp, last(host));
+        };
+        for (unsigned u : {0u, 1u}) {
+            const rte_be32_t H = host_on(h, u);
+            auto r = ask(H, 4000, {0, 0});
+            CHECK(r.size() == 12 && r16(r, 2) == 0 && ld32(r.data() + 8) == c.wan[u].nat_ip);
+        }
+        const rte_be32_t X = host_on(h, 0);
+        const unsigned own = h.sh.steer.inside(X, RTE_BE16(6881));
+        auto r = ask(X, 4000, pmp_map(1, 6881, 0, 3600));
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 8) == 6881);
+        if (r.size() != 16) return;
+        const uint16_t E = r16(r, 10);
+        CHECK(h.sh.steer.pub[0][E] == own && on_uplink(h, 0) == 1 && on_uplink(h, 1) == 0 && pins(h) == 1);
+        CHECK(nic_by(h, 0, mk_udp(h, WAN, 0x99, R1, 5000, WAN_IP, E)) == own);
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == X && dport(h.out[0].m) == 6881);
+        h.clear();
+        // Its uplink dies. The host asks again, as it does to renew, and is given a port on the other one.
+        h.sh.up_mask.store(2);
+        r = ask(X, 4000, {0, 0});
+        CHECK(r.size() == 12 && ld32(r.data() + 8) == WAN2_IP);
+        r = ask(X, 4000, pmp_map(1, 6881, E, 3600));
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && r16(r, 8) == 6881);
+        if (r.size() != 16) return;
+        const uint16_t E2 = r16(r, 10);
+        CHECK(h.sh.steer.pub[1][E2] == own && pins(h) == 1 && h.total().failover == 1);
+        CHECK(nic_by(h, 1, mk_udp(h, WAN, 0x98, R1, 5000, WAN2_IP, E2)) == own);
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == X && dport(h.out[0].m) == 6881);
+        h.clear();
+        const uint64_t lost = h.total().no_mapping + h.total().filtered;
+        nic_by(h, 0, mk_udp(h, WAN, 0x99, R1, 5000, WAN_IP, E));  // the old one is gone
+        CHECK(h.out.empty() && h.total().no_mapping + h.total().filtered == lost + 1 && mismatches(h) == 0);
+    }
+
+    {   // What the metrics say about the uplinks.
+        Harness h(2, false, 1024, 65535, true, dual);
+        const rte_be32_t X = host_on(h, 0);
+        const unsigned q = nic_rx(h, LAN, mk_udp(h, LAN, last(X), X, 5000, R1, 53));
+        h.clear();
+        h.w[1]->st.no_uplink = 7; h.w[0]->st.failover = 3; h.w[0]->st.probe_tx = 40;
+        MetricsInput in;
+        in.cfg = &h.sh.cfg;
+        for (auto& w : h.w) in.workers.push_back(w.get());
+        in.nports = 3;
+        const char* names[] = {"lan", "fibre", "lte"};
+        for (unsigned p = 0; p < 3; p++) { in.port[p].valid = true; in.port[p].name = names[p]; in.port[p].link_up = p != 2; }
+        in.port[2].st.ipackets = 11;
+        in.up_mask = 1;
+        in.mbufs_in_use = 1; in.mbufs_total = 2;
+        in.resource = {{"service.name", "natrouter"}};
+        in.start_ns = 5; in.now_ns = 6;
+        const std::string j = otlp_metrics_json(in);
+        CHECK(json_ok(j));
+        auto has = [&j](const std::string& name, const std::string& attrs, const std::string& value) {
+            size_t at = j.find("{\"name\":\"" + name + "\"");
+            if (at == std::string::npos) return false;
+            size_t end = j.find("{\"name\":", at + 1);
+            std::string body = j.substr(at, end == std::string::npos ? end : end - at);
+            return body.find(attrs + "],\"startTimeUnixNano\":\"5\",\"timeUnixNano\":\"6\",\"asInt\":\"" + value + "\"}") + 1 +
+                   body.find(attrs + "],\"timeUnixNano\":\"6\",\"asInt\":\"" + value + "\"}") + 1 > 0;
+        };
+        auto attr = [](const char* k, const std::string& v) { return std::string("{\"key\":\"") + k + "\",\"value\":{\"stringValue\":\"" + v + "\"}}"; };
+        CHECK(has("natrouter.uplink.up", attr("uplink", "fibre"), "1") && has("natrouter.uplink.up", attr("uplink", "lte"), "0"));
+        CHECK(has("natrouter.uplink.mappings", attr("worker", std::to_string(q)) + "," + attr("uplink", "fibre"), "1"));
+        CHECK(has("natrouter.uplink.mappings", attr("worker", std::to_string(q)) + "," + attr("uplink", "lte"), "0"));
+        // The mapping took one UDP port of that worker's pool on its uplink, and of no other pool.
+        const Nat& nq = h.w[q]->nat;
+        auto pool_of = [&](const char* p, const char* up) {
+            return attr("worker", std::to_string(q)) + "," + attr("protocol", p) + "," + attr("uplink", up);
+        };
+        CHECK(nq.pool_ports(P_UDP, 0) > 1 && nq.pool_ports(P_UDP, 1) > 1);
+        CHECK(has("natrouter.nat.ports.limit", pool_of("udp", "fibre"), std::to_string(nq.pool_ports(P_UDP, 0))));
+        CHECK(has("natrouter.nat.ports.free", pool_of("udp", "fibre"), std::to_string(nq.pool_ports(P_UDP, 0) - 1)));
+        CHECK(has("natrouter.nat.ports.free", pool_of("tcp", "fibre"), std::to_string(nq.pool_ports(P_TCP, 0))));
+        CHECK(has("natrouter.nat.ports.free", pool_of("udp", "lte"), std::to_string(nq.pool_ports(P_UDP, 1))));
+        CHECK(has("natrouter.nat.ports.limit", pool_of("icmp", "lte"), std::to_string(nq.pool_ports(P_ICMP, 1))));
+        CHECK(has("natrouter.port.packets", attr("port", "lte") + "," + attr("direction", "receive"), "11"));
+        CHECK(has("natrouter.port.link.up", attr("port", "lte"), "0") && has("natrouter.port.link.up", attr("port", "fibre"), "1"));
+        CHECK(has("natrouter.packets.dropped", attr("worker", "1") + "," + attr("reason", "no_uplink"), "7"));
+        CHECK(has("natrouter.packets.handled", attr("worker", "0") + "," + attr("kind", "failover"), "3"));
+        CHECK(has("natrouter.packets.handled", attr("worker", "0") + "," + attr("kind", "probe_tx"), "40"));
+        // A router with one uplink has no such metrics.
+        Harness s(1);
+        MetricsInput one;
+        one.cfg = &s.sh.cfg;
+        for (auto& w : s.w) one.workers.push_back(w.get());
+        const std::string k = otlp_metrics_json(one);
+        CHECK(json_ok(k) && k.find("natrouter.uplink.") == std::string::npos);
+    }
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -4209,6 +5456,7 @@ int main() {
     test_steering6();
     test_nd();
     test_fw6();
+    test_udp_timeouts();
     test_nic_steering6();
     test_rule_parsing();
     test_forward();
@@ -4227,6 +5475,8 @@ int main() {
     test_clock();
     test_telemetry();
     test_sd_notify();
+    test_uplink_config();
+    test_dual_wan();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

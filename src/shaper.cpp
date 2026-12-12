@@ -185,23 +185,33 @@ unsigned Shaper::dequeue_burst(rte_mbuf** out, unsigned max, uint64_t now) {
     return n;
 }
 
-void shaper_loop(Shared& sh, Shaper* shapers[2], uint16_t txq) {
+void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
     rte_mbuf* in[BURST];
     rte_mbuf* out[BURST];
+    const unsigned nwan = sh.cfg.nwan;
     while (!sh.stop.load(std::memory_order_relaxed)) {
         uint64_t now = clock_ns();
         sh.shaper_alive_ms.store(now / 1000000, std::memory_order_relaxed);
         for (int side = 0; side < 2; side++) {
-            Shaper* s = shapers[side];
-            if (!s) continue;
+            if (!sh.shape[0][side]) continue;
             for (unsigned w = 0; w < sh.nworkers; w++) {
                 unsigned n = rte_ring_sc_dequeue_burst(sh.shape[w][side], reinterpret_cast<void**>(in), BURST, nullptr);
-                for (unsigned i = 0; i < n; i++) s->enqueue(in[i], now);
+                for (unsigned i = 0; i < n; i++) {
+                    Shaper* s = in[i]->vlan_tci_outer < nwan ? shapers[in[i]->vlan_tci_outer][side] : nullptr;
+                    if (s) s->enqueue(in[i], now);
+                    else rte_pktmbuf_free(in[i]);
+                }
             }
-            unsigned n = s->dequeue_burst(out, BURST, now);
-            if (!n) continue;
-            uint16_t sent = sh.tx(sh.tx_ctx, sh.cfg.port[side], txq, out, static_cast<uint16_t>(n));
-            if (sent < n) rte_pktmbuf_free_bulk(out + sent, n - sent);
+            for (unsigned u = 0; u < nwan; u++) {
+                Shaper* s = shapers[u][side];
+                unsigned n = s ? s->dequeue_burst(out, BURST, now) : 0;
+                // What an uplink brought in may leave by several LAN ports: one call per run of a port.
+                for (unsigned a = 0, b; a < n; a = b) {
+                    for (b = a + 1; b < n && out[b]->port == out[a]->port; b++) {}
+                    uint16_t sent = sh.tx(sh.tx_ctx, out[a]->port, txq, out + a, static_cast<uint16_t>(b - a));
+                    if (sent < b - a) rte_pktmbuf_free_bulk(out + a + sent, b - a - sent);
+                }
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <cctype>
 #include <cstring>
 #include <csignal>
 #include <cstdio>
@@ -26,6 +27,22 @@
 using namespace nr;
 
 static Shared g_sh;
+// What each port is called in the messages: LAN, LAN2, ... and, for a WAN
+// port, WAN or the name of its (first) uplink.
+static std::string g_port_name[MAX_PORTS];
+
+static void name_ports() {
+    const Config& c = g_sh.cfg;
+    unsigned lans = 0;
+    for (unsigned p = 0; p < c.nports; p++) {
+        if (c.ports[p].side == LAN) {
+            g_port_name[p] = lans++ ? "LAN" + std::to_string(lans) : "LAN";
+            continue;
+        }
+        for (unsigned u = c.nwan; u-- > 0;)
+            if (c.wan[u].port == p) g_port_name[p] = c.wan[u].name == "wan" ? "WAN" : c.wan[u].name;
+    }
+}
 
 static std::atomic<bool> g_print_stats{false};
 
@@ -60,9 +77,11 @@ static unsigned rss_bits(uint16_t port) {
 static const uint64_t V6_RSS = RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER |
                                RTE_ETH_RSS_NONFRAG_IPV6_TCP | RTE_ETH_RSS_NONFRAG_IPV6_UDP;
 
-// Returns true when an extra RX queue had to be created (see Shared::rx_extra).
-static bool port_init(Side side, uint16_t nrxq, uint16_t ntxq, bool rss) {
-    uint16_t port = g_sh.cfg.port[side];
+// Sets up one port of Config::ports. Returns true when an extra RX queue had
+// to be created (see Shared::rx_extra).
+static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
+    const Side side = g_sh.cfg.ports[pi].side;
+    uint16_t port = g_sh.cfg.ports[pi].id;
     rte_eth_dev_info info;
     if (rte_eth_dev_info_get(port, &info) != 0) die("rte_eth_dev_info_get");
     if (nrxq > info.max_rx_queues || ntxq > info.max_tx_queues) {
@@ -85,7 +104,8 @@ static bool port_init(Side side, uint16_t nrxq, uint16_t ntxq, bool rss) {
     // the packet as usual. Asked for only when a network of this side has
     // stacked tags.
     bool stacked = false;
-    for (unsigned i = 0; i < (side == LAN ? g_sh.cfg.nlan : 1u); i++) stacked = stacked || g_sh.cfg.net(side, i).tag.outer;
+    for (unsigned i = 0; i < g_sh.cfg.nets(side); i++)
+        stacked = stacked || (g_sh.cfg.net(side, i).port == pi && g_sh.cfg.net(side, i).tag.outer);
     bool qinq = stacked && rss && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_VLAN_EXTEND);
     if (qinq) conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_EXTEND;
     // The NIC verifies the IPv4 header checksum and says so in each buffer
@@ -100,12 +120,12 @@ static bool port_init(Side side, uint16_t nrxq, uint16_t ntxq, bool rss) {
     // shared (reference count 1) and has one segment.
     const bool fast_free = info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
     if (fast_free) conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
-    // Jumbo frames are a setting of the LAN port alone; the WAN port keeps
+    // Jumbo frames are a setting of the LAN ports alone; a WAN port keeps
     // dropping what is longer than a plain Ethernet frame.
     const uint32_t mtu = side == LAN ? g_sh.cfg.lan_mtu : WAN_MTU;
     if (mtu > WAN_MTU) {
         if (mtu > info.max_mtu) {
-            std::fprintf(stderr, "LAN port %u takes an MTU of %u at most\n", port, info.max_mtu);
+            std::fprintf(stderr, "%s port %u takes an MTU of %u at most\n", g_port_name[pi].c_str(), port, info.max_mtu);
             die("--lan-mtu is above what the LAN port supports");
         }
         conf.rxmode.mtu = mtu;
@@ -132,10 +152,10 @@ static bool port_init(Side side, uint16_t nrxq, uint16_t ntxq, bool rss) {
     rte_eth_rxq_info qi{};
     if (rte_eth_rx_queue_info_get(port, 0, &qi) == 0 && qi.scattered_rx)
         die("the port would split received frames over several buffers");
-    if (rte_eth_macaddr_get(port, &g_sh.mac[side]) != 0) die("rte_eth_macaddr_get");
-    g_sh.ll6[side] = link_local_of(g_sh.mac[side]);
+    if (rte_eth_macaddr_get(port, &g_sh.mac[pi]) != 0) die("rte_eth_macaddr_get");
+    g_sh.ll6[pi] = link_local_of(g_sh.mac[pi]);
 
-    const char* name = side == LAN ? "LAN" : "WAN";
+    const char* name = g_port_name[pi].c_str();
     char dev[RTE_ETH_NAME_MAX_LEN] = "?";
     rte_eth_dev_get_name_by_port(port, dev);
     std::printf("%s port %u is %s (%s)\n", name, port, dev, info.driver_name);
@@ -190,9 +210,9 @@ static bool port_init(Side side, uint16_t nrxq, uint16_t ntxq, bool rss) {
     std::printf("%s port %u: RSS key installed (%u bytes), redirection table %zu entries, steering on %s\n",
                 name, port, info.hash_key_size, reta.size(),
                 side == LAN ? "source address and port" : "destination address and port");
-    g_sh.steer.nic[side] = true;
+    g_sh.steer.nic[pi] = true;
     const uint64_t need6 = RTE_ETH_RSS_NONFRAG_IPV6_TCP | RTE_ETH_RSS_NONFRAG_IPV6_UDP;
-    g_sh.steer.v6_nic[side] = (info.flow_type_rss_offloads & need6) == need6 && (side == LAN || g_sh.steer.v6_sym);
+    g_sh.steer.v6_nic[pi] = (info.flow_type_rss_offloads & need6) == need6 && (side == LAN || g_sh.steer.v6_sym);
     return extra;
 }
 
@@ -204,9 +224,19 @@ static rte_ring* make_ring(const char* kind, unsigned a, unsigned b, unsigned si
     return r;
 }
 
-static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[2]) {
+static const char* why_down(unsigned up) {
+    switch (g_sh.up_why[up].load(std::memory_order_relaxed)) {
+    case UP_NO_LINK: return "no link";
+    case UP_NO_GATEWAY: return "the gateway does not answer";
+    case UP_NO_PROBE: return "the probe address does not answer";
+    default: return "not answering";
+    }
+}
+
+static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[][2]) {
+    const Config& c = g_sh.cfg;
     WorkerStats t;
-    uint64_t sessions = 0, mappings = 0, sessions6 = 0, pinned = 0;
+    uint64_t sessions = 0, mappings = 0, sessions6 = 0, pinned = 0, on_up[MAX_WAN] = {};
     std::printf("workers rx:");
     for (auto& w : ws) {
         const WorkerStats& s = w->st;
@@ -226,7 +256,9 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.v6_fwd += s.v6_fwd; t.nd_rx += s.nd_rx; t.ns_tx += s.ns_tx; t.ra_tx += s.ra_tx;
         t.fwd += s.fwd; t.dmz += s.dmz; t.fw_out += s.fw_out; t.fw_in += s.fw_in;
         t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
+        t.no_uplink += s.no_uplink; t.failover += s.failover; t.probe_tx += s.probe_tx;
         pinned += w->nat.pins_in_use();
+        for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w->nat.mappings_on(u);
     }
     std::printf("\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
                 t.rx, t.tx, t.tx_drop, t.handoff, t.handoff_wan, t.handoff_drop, t.rss_mismatch, t.hairpin, sessions, mappings);
@@ -236,6 +268,24 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
                 t.no_port, t.no_session, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
     std::printf("  arp rx %lu req_tx %lu neigh_wait %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
                 t.arp_rx, t.arp_req_tx, t.neigh_wait, t.local_echo, t.icmp_err, t.shaped, t.shape_drop, t.csum_sw);
+    // A worker's pool of public ports runs dry on its own, whatever the others
+    // have left: for each protocol, the pool with the smallest share still free.
+    std::printf("  public ports free, in the fullest pool:");
+    static const char* proto[P_COUNT] = {"tcp", "udp", "icmp"};
+    for (int p = 0; p < P_COUNT; p++) {
+        size_t low = 0, of = 0;
+        unsigned at = 0, on = 0;
+        bool any = false;
+        for (unsigned u = 0; u < c.nwan; u++)
+            for (auto& w : ws) {
+                const size_t f = w->nat.free_ports(static_cast<Proto>(p), u), n = w->nat.pool_ports(static_cast<Proto>(p), u);
+                // Fuller: a smaller share free (f / n below low / of), and a pool without any port before all.
+                if (any && !(n == 0 ? of != 0 : f * of < low * n)) continue;
+                low = f; of = n; at = w->id; on = u; any = true;
+            }
+        std::printf(" %s %zu of %zu (worker %u%s%s)%s", proto[p], low, of, at, c.nwan > 1 ? ", " : "",
+                    c.nwan > 1 ? c.wan[on].name.c_str() : "", p + 1 < P_COUNT ? "," : "\n");
+    }
     std::printf("  fragments: frag_fwd %lu frag_wait %lu frag_out %lu\n", t.frag_fwd, t.frag_wait, t.frag_out);
     if (g_sh.cfg.snat.active() || !g_sh.cfg.fw.empty())
         std::printf("  rules: port forwards %lu dmz host %lu | firewall drops out %lu in %lu\n", t.fwd, t.dmz, t.fw_out,
@@ -246,20 +296,27 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
     if (g_sh.cfg.v6)
         std::printf("  ipv6: forwarded %lu sessions %lu | nd rx %lu ns_tx %lu ra_tx %lu\n", t.v6_fwd, sessions6, t.nd_rx,
                     t.ns_tx, t.ra_tx);
-    for (Side sd : {LAN, WAN}) {
+    if (c.nwan > 1) {
+        const uint32_t alive = g_sh.up_mask.load(std::memory_order_relaxed);
+        std::printf("  uplinks:");
+        for (unsigned u = 0; u < c.nwan; u++)
+            std::printf(" %s %s (%lu mappings)%s", c.wan[u].name.c_str(), alive >> u & 1 ? "up" : "DOWN", on_up[u],
+                        u + 1 < c.nwan ? "," : "");
+        std::printf(" | failover %lu no_uplink %lu probe_tx %lu\n", t.failover, t.no_uplink, t.probe_tx);
+    }
+    for (unsigned p = 0; p < c.nports; p++) {
+        const uint16_t dev = c.ports[p].id;
         rte_eth_stats es{};
-        if (rte_eth_stats_get(g_sh.cfg.port[sd], &es) == 0)
+        if (rte_eth_stats_get(dev, &es) == 0)
             std::printf("  %s port: rx %lu tx %lu | rx missed %lu rx errors %lu rx no-buffer %lu tx errors %lu\n",
-                        sd == LAN ? "LAN" : "WAN", es.ipackets, es.opackets, es.imissed, es.ierrors, es.rx_nombuf,
-                        es.oerrors);
+                        g_port_name[p].c_str(), es.ipackets, es.opackets, es.imissed, es.ierrors, es.rx_nombuf, es.oerrors);
         // Name the driver counters behind a non-zero error total.
         if (es.ierrors || es.oerrors) {
-            int n = rte_eth_xstats_get(g_sh.cfg.port[sd], nullptr, 0);
+            int n = rte_eth_xstats_get(dev, nullptr, 0);
             if (n > 0) {
                 std::vector<rte_eth_xstat> xs(n);
                 std::vector<rte_eth_xstat_name> xn(n);
-                if (rte_eth_xstats_get(g_sh.cfg.port[sd], xs.data(), n) == n &&
-                    rte_eth_xstats_get_names(g_sh.cfg.port[sd], xn.data(), n) == n)
+                if (rte_eth_xstats_get(dev, xs.data(), n) == n && rte_eth_xstats_get_names(dev, xn.data(), n) == n)
                     for (int i = 0; i < n; i++)
                         if (xs[i].value && std::strstr(xn[i].name, "error") && std::strchr(xn[i].name, '_') &&
                             std::strcmp(xn[i].name, "rx_errors") && std::strcmp(xn[i].name, "tx_errors"))
@@ -268,11 +325,15 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         }
     }
     static const char* dir[2] = {"down", "up"};
-    for (int s = 0; s < 2; s++)
-        if (shapers[s])
-            std::printf("  shaper %s: sent %lu pkts %lu bytes, backlog %u pkts, drops codel %lu overflow %lu\n",
-                        dir[s], shapers[s]->sent_pkts, shapers[s]->sent_bytes, shapers[s]->q.backlog_pkts,
-                        shapers[s]->q.drops_codel, shapers[s]->q.drops_overflow);
+    for (unsigned u = 0; u < c.nwan; u++)
+        for (int sd = 0; sd < 2; sd++) {
+            const Shaper* sp = shapers[u][sd];
+            if (!sp) continue;
+            // With one uplink the line reads as it always did.
+            std::printf("  shaper %s%s%s: sent %lu pkts %lu bytes, backlog %u pkts, drops codel %lu overflow %lu\n",
+                        c.nwan > 1 ? c.wan[u].name.c_str() : "", c.nwan > 1 ? " " : "", dir[sd], sp->sent_pkts,
+                        sp->sent_bytes, sp->q.backlog_pkts, sp->q.drops_codel, sp->q.drops_overflow);
+        }
     std::fflush(stdout);
 }
 
@@ -285,17 +346,22 @@ struct Exporter {
     uint64_t failed = 0;  // attempts since the last one that worked
     bool worked = false;
 
-    void run(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[2], const int link_up[2],
-             const uint32_t link_mbps[2]) {
+    void run(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[][2], const int* link_up,
+             const uint32_t* link_mbps) {
+        const Config& c = g_sh.cfg;
         MetricsInput in;
-        in.cfg = &g_sh.cfg;
+        in.cfg = &c;
         for (auto& w : ws) in.workers.push_back(w.get());
-        for (Side s : {LAN, WAN}) {
-            in.shaper[s] = shapers[s];
-            in.port[s].valid = rte_eth_stats_get(g_sh.cfg.port[s], &in.port[s].st) == 0;
-            in.port[s].link_up = link_up[s] == 1;
-            in.port[s].speed_mbps = link_mbps[s];
+        for (unsigned u = 0; u < c.nwan; u++)
+            for (int s = 0; s < 2; s++) in.shaper[u][s] = shapers[u][s];
+        in.nports = c.nports;
+        for (unsigned p = 0; p < c.nports; p++) {
+            in.port[p].valid = rte_eth_stats_get(c.ports[p].id, &in.port[p].st) == 0;
+            in.port[p].link_up = link_up[p] == 1;
+            in.port[p].speed_mbps = link_mbps[p];
+            for (char ch : g_port_name[p]) in.port[p].name += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         }
+        in.up_mask = g_sh.up_mask.load(std::memory_order_relaxed);
         in.mbufs_in_use = rte_mempool_in_use_count(g_sh.pool);
         in.mbufs_total = g_sh.pool->size;
         in.resource = resource;
@@ -318,14 +384,19 @@ struct Exporter {
 };
 
 // What `systemctl status` shows under the service.
-static void notify_status(unsigned nw, const int link_up[2], const uint32_t link_mbps[2]) {
-    char b[160];
-    int n = std::snprintf(b, sizeof b, "STATUS=%u worker(s)", nw);
-    for (Side s : {LAN, WAN}) {
-        if (link_up[s] == 1) n += std::snprintf(b + n, sizeof b - n, ", %s link up %u Mbit/s", s == LAN ? "LAN" : "WAN", link_mbps[s]);
-        else n += std::snprintf(b + n, sizeof b - n, ", %s link down", s == LAN ? "LAN" : "WAN");
+static void notify_status(unsigned nw, const int* link_up, const uint32_t* link_mbps) {
+    const Config& c = g_sh.cfg;
+    std::string b = "STATUS=" + std::to_string(nw) + " worker(s)";
+    for (unsigned p = 0; p < c.nports; p++) {
+        if (link_up[p] == 1) b += ", " + g_port_name[p] + " link up " + std::to_string(link_mbps[p]) + " Mbit/s";
+        else b += ", " + g_port_name[p] + " link down";
     }
-    sd_notify(b);
+    if (c.nwan > 1) {
+        const uint32_t alive = g_sh.up_mask.load(std::memory_order_relaxed);
+        for (unsigned u = 0; u < c.nwan; u++)
+            if (!(alive >> u & 1)) b += ", uplink " + c.wan[u].name + " down";
+    }
+    sd_notify(b.c_str());
 }
 
 int main(int argc, char** argv) {
@@ -358,7 +429,7 @@ int main(int argc, char** argv) {
     std::vector<unsigned> lcores;
     unsigned lc;
     RTE_LCORE_FOREACH_WORKER(lc) lcores.push_back(lc);
-    bool shaping = cfg.shape_bps[LAN] || cfg.shape_bps[WAN];
+    bool shaping = cfg.shaped(LAN) || cfg.shaped(WAN);
     // The number of workers is what --workers says and never follows the
     // lcore list or the shaper: the redirection tables and the public port
     // pools are built from it. Lcores after the main one are taken in order:
@@ -379,8 +450,12 @@ int main(int argc, char** argv) {
     g_sh.nworkers = nw;
     g_sh.tx = eth_tx;
 
-    if (!rte_eth_dev_is_valid_port(cfg.port[LAN]) || !rte_eth_dev_is_valid_port(cfg.port[WAN]))
-        die("LAN or WAN port id does not exist");
+    name_ports();
+    for (unsigned p = 0; p < cfg.nports; p++)
+        if (!rte_eth_dev_is_valid_port(cfg.ports[p].id)) {
+            std::fprintf(stderr, "%s port: there is no DPDK port %u\n", g_port_name[p].c_str(), cfg.ports[p].id);
+            die("LAN or WAN port id does not exist");
+        }
     // One pool for everything, and one frame per buffer: with jumbo frames on
     // the LAN every buffer is as large as the longest frame, wherever it is
     // used. (Buffers of two sizes would need two pools, and a transmit queue
@@ -389,12 +464,12 @@ int main(int argc, char** argv) {
     // up to the 128 bytes some of them (i40e) round the buffer down to.
     const uint32_t room = cfg.lan_mtu > WAN_MTU ? RTE_ALIGN_CEIL(cfg.lan_mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 8, 128u)
                                                 : RTE_MBUF_DEFAULT_DATAROOM;
-    // What can sit in the rings of both ports at once (1024 descriptors per
-    // queue), below which a queue could be left without buffers.
-    const uint32_t in_rings = (nw + (nw + (shaping ? 1 : 0))) * 2 * 1024;
-    const uint32_t nbuf = cfg.mbufs ? cfg.mbufs : 16384 + nw * 8192 + (shaping ? 24576 : 0);
+    // What can sit in the rings of all the ports at once (1024 descriptors
+    // per queue), below which a queue could be left without buffers.
+    const uint32_t in_rings = (nw + (nw + (shaping ? 1 : 0))) * cfg.nports * 1024;
+    const uint32_t nbuf = cfg.mbufs ? cfg.mbufs : 16384 + nw * 4096 * cfg.nports + (shaping ? 24576 : 0);
     if (nbuf < in_rings + 2048) {
-        std::fprintf(stderr, "--mbufs %u: the rings of the two ports alone can hold %u buffers\n", nbuf, in_rings);
+        std::fprintf(stderr, "--mbufs %u: the rings of the %u ports alone can hold %u buffers\n", nbuf, cfg.nports, in_rings);
         die("--mbufs is too low for this number of workers");
     }
     g_sh.pool = rte_pktmbuf_pool_create("nr_pool", nbuf, 256, 0, static_cast<uint16_t>(RTE_PKTMBUF_HEADROOM + room),
@@ -408,41 +483,82 @@ int main(int argc, char** argv) {
     }
     if (!shaper_register_meta()) die("mbuf dynfield");
 
-    // The steering model must use each port's real redirection table size.
-    unsigned lan_bits = nw > 1 ? rss_bits(cfg.port[LAN]) : 0, wan_bits = nw > 1 ? rss_bits(cfg.port[WAN]) : 0;
-    g_sh.steer.init(nw, lan_bits ? lan_bits : 9, wan_bits ? wan_bits : 9, cfg.nat_ip);
+    // The steering model must use the real redirection table size of the
+    // ports. There is one key and one model per side, so the ports of one
+    // side that steer must agree on that size (those of one card do).
+    unsigned bits[2] = {0, 0}, port_bits[MAX_PORTS] = {};
+    for (unsigned p = 0; p < cfg.nports; p++) {
+        const Side sd = cfg.ports[p].side;
+        port_bits[p] = nw > 1 ? rss_bits(cfg.ports[p].id) : 0;
+        if (!port_bits[p]) continue;
+        if (bits[sd] && bits[sd] != port_bits[p]) {
+            std::fprintf(stderr, "%s port: a redirection table of %u entries, another %s port has %u\n",
+                         g_port_name[p].c_str(), 1u << port_bits[p], sd == LAN ? "LAN" : "WAN", 1u << bits[sd]);
+            die("the ports of one side must have RSS redirection tables of the same size");
+        }
+        bits[sd] = port_bits[p];
+    }
+    rte_be32_t nat_ips[MAX_WAN];
+    for (unsigned u = 0; u < cfg.nwan; u++) nat_ips[u] = cfg.wan[u].nat_ip;
+    g_sh.steer.init(nw, bits[LAN] ? bits[LAN] : 9, bits[WAN] ? bits[WAN] : 9, nat_ips, cfg.nwan);
     uint16_t ntxq = static_cast<uint16_t>(nw + (shaping ? 1 : 0));
-    g_sh.rx_extra[LAN] = port_init(LAN, static_cast<uint16_t>(nw), ntxq, lan_bits != 0);
-    g_sh.rx_extra[WAN] = port_init(WAN, static_cast<uint16_t>(nw), ntxq, wan_bits != 0);
+    for (unsigned p = 0; p < cfg.nports; p++)
+        g_sh.rx_extra[p] = port_init(p, static_cast<uint16_t>(nw), ntxq, port_bits[p] != 0);
 
     // The networks of each port and how their frames are tagged.
-    for (Side s : {LAN, WAN})
-        for (unsigned i = 0; i < (s == LAN ? cfg.nlan : 1u); i++) {
-            const Net& n = cfg.net(s, i);
+    for (Side sd : {LAN, WAN})
+        for (unsigned i = 0; i < cfg.nets(sd); i++) {
+            const Net& n = cfg.net(sd, i);
             char a[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &n.ip, a, sizeof a);
-            std::printf("%s network %s/%d: ", s == LAN ? "LAN" : "WAN", a, __builtin_popcount(n.mask));
+            std::printf("%s network %s/%d", sd == LAN ? "LAN" : "WAN", a, __builtin_popcount(n.mask));
+            if (cfg.nports > 2) std::printf(" on the %s port", g_port_name[n.port].c_str());
+            std::printf(": ");
             if (!n.tag.vid) std::printf("untagged frames\n");
             else if (!n.tag.outer) std::printf("VLAN %u, priority %u\n", n.tag.vid, n.tag.prio);
             else std::printf("VLAN %u inside VLAN %u (outer tag type 0x%04x), priority %u\n", n.tag.vid, n.tag.outer,
                              cfg.outer_tpid, n.tag.prio);
         }
+    if (cfg.nwan > 1) {
+        for (unsigned u = 0; u < cfg.nwan; u++) {
+            const Uplink& up = cfg.wan[u];
+            char g[INET_ADDRSTRLEN], pa[INET_ADDRSTRLEN], pr[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &up.gw, g, sizeof g);
+            inet_ntop(AF_INET, &up.nat_ip, pa, sizeof pa);
+            std::printf("uplink %s: public address %s, gateway %s, priority %u, weight %u, alive while the link is up, "
+                        "the gateway answers", up.name.c_str(), pa, g, up.priority, up.weight);
+            if (up.probe) std::printf(" and %s answers a ping", inet_ntop(AF_INET, &up.probe, pr, sizeof pr));
+            std::printf("\n");
+        }
+        for (const UplinkRule& r : cfg.up_rules) {
+            char a[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &r.src.ip, a, sizeof a);
+            std::printf("hosts %s/%d use uplink %s%s\n", a, __builtin_popcount(r.src.mask), cfg.wan[r.up].name.c_str(),
+                        r.only ? " and no other" : " while it is alive");
+        }
+        std::printf("when a better uplink is alive again, existing mappings %s\n",
+                    cfg.failback_move ? "move back to it at once" : "stay where they are");
+    }
     if (cfg.nlan > 1) std::printf("the %u LAN networks are not routed to each other\n", cfg.nlan);
 
     if (cfg.v6) {
         char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
-        for (Side s : {LAN, WAN}) {
-            inet_ntop(AF_INET6, g_sh.ll6[s].b, a, sizeof a);
-            std::printf("%s port IPv6: %s", s == LAN ? "LAN" : "WAN", a);
-            for (unsigned i = 0; i < (s == LAN ? cfg.nlan : 1u); i++) {
-                const Net& n = cfg.net(s, i);
-                if (!n.plen6) continue;
+        bool nic = true;
+        for (unsigned p = 0; p < cfg.nports; p++) {
+            const Side sd = cfg.ports[p].side;
+            // IPv6 uses the LAN ports and the port of one uplink.
+            if (sd == WAN && cfg.wan[cfg.up6].port != p) continue;
+            nic = nic && g_sh.steer.v6_nic[p];
+            inet_ntop(AF_INET6, g_sh.ll6[p].b, a, sizeof a);
+            std::printf("%s port IPv6: %s", g_port_name[p].c_str(), a);
+            for (unsigned i = 0; i < cfg.nets(sd); i++) {
+                const Net& n = cfg.net(sd, i);
+                if (!n.plen6 || n.port != p) continue;
                 inet_ntop(AF_INET6, n.ip6.b, b, sizeof b);
                 std::printf(" and %s/%u", b, n.plen6);
             }
             std::printf("\n");
         }
-        bool nic = g_sh.steer.v6_nic[LAN] && g_sh.steer.v6_nic[WAN];
         std::printf("IPv6: firewall %s, router advertisements %s, flows %s\n", cfg.fw6 ? "on" : "off",
                     cfg.ra ? "on" : "off",
                     !cfg.fw6 ? "stateless (any worker forwards)"
@@ -454,16 +570,17 @@ int main(int argc, char** argv) {
         char a[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &f.host, a, sizeof a);
         unsigned span = f.pub_last - f.pub_first;
+        const std::string on = cfg.nwan > 1 ? " on uplink " + cfg.wan[f.up].name : "";
         if (span)
-            std::printf("forward %s %u-%u -> %s:%u-%u\n", f.proto == P_TCP ? "tcp" : "udp", f.pub_first, f.pub_last, a,
-                        f.in_first, f.in_first + span);
+            std::printf("forward %s %u-%u -> %s:%u-%u%s\n", f.proto == P_TCP ? "tcp" : "udp", f.pub_first, f.pub_last, a,
+                        f.in_first, f.in_first + span, on.c_str());
         else
-            std::printf("forward %s %u -> %s:%u\n", f.proto == P_TCP ? "tcp" : "udp", f.pub_first, a, f.in_first);
+            std::printf("forward %s %u -> %s:%u%s\n", f.proto == P_TCP ? "tcp" : "udp", f.pub_first, a, f.in_first, on.c_str());
     }
     if (cfg.snat.dmz) {
         char a[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &cfg.snat.dmz, a, sizeof a);
-        std::printf("DMZ host %s\n", a);
+        std::printf("DMZ host %s%s\n", a, cfg.nwan > 1 ? (" on uplink " + cfg.wan[cfg.snat.dmz_up].name).c_str() : "");
     }
     if (!cfg.fw.empty()) std::printf("firewall: %zu rule(s)\n", cfg.fw.count());
     for (const Prefix4& r : cfg.portmap) {
@@ -475,10 +592,11 @@ int main(int argc, char** argv) {
     for (unsigned a = 0; a < nw; a++)
         for (unsigned b = 0; b < nw; b++)
             if (a != b) g_sh.handoff[a][b] = make_ring("ho", a, b, 2048);
-    Shaper* shapers[2] = {nullptr, nullptr};
+    Shaper* shapers[MAX_WAN][2] = {};
     for (int s = 0; s < 2; s++) {
-        if (!cfg.shape_bps[s]) continue;
-        shapers[s] = new Shaper(cfg.shape_bps[s], cfg.shape_overhead);
+        if (!cfg.shaped(static_cast<Side>(s))) continue;
+        for (unsigned u = 0; u < cfg.nwan; u++)
+            if (cfg.wan[u].shape_bps[s]) shapers[u][s] = new Shaper(cfg.wan[u].shape_bps[s], cfg.shape_overhead);
         for (unsigned w = 0; w < nw; w++) g_sh.shape[w][s] = make_ring(s == LAN ? "sd" : "su", w, 0, 1024);
     }
 
@@ -505,7 +623,7 @@ int main(int argc, char** argv) {
     std::signal(SIGUSR1, on_usr1);
     for (unsigned w = 0; w < nw; w++)
         rte_eal_remote_launch([](void* p) { return static_cast<Worker*>(p)->run(); }, workers[w].get(), lcores[w]);
-    struct ShArg { Shaper** s; uint16_t q; } sharg{shapers, static_cast<uint16_t>(nw)};
+    struct ShArg { Shaper* (*s)[2]; uint16_t q; } sharg{shapers, static_cast<uint16_t>(nw)};
     if (shaping)
         rte_eal_remote_launch([](void* p) {
             auto* a = static_cast<ShArg*>(p);
@@ -513,8 +631,8 @@ int main(int argc, char** argv) {
             return 0;
         }, &sharg, shaper_lcore);
 
-    std::printf("dpdk-nat-router: %u worker(s)%s, filtering %s\n", nw, shaping ? " + shaper" : "",
-                cfg.eif ? "endpoint-independent" : "address-and-port-dependent");
+    std::printf("dpdk-nat-router: %u worker(s)%s, %u port(s), %u uplink(s), filtering %s\n", nw, shaping ? " + shaper" : "",
+                cfg.nports, cfg.nwan, cfg.eif ? "endpoint-independent" : "address-and-port-dependent");
     std::fflush(stdout);
     // Under a service manager (Type=notify): the ports are set up and the
     // workers run. With WatchdogSec= it also expects a sign of life, which it
@@ -526,21 +644,41 @@ int main(int argc, char** argv) {
                     2 * STALL_MS / 1000);
     sd_notify("READY=1");
     uint64_t last = clock_ms(), last_export = last - cfg.otlp_interval_s * 1000ull, last_alive = last;
-    int link_up[2] = {-1, -1};
-    uint32_t link_mbps[2] = {0, 0};
+    int link_up[MAX_PORTS];
+    bool link_changed_once[MAX_PORTS] = {};
+    uint32_t link_mbps[MAX_PORTS] = {};
+    for (int& l : link_up) l = -1;
+    uint32_t alive = cfg.all_up();
     bool stalled = false;
     while (!g_sh.stop.load()) {
         rte_delay_us_sleep(100000);
         bool link_changed = false;
-        for (Side s : {LAN, WAN}) {
+        for (unsigned p = 0; p < cfg.nports; p++) {
             rte_eth_link link{};
-            if (rte_eth_link_get_nowait(cfg.port[s], &link) != 0 || link.link_status == link_up[s]) continue;
-            link_up[s] = link.link_status;
-            link_mbps[s] = link.link_status ? link.link_speed : 0;
+            if (rte_eth_link_get_nowait(cfg.ports[p].id, &link) != 0 || link.link_status == link_up[p]) continue;
+            link_up[p] = link.link_status;
+            link_mbps[p] = link.link_status ? link.link_speed : 0;
+            // What the watch on the uplinks reads (uplink.cpp). A port is not
+            // taken for down before it has been seen up once: some devices
+            // report no link for a while after the start.
+            g_sh.link_down[p].store(!link.link_status && link_changed_once[p], std::memory_order_relaxed);
+            link_changed_once[p] = link_changed_once[p] || link.link_status;
             link_changed = true;
-            if (link.link_status) std::printf("%s port link up, %u Mbit/s\n", s == LAN ? "LAN" : "WAN", link.link_speed);
-            else std::printf("%s port link down\n", s == LAN ? "LAN" : "WAN");
+            if (link.link_status) std::printf("%s port link up, %u Mbit/s\n", g_port_name[p].c_str(), link.link_speed);
+            else std::printf("%s port link down\n", g_port_name[p].c_str());
             std::fflush(stdout);
+        }
+        // The verdict of the watch on the uplinks, said when it changes.
+        if (const uint32_t now_alive = g_sh.up_mask.load(std::memory_order_relaxed) & cfg.all_up(); now_alive != alive) {
+            for (unsigned u = 0; u < cfg.nwan; u++) {
+                if (!((alive ^ now_alive) >> u & 1)) continue;
+                if (now_alive >> u & 1) std::printf("uplink %s is alive again\n", cfg.wan[u].name.c_str());
+                else std::printf("uplink %s is down: %s\n", cfg.wan[u].name.c_str(), why_down(u));
+            }
+            if (!now_alive) std::printf("no uplink is alive: traffic goes on as if all were\n");
+            std::fflush(stdout);
+            alive = now_alive;
+            link_changed = true;
         }
         if (link_changed) notify_status(nw, link_up, link_mbps);
         bool asked = g_print_stats.exchange(false);  // SIGUSR1
@@ -583,7 +721,7 @@ int main(int argc, char** argv) {
     rte_eal_mp_wait_lcore();
     print_stats(workers, shapers);
     if (exporting) exporter.run(workers, shapers, link_up, link_mbps);  // the final values
-    for (Side s : {LAN, WAN}) rte_eth_dev_stop(cfg.port[s]);
+    for (unsigned p = 0; p < cfg.nports; p++) rte_eth_dev_stop(cfg.ports[p].id);
     workers.clear();  // while the EAL is alive: a worker frees the packets it still holds for a neighbour
     rte_eal_cleanup();
     return 0;

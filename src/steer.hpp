@@ -14,6 +14,13 @@
 // are per port. Nothing card-wide (hash input set, hash function) is touched,
 // so this works with LAN and WAN on two ports of the same card.
 //
+// There is one key per side, whatever the number of ports: every LAN port
+// gets the LAN key and every WAN port the WAN key. An inside endpoint is then
+// owned by the same worker whichever LAN port its network is on, and each
+// uplink has its own public address, so its own table of who owns which
+// public port. The ports of one side must have redirection tables of one
+// size (those of one card always do).
+//
 // IPv6 is forwarded without translation, so its state (the firewall session)
 // belongs to a flow, not to an endpoint, and the two directions of a flow must
 // reach the same worker. The two keys cannot be made equal: their first 127
@@ -52,24 +59,26 @@ struct Steering {
     unsigned bits[2] = {9, 9};               // log2(redirection table size), per side
     uint8_t key[2][KEY_LEN];                 // RSS key to program on each port
     std::vector<uint16_t> reta[2];           // hash low bits -> RX queue (= worker)
-    // Public port (host order) -> the worker the WAN port delivers it to. All
-    // ports are listed, not only those of the NAT pool: a forward or the DMZ
-    // host may use any of them.
-    uint8_t pub[65536];
+    // Per uplink: public port (host order) -> the worker the WAN port
+    // delivers it to, for the public address of that uplink. All ports are
+    // listed, not only those of the NAT pool: a forward or the DMZ host may
+    // use any of them.
+    uint8_t pub[MAX_WAN][65536];
     // IPv6: true when both ports have the same table size, so that the keys
     // could be made to agree on every flow (see extend_v6).
     bool v6_sym = false;
-    // Whether the NIC of each side is expected to deliver IPv6 TCP and UDP to
-    // owner6(). Set by whoever programs the ports; without it IPv6 still
-    // works, through the hand-off rings.
-    bool v6_nic[2] = {false, false};
-    // Whether the port of each side steers at all (it has RSS and took the
-    // key): the queue a packet arrives on then means something even when the
-    // NIC attached no hash to it.
-    bool nic[2] = {false, false};
+    // Per port (index in Config::ports): whether its NIC is expected to
+    // deliver IPv6 TCP and UDP to owner6(). Set by whoever programs the
+    // ports; without it IPv6 still works, through the hand-off rings.
+    bool v6_nic[MAX_PORTS] = {};
+    // Per port: whether it steers at all (it has RSS and took the key): the
+    // queue a packet arrives on then means something even when the NIC
+    // attached no hash to it.
+    bool nic[MAX_PORTS] = {};
 
-    // lan_bits / wan_bits: log2 of each port's redirection table size.
-    void init(unsigned workers, unsigned lan_bits, unsigned wan_bits, rte_be32_t nat_ip) {
+    // lan_bits / wan_bits: log2 of the redirection table size of the ports of
+    // each side. nat_ip: the public address of each of the nwan uplinks.
+    void init(unsigned workers, unsigned lan_bits, unsigned wan_bits, const rte_be32_t* nat_ip, unsigned nwan) {
         n = workers;
         bits[LAN] = lan_bits;
         bits[WAN] = wan_bits;
@@ -97,13 +106,18 @@ struct Steering {
                 t6[off] = static_cast<uint8_t>(v);
                 v6_tab_[off][v] = static_cast<uint16_t>(toeplitz(key[LAN], KEY_LEN, t6, 36) & mask(LAN));
             }
-        std::memset(t, 0, sizeof t);
-        std::memcpy(t + 4, &nat_ip, 4);               // WAN: dst ip = bytes 4..7, dst port = bytes 10..11
-        for (unsigned p = 0; p < 65536; p++) {
-            t[10] = static_cast<uint8_t>(p >> 8);
-            t[11] = static_cast<uint8_t>(p);
-            pub[p] = static_cast<uint8_t>(reta[WAN][toeplitz(key[WAN], KEY_LEN, t, 12) & mask(WAN)]);
+        for (unsigned u = 0; u < nwan && u < MAX_WAN; u++) {
+            std::memset(t, 0, sizeof t);
+            std::memcpy(t + 4, &nat_ip[u], 4);        // WAN: dst ip = bytes 4..7, dst port = bytes 10..11
+            for (unsigned p = 0; p < 65536; p++) {
+                t[10] = static_cast<uint8_t>(p >> 8);
+                t[11] = static_cast<uint8_t>(p);
+                pub[u][p] = static_cast<uint8_t>(reta[WAN][toeplitz(key[WAN], KEY_LEN, t, 12) & mask(WAN)]);
+            }
         }
+    }
+    void init(unsigned workers, unsigned lan_bits, unsigned wan_bits, rte_be32_t nat_ip) {
+        init(workers, lan_bits, wan_bits, &nat_ip, 1);
     }
     uint32_t mask(Side s) const { return (1u << bits[s]) - 1; }
     // Queue the NIC of that side selects for a packet whose RSS hash is h.

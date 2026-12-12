@@ -13,7 +13,7 @@ if [ -z "$DEST" ] && command -v systemctl >/dev/null 2>&1; then systemctl disabl
         usr/local/?*) rm -f -- "$DEST/usr/local/${f#usr/local/}" ;;
     esac
 done
-for d in lib/natrouter share/natrouter/grafana share/natrouter share/doc/natrouter; do
+for d in lib/natrouter share/natrouter/grafana share/natrouter/prometheus share/natrouter share/doc/natrouter; do
     rmdir "$DEST/usr/local/$d" 2>/dev/null || true
 done
 if [ -z "$DEST" ] && command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi

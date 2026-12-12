@@ -1,19 +1,25 @@
 # dpdk-nat-router
 
-A two-port router on DPDK (C++20). IPv4 goes through NAT:
+A router on DPDK (C++20), on two ports or more. IPv4 goes through NAT:
 endpoint-independent mapping, one private NAT table per worker core, ARP,
 ICMP, hairpinning, port forwards and a DMZ host, ports opened at a host's
 request (NAT-PMP, PCP), fragments translated without reassembly. IPv6 is forwarded
 untranslated behind a stateful firewall, with neighbour discovery and
 router advertisements. Firewall rules cover both. An optional FQ-CoDel
 traffic shaper runs on its own core. Each port can be on an 802.1Q VLAN,
-with a priority or two stacked tags, and the LAN port can carry several
+with a priority or two stacked tags, and a LAN port can carry several
 networks, each on its own VLAN with its own subnet.
 
+It can have several uplinks (dual WAN, up to four): the LAN hosts are
+shared between them by priority and weight, tied to one by rules, and moved
+to another when theirs dies. LAN networks and uplinks go on whichever ports
+of the machine they are given, so a four-port card can be two LAN ports and
+two uplinks.
+
 The NIC itself delivers every TCP and UDP packet to the core that owns its
-NAT state: each port gets a crafted RSS key, so the LAN port steers on the
-source endpoint and the WAN port on the destination endpoint. This works with
-both ports on the same Intel X710. For IPv6, where the state belongs to a
+NAT state: each port gets a crafted RSS key, so a LAN port steers on the
+source endpoint and a WAN port on the destination endpoint. This works with
+all ports on the same Intel X710. For IPv6, where the state belongs to a
 flow, the same two keys make both ports select the same core for the two
 directions of a flow.
 
@@ -38,8 +44,9 @@ installed here). For another machine, see "Install on another machine".
 
 ```sh
 ./build/unit-tests              # no privileges, no hugepages, no NIC
-./build/bench [LCORE]           # cost of the packet path per packet, no NIC (SPEC, section 3)
+./build/bench [LCORE] [instr]   # cost of the packet path per packet, no NIC; instr: in instructions (SPEC, section 3)
 sudo tests/e2e-netns.sh         # real traffic through TAP devices and network namespaces
+sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sharing, rules, failover, failback
 
 # the same end-to-end test without root, inside a user namespace
 unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
@@ -49,6 +56,7 @@ sudo ethtool -x eno3np0 | tests/nic-rss-check.py eno3np0 192.168.1.15
 
 tests/systemd-test.sh           # the router as a service of the user's systemd: READY, status, watchdog, stop
 tests/bind-helper-test.sh       # natrouter-bind against a made-up /sys
+tests/hugepages-helper-test.sh  # natrouter-hugepages against a made-up /sys
 tests/telemetry-check.sh        # read-only: the router's series in the Prometheus it exports to
 ```
 
@@ -151,6 +159,47 @@ shape-up 90                                  # Mbit/s
 shape-down 900
 ```
 
+That is a whole router. A fuller file, for a home network with a guest
+VLAN, a server reachable from outside and metrics:
+
+```
+# natrouter.conf
+
+# EAL options, on as many "eal" lines as wanted. Six lcores: lcore 0 prints
+# the statistics, 1 to 4 are the four workers, 5 is the shaper.
+eal -l 0-5
+eal -a 0000:04:00.0 -a 0000:04:00.1          # the two ports; the service binds these to vfio-pci
+
+lan-port 0                                   # a port number, or a device name such as 0000:04:00.0
+wan-port 1
+workers 4
+
+lan-ip 192.168.10.1/24
+lan-net 20=192.168.20.1/24                   # one more LAN network, for guests, on VLAN 20
+wan-ip 203.0.113.2/24
+wan-gw 203.0.113.1
+
+shape-up 90                                  # Mbit/s; either one takes the extra lcore
+shape-down 900
+
+# A setting that may be given several times is one line each time.
+forward tcp:443:192.168.10.5                 # public port 443 to the same port of that host
+forward tcp:2222:192.168.10.5:22             # public port 2222 to its port 22
+portmap 192.168.10.0/24                      # these hosts may ask for a port themselves; guests may not
+
+# Firewall rules, the first match decides. The value runs to the end of the
+# line, so nothing is quoted. A rule names a LAN host by its inside address.
+fw out deny tcp to any port 25
+fw in allow tcp from 198.51.100.0/24 to 192.168.10.5 port 22
+fw in deny tcp to 192.168.10.5 port 22
+
+otlp-endpoint http://127.0.0.1:9090/api/v1/otlp/v1/metrics
+stats-interval 0                             # statistics only on SIGUSR1 and at the end
+```
+
+`natrouter.conf.example` has the remaining settings (IPv6, jumbo frames, the
+DMZ host), commented out, and `build/natrouter -- --help` lists them all.
+
 - One setting per line: its name, then its value up to the end of the
   line. A `#` at the start of a line or after a space starts a comment. A
   setting that may be given several times (`forward`, `fw`, `lan-net`) is
@@ -189,14 +238,107 @@ shape-down 900
   prints which at start); `bad_csum` counts the packets dropped for it and
   `csum_sw` the headers the router had to compute itself, which on the
   X710 should stay near zero.
+- A UDP flow is forgotten after 120 s without a packet (`--udp-timeout`),
+  and sooner in two cases: after 30 s when only one side ever sent
+  (`--udp-unanswered-timeout`), and after 10 s when it goes to port 53,
+  a DNS query (`--udp-dns-timeout`). Each flow holds a public port of its
+  worker until then, and DNS makes most of the short ones. Neither is ever
+  longer than `--udp-timeout`; give them its value to treat every UDP flow
+  alike, for instance `--udp-dns-timeout 120` on a LAN with a VPN that
+  runs over port 53 (SPEC, section 4).
+- Each worker has its own pool of public ports for each protocol (and each
+  uplink), a quarter of the range with four workers, and cannot use
+  another worker's. The statistics show the pool closest to empty: `public
+  ports free, in the fullest pool: tcp 16101 of 16128 (worker 2), udp ...`.
+  At 0 that worker drops the packets of new inside endpoints (`no_port`
+  among the drops); `no_session` is the same for its session table
+  (`--max-sessions`). Both should stay at 0.
 - The first packets to a neighbour whose address is not resolved yet wait
   for the ARP or neighbour discovery answer, up to 8 per worker and
   neighbour, for 3 s at most. `neigh_wait` counts the packets that waited,
   `neigh_miss` those dropped because no answer came or there was no room
   (SPEC, section 5).
 - `--lan-port` and `--wan-port` take a port number or a device name
-  (`0000:04:00.1`, `net_tap0`). The router prints each link change
+  (`0000:04:00.1`, `net_tap0`): any two ports of a card with more. Ports
+  the router is not given are left alone. The router prints each link change
   (`WAN port link up, 1000 Mbit/s`).
+- Several uplinks (dual WAN), and networks on any port. A router with one
+  uplink is described by `--wan-port`, `--wan-ip` and `--wan-gw`, as above.
+  With more, each uplink is a line: its name, then what it has.
+
+  ```
+  eal -l 0-5 -a 0000:04:00.0 -a 0000:04:00.1 -a 0000:04:00.2 -a 0000:04:00.3
+
+  lan-port 0
+  lan-ip 192.168.10.1/24
+  lan-net untagged=192.168.20.1/24 port=1       # a second LAN network, on a port of its own
+
+  uplink fibre port=2 ip=203.0.113.2/24  gw=203.0.113.1  probe=1.1.1.1 up=90 down=900
+  uplink lte   port=3 ip=198.51.100.2/24 gw=198.51.100.1 probe=1.1.1.1 priority=2
+
+  uplink-rule 192.168.10.50 lte only            # this host by lte and by nothing else
+  uplink-rule 192.168.20.0/24 fibre             # these hosts by fibre, while it is alive
+  forward tcp:8080:192.168.10.5:80@fibre
+  ```
+
+  | Key of an uplink | Meaning |
+  |---|---|
+  | `port=` `ip=` `gw=` | its port (number or device name), the router's address and subnet there, the gateway. Required |
+  | `priority=` | 1 to 255, default 1. The alive uplinks with the lowest number carry the traffic; the others are backups |
+  | `weight=` | 1 to 1000, default 1. Uplinks of the same priority share the LAN hosts in proportion to their weights |
+  | `probe=ADDR` | an address behind the uplink that answers ping; the uplink is alive only while it does |
+  | `vlan=` `nat=` | its VLAN (as `--wan-vlan`), and the public address NAT uses when it is not `ip=` |
+  | `up=` `down=` | shaping of this uplink, in Mbit/s (as `--shape-up`, `--shape-down`) |
+  | `ip6=` `gw6=` | IPv6 (as `--wan-ip6`, `--wan-gw6`); on one uplink only |
+
+  A second line with the same name changes that uplink (`--config
+  natrouter.conf --uplink "lte priority=1"`). `--wan-ip` and the other
+  `--wan-...` settings describe an uplink named `wan`, and `--shape-up`
+  and `--shape-down` are its limits. Up to 4 uplinks and 8 ports.
+
+  - The traffic is shared by LAN host, not by connection: every flow of a
+    host leaves by the same uplink, with one public address, so the
+    mappings stay endpoint-independent and an application that opens
+    several connections is seen from one address. `priority=2` on one of
+    two uplinks makes it a backup; the same priority on both shares the
+    hosts, half each or by `weight=`.
+  - `--uplink-rule "ADDR[/LEN] NAME"` ties hosts to an uplink; the first
+    rule that matches decides. When that uplink is dead they go where the
+    other hosts go, unless the rule ends with `only`: then they wait for
+    it (`no_uplink` counts their packets).
+  - An uplink is alive while its port has link, its gateway answers ARP
+    and, with `probe=`, that address answers ping. The router asks every
+    second: three rounds without an answer and the uplink is dead (at once
+    when the link goes down), three good rounds and it is alive again.
+    Give a probe address: without one, an access box whose own line is
+    down still looks alive. The router says what it finds (`uplink lte is
+    down: the probe address does not answer`), and with no uplink alive it
+    carries on as if all were, so a wrong verdict never cuts everything.
+  - When an uplink dies its hosts get new mappings on another one at their
+    next packet. Connections that were open through the dead uplink are
+    lost, as they would be anyway; new ones work at once. When it comes
+    back, `--failback keep` (the default) leaves the existing mappings
+    where they are and only new ones use the better uplink again;
+    `--failback move` moves each mapping back at its next packet, which
+    cuts the connections made meanwhile.
+  - A forward and the DMZ host belong to one uplink, named after an `@`
+    (`--forward tcp:8080:192.168.10.5:80@lte`, `--dmz-host
+    192.168.10.9@lte`), the first uplink without one. They stay there,
+    dead or alive. The same public port can be forwarded on each uplink.
+    A port a host asks for (`--portmap`) is on the uplink the host uses,
+    and the host is told the new public address when it asks again after
+    a failover.
+  - IPv6 leaves by one uplink, the one with `gw6=`: the LAN prefix is
+    routed to the router by one provider.
+  - `port=P` after a `--lan-net` puts that network on another port than
+    `--lan-port`, and `untagged=ADDR/LEN` instead of a VLAN number gives
+    it untagged frames there. A port carries LAN networks or uplinks,
+    never both; two uplinks on one port need different VLANs. The LAN
+    ports must have RSS tables of the same size, and so must the WAN
+    ports (those of one card do); the router refuses to start otherwise.
+  - The statistics get an `uplinks:` line: each uplink `up` or `DOWN` with
+    its mappings, then `failover` (mappings moved), `no_uplink` and
+    `probe_tx`. `rss_mismatch` stays 0 with any number of ports.
 - VLANs. `--wan-vlan` and `--lan-vlan` put the networks of `--wan-ip` and
   `--lan-ip` on a VLAN, and each `--lan-net` adds one more network to the
   LAN port, on its own VLAN, with its own subnet and optionally its own
@@ -339,23 +481,35 @@ SPEC and above).
 | Metric (OpenTelemetry name) | In Prometheus | Attributes |
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
-| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `tx_drop`, `fw_in`, ...) |
-| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, ...) |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `tx_drop`, `fw_in`, `no_uplink`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
 | `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
+| `natrouter.nat.ports.free`, `.limit` | `natrouter_nat_ports_free`, `..._limit` | `worker`, `protocol` (`tcp`, `udp`, `icmp`), `uplink` (`wan` when there is one). Public ports of the worker's pool that no mapping holds, and the size of the pool: at 0 free the worker refuses new inside endpoints (`no_port`) |
 | `natrouter.ipv6.sessions` | `natrouter_ipv6_sessions` | `worker`; with IPv6 on |
-| `natrouter.port.packets`, `natrouter.port.io` | `natrouter_port_packets_total`, `natrouter_port_io_bytes_total` | `port` (`lan`, `wan`), `direction` |
+| `natrouter.uplink.up` | `natrouter_uplink_up` | `uplink` (its name). 1 while it is found alive; with several uplinks |
+| `natrouter.uplink.mappings` | `natrouter_uplink_mappings` | `worker`, `uplink`; with several uplinks |
+| `natrouter.port.packets`, `natrouter.port.io` | `natrouter_port_packets_total`, `natrouter_port_io_bytes_total` | `port` (`lan`, `wan`; with more ports `lan2`, ... and the name of the uplink), `direction` |
 | `natrouter.port.errors` | `natrouter_port_errors_total` | `port`, `kind` (`rx_missed`, `rx_errors`, `rx_nombuf`, `tx_errors`) |
 | `natrouter.port.link.up`, `.speed` | `natrouter_port_link_up`, `natrouter_port_link_speed_bit_per_second` | `port` |
-| `natrouter.shaper.packets`, `.io`, `.dropped`, `.backlog`, `.rate` | `natrouter_shaper_packets_total`, `..._io_bytes_total`, `..._dropped_total`, `..._backlog`, `..._rate_bit_per_second` | `direction` (`up`, `down`), `reason` for the drops; with a shaper |
+| `natrouter.shaper.packets`, `.io`, `.dropped`, `.backlog`, `.rate` | `natrouter_shaper_packets_total`, `..._io_bytes_total`, `..._dropped_total`, `..._backlog`, `..._rate_bit_per_second` | `direction` (`up`, `down`), `uplink` (`wan` when there is one), `reason` for the drops; with a shaper |
 | `natrouter.mbufs.in_use`, `.limit` | `natrouter_mbufs_in_use`, `natrouter_mbufs_limit` | |
 
 `dist/grafana/natrouter-dashboard.json` is a Grafana dashboard over these
 series: RSS mismatches, links, throughput by port, packets by worker, drops
-by reason, hand-offs, sessions, NIC errors, buffers, shaper. Import it
+by reason, hand-offs, sessions, NIC errors, buffers, shaper, free public
+ports, new flows refused, uplinks. Import it
 (Dashboards, New, Import) and pick the Prometheus data source, or let
 Grafana load it from a directory (`dist/grafana/provisioning-example.yaml`).
+
+`dist/prometheus/natrouter-alerts.yml` has three alert rules for the
+Prometheus server, on the two ways a worker runs out of room for new
+flows: packets dropped for want of a public port (`no_port`), packets
+dropped because the session table is full (`no_session`), and a pool with
+less than a tenth of its ports free for 5 minutes. Name the file under
+`rule_files:` in `prometheus.yml` and reload the server; `promtool check
+rules` verifies it.
 
 ## Run as a service
 
@@ -372,7 +526,20 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
 
 - The service reads `/etc/natrouter/natrouter.conf`, EAL options included
   (`eal` lines), and does not start without that file.
-- Before each start, `natrouter-bind bind` gives the PCI devices of the
+- Before each start, `natrouter-hugepages ensure` makes sure the machine
+  has hugepages for the EAL: 512 MB, or the `-m` of the `eal` lines, or
+  `NATROUTER_HUGEPAGES_MB=...` in `/etc/natrouter/environment` (four
+  workers and the shaper with the default buffers take about 250 MB; jumbo
+  frames, more workers or more buffers take more). It counts the pages of
+  every size, used or free, and when they hold less it adds 2 MB pages for
+  the difference; it never takes pages away, at start or at stop. The
+  pools are the machine's: where other programs use hugepages, add their
+  share to the number. It does nothing with `eal --no-huge` or with
+  `NATROUTER_HUGEPAGES_MB=0`. On a machine that has been up for long the
+  kernel may not find the memory: the start then fails with the line to
+  put in `/etc/sysctl.d` to reserve the pages at boot. `natrouter-hugepages
+  status` shows the pools and what a start would add.
+- Then `natrouter-bind bind` gives the PCI devices of the
   `eal -a` lines to `vfio-pci`. It refuses a port that carries a default
   route of the machine, since binding it cuts the machine off the network.
   Where that is wanted, put `NATROUTER_ALLOW_DEFAULT_ROUTE=yes` in
@@ -414,7 +581,8 @@ packaging/build-package.sh --march x86-64-v3  # targets with AVX2: faster router
   processor of the lowest kind the level allows (qemu-user, a Nehalem for
   x86-64-v2), which fails on any instruction above the level.
 - The tarball holds the binary, `hw-steer-test`, the service unit,
-  `natrouter-bind`, the example configuration, the Grafana dashboard, this
+  `natrouter-bind`, `natrouter-hugepages`, the example configuration, the
+  Grafana dashboard, this
   file and the SPEC, under `root/usr/local`, with `install.sh` and
   `uninstall.sh`.
 
@@ -429,9 +597,10 @@ sudo systemctl enable --now natrouter
 ```
 
 What the target needs: a kernel with `vfio-pci` and the IOMMU on
-(`intel_iommu=on` or the AMD equivalent), hugepages for the EAL (for
-example `vm.nr_hugepages = 1024` in `/etc/sysctl.d`, or `eal --no-huge -m
-240 --iova-mode=va --in-memory` for a first try at low rates), and systemd.
+(`intel_iommu=on` or the AMD equivalent), memory for 512 MB of hugepages,
+which the service reserves itself at each start (see "Run as a service";
+`eal --no-huge -m 240 --iova-mode=va --in-memory` does without them, for a
+first try at low rates), and systemd.
 The NIC steering was verified on the Intel X710 only: on another card, run
 `/usr/local/lib/natrouter/hw-steer-test` first (see "Test") and watch
 `rss_mismatch`.
@@ -446,6 +615,7 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/nat.cpp` | per-worker mappings, sessions, port pools, expiry, connection tracking |
 | `src/fw6.cpp` | per-worker IPv6 firewall sessions |
 | `src/rules.cpp` | port forwards, DMZ host and firewall rules: parsing and lookup, read-only at run time |
+| `src/uplink.cpp` | several uplinks: which one a LAN host uses, and the watch that tells the alive ones from the dead |
 | `src/portmap.cpp` | port mappings a LAN host asks for: NAT-PMP and PCP requests, answers, announcements |
 | `src/frag.hpp` | IPv4 fragments: what a worker remembers of the first fragment of a datagram |
 | `src/steer.hpp` | RSS key construction and which worker owns a packet or an IPv6 flow |
@@ -454,7 +624,7 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/config.cpp` | settings: configuration file and command line |
 | `src/telemetry.cpp` | OpenTelemetry metrics: the OTLP document and its HTTP export |
 | `src/sdnotify.hpp` | notifications to systemd: ready, status, watchdog |
-| `dist/` | service unit, `natrouter-bind`, Grafana dashboard |
+| `dist/` | service unit, its helpers `natrouter-bind` and `natrouter-hugepages`, Grafana dashboard, Prometheus alert rules |
 | `packaging/` | portable build in a container, tarball, install script |
 | `natrouter.conf.example` | a configuration file to start from |
 | `src/net.hpp` | byte access, checksums, the clock |

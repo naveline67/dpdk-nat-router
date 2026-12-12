@@ -713,10 +713,36 @@ if [ "${SESS:-0}" -ge 1 ] && [ "$MISM" = 0 ] && [ "${SHP:-0}" -ge 1 ] && [ "$LIN
     ok "sessions $SESS, rss mismatches $MISM, shaper packets $SHP, both links up"
 else fail "sessions ${SESS:-none}, rss mismatches ${MISM:-none}, shaper packets ${SHP:-none}, links up ${LINK:-none}"; fi
 if [ "$INST" = "natrouter e2e" ]; then ok "resource: service natrouter, instance from otlp-attr"; else fail "resource attributes: $INST"; fi
+# The pools of public ports are in the metrics. Two UDP flows nobody answers
+# take one port each. The one to the DNS port gives its port back after 10 s
+# (udp-dns-timeout) and the time the expiry round takes to come by; the
+# other one still holds its own then (udp-unanswered-timeout, 30 s).
+udp_free() { otlp_sum natrouter.nat.ports.free protocol=udp; }
+LIMIT=$(otlp_sum natrouter.nat.ports.limit protocol=udp); FREE0=$(udp_free)
+T0=$(date +%s)
+ip netns exec nr-lan python3 -c "
+import socket
+for port in (53, 4000):
+    socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'question', ('100.64.9.9', port))"
+sleep 2.5
+FREE1=$(udp_free)
+if [ "${LIMIT:-0}" -ge 1024 ] && [ "$FREE0" -le "$LIMIT" ] && [ "$FREE1" = $((FREE0 - 2)) ]; then
+    ok "public UDP ports in the metrics: $FREE0 of $LIMIT free, two less with two new flows"
+else fail "public UDP ports in the metrics: limit ${LIMIT:-none}, free ${FREE0:-none}, then ${FREE1:-none}"; fi
+GONE=
+for _ in $(seq 25); do
+    sleep 1
+    [ "$(udp_free)" = $((FREE0 - 1)) ] && { GONE=$(( $(date +%s) - T0 )); break; }
+done
+if [ -n "$GONE" ] && [ "$GONE" -ge 10 ]; then ok "the port of the DNS query is free again after $GONE s, the other flow keeps its own"
+else fail "the port of the DNS query is free again: ${GONE:-not within 27} s, free ports $(udp_free) of $FREE0 before"; fi
 # The counters of the document are those of the printed statistics.
 kill -USR1 "$ROUTER_PID"; sleep 0.5
 if [ "$(grep -c '^workers rx' "$TMP/router.log")" = 1 ]; then ok "SIGUSR1 prints the statistics once"
 else fail "SIGUSR1 prints the statistics once: $(grep -c '^workers rx' "$TMP/router.log") time(s)"; fi
+if grep -Eq '^  public ports free, in the fullest pool: tcp [0-9]+ of [0-9]+ \(worker [0-9]+\), udp [0-9]+ of [0-9]+ \(worker [0-9]+\), icmp [0-9]+ of [0-9]+ \(worker [0-9]+\)$' "$TMP/router.log"; then
+    ok "the statistics show the fullest pool of public ports: $(sed -n 's/^  public ports free, in the fullest pool: //p' "$TMP/router.log")"
+else fail "the statistics show the fullest pool of public ports"; fi
 # A receiver that goes away is one line in the log, not one per attempt, and one more when it is back.
 kill $OTLP_PID; wait $OTLP_PID 2>/dev/null; OTLP_PID=
 sleep 3.5

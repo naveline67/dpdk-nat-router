@@ -36,6 +36,7 @@ cat <<'NEXT'
 Next:
   1. edit /etc/natrouter/natrouter.conf (ports, lcores, memory, addresses)
   2. /usr/local/lib/natrouter/natrouter-bind status      which driver holds the ports
+     /usr/local/lib/natrouter/natrouter-hugepages status the hugepages, and what the service would add
   3. systemctl enable --now natrouter ; journalctl -u natrouter -f
 Details: /usr/local/share/doc/natrouter/README.md, "Install on another machine".
 NEXT

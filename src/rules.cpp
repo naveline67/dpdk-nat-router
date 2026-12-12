@@ -108,14 +108,16 @@ bool StaticNat::add(const Forward& f, std::string& err) {
         err = "port range out of bounds";
         return false;
     }
+    if (f.up >= MAX_WAN) { err = "no such uplink"; return false; }
     for (const Forward& o : fwd) {
         if (o.proto != f.proto) continue;
-        if (f.pub_first <= o.pub_last && o.pub_first <= f.pub_last) {
+        if (o.up == f.up && f.pub_first <= o.pub_last && o.pub_first <= f.pub_last) {
             err = "public port already forwarded";
             return false;
         }
-        // One inside endpoint, one public port: without a session, nothing
-        // else could tell which public port its answers must leave from.
+        // One inside endpoint, one public port on one uplink: without a
+        // session, nothing else could tell which public port its answers
+        // must leave from, or by which uplink.
         if (o.host == f.host && f.in_first <= o.in_first + (o.pub_last - o.pub_first) && o.in_first <= f.in_first + span) {
             err = "inside port already published by another forward";
             return false;
@@ -123,19 +125,17 @@ bool StaticNat::add(const Forward& f, std::string& err) {
     }
     if (fwd.size() >= 65535) { err = "too many forwards"; return false; }
     fwd.push_back(f);
-    if (by_pub_[f.proto].empty()) {
-        by_pub_[f.proto].assign(65536, 0);
-        by_in_[f.proto].assign(1024, 0);
-    }
+    if (by_pub_[f.up][f.proto].empty()) by_pub_[f.up][f.proto].assign(65536, 0);
+    if (by_in_[f.proto].empty()) by_in_[f.proto].assign(1024, 0);
     for (unsigned k = 0; k <= span; k++) {
-        by_pub_[f.proto][f.pub_first + k] = static_cast<uint16_t>(fwd.size());
+        by_pub_[f.up][f.proto][f.pub_first + k] = static_cast<uint16_t>(fwd.size());
         unsigned in = f.in_first + k;
         by_in_[f.proto][in >> 6] |= 1ull << (in & 63);
     }
     return true;
 }
 
-bool parse_forward(const char* text, StaticNat& nat, std::string& err) {
+bool parse_forward(const char* text, StaticNat& nat, std::string& err, unsigned up) {
     std::vector<std::string> t;
     std::istringstream in(text);
     for (std::string w; std::getline(in, w, ':');) t.push_back(w);
@@ -147,6 +147,7 @@ bool parse_forward(const char* text, StaticNat& nat, std::string& err) {
         return false;
     }
     f.host = a.s_addr;
+    f.up = static_cast<uint8_t>(up);
     f.in_first = f.pub_first;
     uint16_t in_last;
     if (t.size() == 4 && (!parse_range(t[3], f.in_first, in_last) || in_last != f.in_first)) {

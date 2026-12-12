@@ -191,6 +191,7 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
     if (!portmap_allowed()) return drop(m, st.portmap_drop);
 
     uint16_t pub = 0;
+    unsigned up = 0;  // the uplink of the mapping: its public address is the one in the answer
     uint32_t granted = 0;
     if (map && !life) {
         if (!all) {
@@ -216,14 +217,19 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
         const uint8_t refused = pcp ? PCP_NOT_AUTHORIZED : PMP_REFUSED;
         const uint8_t no_room = pcp ? PCP_NO_RESOURCES : PMP_RESOURCES;
         granted = RTE_MIN(RTE_MAX(life, LIFE_MIN_S), LIFE_MAX_S);
-        StaticNat::Kind fixed = c.snat.active() ? c.snat.out(proto, host, rte_be_to_cpu_16(iport), pub) : StaticNat::NONE;
+        StaticNat::Kind fixed = c.snat.active() ? c.snat.out(proto, host, rte_be_to_cpu_16(iport), pub, up) : StaticNat::NONE;
         if (fixed == StaticNat::CLASH) {
             err = refused;
         } else if (fixed == StaticNat::NONE) {
             // Not the endpoint of a forward and not the DMZ host, whose port is
-            // open already under the number just read: a mapping to pin.
+            // open already under the number just read: a mapping to pin, on
+            // the uplink the host uses now.
+            PubRef has = nat.find_out(proto, host, iport);
+            const int to = c.nwan > 1 ? uplink_of(proto, host, has) : 0;
+            up = to < 0 ? 0 : static_cast<unsigned>(to);
             if (rte_be_to_cpu_16(iport) < LOW_PORT) err = refused;
-            else switch (nat.pin(proto, host, iport, suggested, nonce, now_ + granted * 1000ull, pub)) {
+            else if (to < 0) err = no_room;  // tied to an uplink that is dead
+            else switch (nat.pin(proto, host, iport, suggested, nonce, now_ + granted * 1000ull, pub, up)) {
                 case PinResult::OK: break;
                 case PinResult::NONCE: err = PCP_NOT_AUTHORIZED; break;
                 case PinResult::QUOTA: err = pcp ? PCP_USER_EX_QUOTA : PMP_RESOURCES; break;
@@ -250,7 +256,7 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
         std::memset(d + 12, 0, 12);
         if (map && !err && life) {  // an answer to a removal keeps what the request said there
             put16(d + 42, pub);
-            put_mapped(d + 44, c.nat_ip);
+            put_mapped(d + 44, c.wan[up].nat_ip);
         }
     } else {
         rlen = op == 0 ? 12 : map || op == 1 || op == 2 ? 16 : 8;
@@ -260,8 +266,9 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
         d[1] = op | 0x80;
         d[3] = err;
         put32(d + 4, epoch);
-        if (op == 0) {
-            if (!err) put(d + 8, c.nat_ip);
+        if (op == 0) {  // the public address: the one of the uplink the host uses now
+            const int to = c.pick(host, sh_.up_mask.load(std::memory_order_relaxed));
+            if (!err) put(d + 8, c.wan[to < 0 ? 0 : to].nat_ip);
         } else if (rlen == 16) {
             put(d + 8, asked);
             put16(d + 10, pub);
@@ -270,7 +277,7 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
     }
     auto* eth = rte_pktmbuf_mtod(m, rte_ether_hdr*);
     eth->dst_addr = eth->src_addr;
-    eth->src_addr = sh_.mac[LAN];
+    eth->src_addr = mac_of(m, LAN);
     seal(p.ip, ld32(p.ip + IPH_DST), host, 64, RTE_BE16(PORTMAP_PORT), ld16(p.l4), rlen);
     tx(LAN, m);
 }
@@ -285,7 +292,7 @@ void Worker::portmap_notify(unsigned net, const uint8_t* payload, unsigned len) 
     m->vlan_tci = static_cast<uint16_t>(net);
     auto* eth = reinterpret_cast<rte_ether_hdr*>(d);
     eth->dst_addr = ALL_HOSTS_MAC;
-    eth->src_addr = sh_.mac[LAN];
+    eth->src_addr = mac_of(m, LAN);
     eth->ether_type = RTE_BE16(RTE_ETHER_TYPE_IPV4);
     std::memcpy(d + ETH + 20 + 8, payload, len);
     seal(d + ETH, sh_.cfg.lan[net].ip, ALL_HOSTS, 1, RTE_BE16(PORTMAP_PORT), RTE_BE16(ANNOUNCE_PORT), len);
@@ -305,10 +312,13 @@ void Worker::portmap_announce(uint64_t now) {
     const uint32_t epoch = static_cast<uint32_t>((now - sh_.start_ms) / 1000);
     uint8_t pmp[12] = {0, 128}, pcp[PCP_HDR] = {2, 0x80};
     put32(pmp + 4, epoch);
-    put(pmp + 8, c.nat_ip);
     put32(pcp + 8, epoch);
     for (unsigned i = 0; i < c.nlan; i++) {
         if (!c.portmap_net(i)) continue;
+        // The public address its hosts have now; with several uplinks they
+        // may not all have the same, and each learns its own when it asks.
+        const int to = c.pick(c.lan[i].ip, sh_.up_mask.load(std::memory_order_relaxed));
+        put(pmp + 8, c.wan[to < 0 ? 0 : to].nat_ip);
         portmap_notify(i, pmp, sizeof pmp);
         portmap_notify(i, pcp, sizeof pcp);
     }

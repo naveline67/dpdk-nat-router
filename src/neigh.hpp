@@ -1,6 +1,12 @@
 // Neighbour cache shared by all workers: one instance for IPv4 (ARP) and one
 // for IPv6 (neighbour discovery). Readers are lock-free
 // (seqlock); writes happen only on ARP traffic and request rate limiting.
+//
+// Addresses are kept per link: link 0 is the LAN (its networks have
+// different subnets, so one table serves them all), link 1 + u is uplink u.
+// Two uplinks may have the same subnet and the same gateway address behind
+// different boxes, so each has a table of its own. Link 1 is what the Side
+// value WAN converts to: the one uplink of a router that has one.
 #pragma once
 #include <atomic>
 
@@ -27,7 +33,7 @@ public:
 
     // Returns true and fills mac when a usable entry exists. want_req is set
     // when the caller should send an ARP request for ip (miss or refresh).
-    bool lookup(Side s, const Addr& ip, rte_ether_addr& mac, uint64_t now, bool& want_req) {
+    bool lookup(unsigned s, const Addr& ip, rte_ether_addr& mac, uint64_t now, bool& want_req) {
         Entry e{};
         bool found = false;
         uint32_t sn;
@@ -59,7 +65,7 @@ public:
     }
 
     // Records ip -> mac. With create == false only an existing entry is updated.
-    void learn(Side s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, bool create) {
+    void learn(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, bool create) {
         rte_seqlock_write_lock(&lock_);
         Entry* w = find(s, ip);
         if (!w && create) { bool fresh; w = &slot(s, ip, fresh); }
@@ -68,6 +74,23 @@ public:
             version_.fetch_add(1, std::memory_order_release);  // before the unlock: whoever reads the entry reads this too
         }
         rte_seqlock_write_unlock(&lock_);
+    }
+
+    // When the neighbour last confirmed its address (the `now` of that
+    // learn()), or 0 when it never did. What tells a gateway that answers
+    // from one that has gone silent.
+    uint64_t confirmed(unsigned s, const Addr& ip) {
+        uint64_t at = 0;
+        uint32_t sn;
+        do {
+            sn = rte_seqlock_read_begin(&lock_);
+            at = 0;
+            for (unsigned i = 0; i < PROBE; i++) {
+                const Entry& c = tab_[s][(hash(ip) + i) % SLOTS];
+                if (c.state == VALID && c.ip == ip) { at = c.confirmed; break; }
+            }
+        } while (rte_seqlock_read_retry(&lock_, sn));
+        return at;
     }
 
     // Moves each time an address is learnt or confirmed. A worker that holds
@@ -85,7 +108,7 @@ private:
     };
     static unsigned hash(const Addr& ip) { return neigh_hash(ip); }
 
-    Entry* find(Side s, const Addr& ip) {
+    Entry* find(unsigned s, const Addr& ip) {
         for (unsigned i = 0; i < PROBE; i++) {
             Entry& c = tab_[s][(hash(ip) + i) % SLOTS];
             if (c.state != EMPTY && c.ip == ip) return &c;
@@ -94,7 +117,7 @@ private:
     }
     // Finds or creates the entry for ip (write lock held). A new entry takes
     // an empty slot, or replaces the least recently confirmed one in the window.
-    Entry& slot(Side s, const Addr& ip, bool& fresh) {
+    Entry& slot(unsigned s, const Addr& ip, bool& fresh) {
         fresh = false;
         if (Entry* e = find(s, ip)) return *e;
         Entry* victim = nullptr;
@@ -110,7 +133,7 @@ private:
         return *victim;
     }
 
-    Entry tab_[2][SLOTS]{};
+    Entry tab_[1 + MAX_WAN][SLOTS]{};
     rte_seqlock_t lock_;
     std::atomic<uint32_t> version_{0};
 };

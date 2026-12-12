@@ -56,7 +56,7 @@ for p in dash["panels"]:
         except Exception as e:
             r = {"status": str(e), "data": {"result": []}}
         n += 1
-        optional = "> 0" in q or "shaper" in q or "ipv6" in q   # empty without traffic of that kind, a shaper or IPv6
+        optional = "> 0" in q or "shaper" in q or "ipv6" in q or "uplink" in q   # empty without traffic of that kind, a shaper, IPv6 or several uplinks
         if r["status"] != "success" or (not r["data"]["result"] and not optional):
             bad += 1
             print("        %s | %s | %s" % (p["title"], q, r["status"] if r["status"] != "success" else "no data"))
