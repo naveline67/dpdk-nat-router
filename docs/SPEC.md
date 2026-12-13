@@ -827,6 +827,47 @@ not move from run to run as the nanoseconds do. Not measured: the cost
 with two uplinks configured, where each outbound packet also reads the
 word that says which uplinks are alive.
 
+Link-time optimisation and no assertions of the standard library are the
+defaults of the build since 2026-12-13 (`b_lto=true`, `b_ndebug=true` in
+`meson.build`; before, `-O3 -march=native` alone, with
+`-D_GLIBCXX_ASSERTIONS`). Same benchmark, same day, before and after:
+
+| Flows | IPv4 LAN to WAN | IPv4 WAN to LAN | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| 1,000 | 59.8 → 55.5 | 49.4 → 46.5 | 60.1 → 59.4 | 63.4 → 61.1 |
+| 60,000 | 65.4 → 61.1 | 54.5 → 51.7 | 64.3 → 63.6 | 67.2 → 64.9 |
+| 960,000 | 70.4 → 66.0 | 59.0 → 56.2 | 76.3 → 75.1 | 77.6 → 75.1 |
+
+In instructions per packet: IPv4 out 1422.7 → 1259.6, in 1108.2 → 978.2,
+IPv6 out 1333.3 → 1270.3, in 1301.3 → 1244.3. The assertions alone are
+about 2 % of them (1394.5, 1083.0, 1313.1, 1281.1 without them and without
+link-time optimisation) and 1 % of the time; the rest is the link step
+inlining across source files, which the compiler cannot do one file at a
+time. It reaches the router's own code only: the DPDK libraries are not
+compiled for it. The sources have no `assert()`, so `b_ndebug` takes out
+nothing else. Also tried, and not kept:
+
+- A position-dependent binary (`-fno-pie -no-pie`, no `-fPIC`): the same
+  within 0.4 % of the instructions, no difference in time.
+- Profile-guided optimisation, with the benchmark as the training run:
+  48.6, 41.5, 51.5 and 56.7 ns at 1,000 flows (1092.5, 819.7, 1100.1 and
+  1109.1 instructions). The largest gain, and the least sure: the profile
+  was made by the load that then measured it, real traffic takes other
+  branches, and the build would need a training run each time the packet
+  path changes. Worth another look with a profile taken from the router
+  under real traffic.
+- `-march=native` puts no 512-bit instruction in the worker's code (GCC
+  prefers 256-bit vectors on this processor), so the lower frequency this
+  machine runs AVX-512 at does not come into it. The 512-bit code in the
+  binary is all in the libraries linked in; of those the router runs,
+  the i40e driver has AVX-512 receive and transmit functions, which it
+  chooses or not when the port starts. Which ones it chooses on the X710
+  was not looked at.
+
+Checked with the new defaults: the unit tests, the three end-to-end tests
+on TAP devices and the package build (section 9). Not run again: anything
+on the X710.
+
 What these numbers are not: a throughput of the router. The benchmark has
 no NIC in it (no driver, no buffer recycling), it runs without hugepages,
 so the big tables also miss in the TLB, and its packets sit in the L2 or L3

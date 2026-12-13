@@ -1,6 +1,14 @@
 project('dpdk-nat-router', 'cpp',
   version : '0.1.0',
-  default_options : ['cpp_std=c++20', 'buildtype=release', 'warning_level=1', 'b_ndebug=false'])
+  default_options : ['cpp_std=c++20', 'buildtype=release', 'warning_level=1', 'b_lto=true', 'b_ndebug=true'])
+
+# b_lto: the packet path crosses source files (worker, NAT tables, rules), and
+# only the link step can inline across them: 6 to 7 % less time per IPv4 packet
+# in build/bench. b_ndebug=true is there for what it takes out, the bounds
+# checks of the standard library (-D_GLIBCXX_ASSERTIONS, 1 %); the sources have
+# no assert(). Both measured on 2026-12-13, SPEC section 3. These defaults
+# reach a new build directory only: an older one takes them with
+#   meson configure build -Db_lto=true -Db_ndebug=true
 
 # -Dmarch=native (the default) builds for the processor of this machine. A
 # build meant for another machine names a level every target has, e.g.

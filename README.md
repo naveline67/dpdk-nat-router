@@ -40,6 +40,15 @@ DPDK is linked statically, so `build/natrouter` runs without any library path.
 This build is for the machine it is made on (`-march=native`, like the DPDK
 installed here). For another machine, see "Install on another machine".
 
+The build is `-O3` with link-time optimisation and without the assertions of
+the standard library (`b_lto=true`, `b_ndebug=true`, the defaults in
+`meson.build` since 2026-12-13; what they give is in SPEC, section 3). A
+build directory made before that date keeps its old options until told:
+
+```sh
+meson configure build -Db_lto=true -Db_ndebug=true
+```
+
 ## Test
 
 ```sh
