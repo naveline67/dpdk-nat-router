@@ -39,6 +39,7 @@ struct FragEntry {
     uint8_t owner;        // the worker that owns the flow of the datagram
     uint8_t up;           // from the LAN: the uplink the datagram leaves by
     bool used, translated;
+    bool lan;             // between two LAN networks: nothing is translated, the fragments are forwarded as they are
     uint64_t until;
 };
 
@@ -63,7 +64,7 @@ public:
             if (b[i].used && b[i].k == k) { e = &b[i]; break; }
             if (ends(b[i]) < ends(*e)) e = &b[i];
         }
-        *e = FragEntry{k, 0, 0, 0, true, false, now + FRAG_STATE_MS};
+        *e = FragEntry{k, 0, 0, 0, true, false, false, now + FRAG_STATE_MS};
         return *e;
     }
 

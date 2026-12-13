@@ -295,6 +295,7 @@ const Named DROPS[] = {
     {&WorkerStats::ttl, "ttl"},
     {&WorkerStats::neigh_miss, "neigh_miss"}, {&WorkerStats::wrong_vlan, "wrong_vlan"},
     {&WorkerStats::too_big, "too_big"}, {&WorkerStats::fw_out, "fw_out"}, {&WorkerStats::fw_in, "fw_in"},
+    {&WorkerStats::fw_lan, "fw_lan"},
     {&WorkerStats::portmap_drop, "portmap_drop"}, {&WorkerStats::no_uplink, "no_uplink"},
     {&WorkerStats::no_addr, "no_addr"},
 };
@@ -308,6 +309,7 @@ const Named HANDLED[] = {
     {&WorkerStats::ra_tx, "ra_tx"}, {&WorkerStats::portmap, "portmap"},
     {&WorkerStats::portmap_refused, "portmap_refused"}, {&WorkerStats::failover, "failover"},
     {&WorkerStats::probe_tx, "probe_tx"}, {&WorkerStats::dhcp_tx, "dhcp_tx"}, {&WorkerStats::dhcp_rx, "dhcp_rx"},
+    {&WorkerStats::lan_fwd, "lan_fwd"}, {&WorkerStats::lan_note, "lan_note"}, {&WorkerStats::fw_log_lost, "fw_log_lost"},
 };
 }  // namespace
 
@@ -375,6 +377,14 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         m.gauge("natrouter.ipv6.sessions", "{session}", "IPv6 firewall sessions in the worker's table");
         for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->fw6.sessions_in_use(), {{"worker", wid[w]}});
     }
+    if (in.cfg->lan_routing) {
+        m.gauge("natrouter.lan.sessions", "{session}",
+                "Flows between LAN networks in the worker's table: the direction of each that the worker receives");
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->lan.sessions_in_use(), {{"worker", wid[w]}});
+    }
+    m.sum("natrouter.sessions.cut", "{session}", "Sessions ended because the firewall rules changed or a rule with hours began to apply");
+    for (size_t w = 0; w < nw; w++)
+        m.point(in.workers[w]->nat.st.sess_cut + in.workers[w]->fw6.cut + in.workers[w]->lan.cut, {{"worker", wid[w]}});
 
     const unsigned nwan = in.cfg->nwan;
     if (nwan > 1) {

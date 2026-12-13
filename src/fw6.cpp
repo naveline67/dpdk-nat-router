@@ -17,10 +17,10 @@ namespace {
 std::atomic<unsigned> g_instance{0};
 }
 
-Fw6::Fw6(unsigned id, const Config& cfg, int socket) : cfg_(cfg) {
-    if (!cfg.v6 || !cfg.fw6) return;
+Fw6::Fw6(unsigned id, const Config& cfg, int socket, bool lan) : cfg_(cfg), lan_(lan) {
+    if (lan ? !cfg.lan_routing : (!cfg.v6 || !cfg.fw6)) return;
     char name[RTE_HASH_NAMESIZE];
-    std::snprintf(name, sizeof name, "nr_fw6_%u_%u", id, g_instance.fetch_add(1));
+    std::snprintf(name, sizeof name, "nr_%s_%u_%u", lan ? "lan" : "fw6", id, g_instance.fetch_add(1));
     rte_hash_parameters p{};
     p.name = name;
     p.entries = cfg.max_sessions;
@@ -34,7 +34,7 @@ Fw6::Fw6(unsigned id, const Config& cfg, int socket) : cfg_(cfg) {
         ses_[i].next_free = free_head_;
         free_head_ = i;
     }
-    in_max_ = cfg.max_sessions / 2;
+    in_max_ = lan ? cfg.max_sessions : cfg.max_sessions / 2;
 }
 
 Fw6::~Fw6() { rte_hash_free(h_); }
@@ -68,8 +68,8 @@ Session6* Fw6::open(const Flow6Key& k, uint64_t now, bool from_outside) {
     }
     Session6& s = ses_[idx];
     free_head_ = s.next_free;
-    s = Session6{k, static_cast<uint8_t>(from_outside && k.proto == P_TCP ? S_NEW_IN : 0),
-                 static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), UINT32_MAX, now, 0};
+    s = Session6{k, static_cast<uint8_t>(from_outside && k.proto == P_TCP && !lan_ ? S_NEW_IN : 0),
+                 static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), UINT32_MAX, now, 0, 0};
     in_used_ += from_outside;
     used_++;
     created++;
@@ -88,14 +88,19 @@ void Fw6::expire(uint64_t now, bool full) {
         if (!s.used || static_cast<int64_t>(now - s.last_ms) <=
                            static_cast<int64_t>(idle_timeout_ms(cfg_, s.key.proto, s.flags, s.key.remote_port)))
             continue;
-        rte_hash_del_key(h_, &s.key);
-        in_used_ -= s.used == U_OUTSIDE;
-        s = Session6{};
-        s.next_free = free_head_;
-        free_head_ = idx;
-        used_--;
+        remove(idx);
         expired++;
     }
+}
+
+void Fw6::remove(uint32_t idx) {
+    Session6& s = ses_[idx];
+    rte_hash_del_key(h_, &s.key);
+    in_used_ -= s.used == U_OUTSIDE;
+    s = Session6{};
+    s.next_free = free_head_;
+    free_head_ = idx;
+    used_--;
 }
 
 }  // namespace nr

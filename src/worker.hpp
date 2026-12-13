@@ -41,6 +41,54 @@ enum UpWhy : uint8_t { UP_OK = 0, UP_NO_LINK, UP_NO_GATEWAY, UP_NO_PROBE, UP_NO_
 // frames that go straight to Worker::tx.
 constexpr unsigned OWN_PRIO_SHIFT = 12;
 
+// Packets between two LAN networks that came before anything was known of
+// their flow, kept until the hand-off rings have been read (Worker::lan_retry).
+constexpr unsigned LAN_HOLD = 64;
+// How often, at least, a worker tells the other half of a flow between two
+// LAN networks that the flow is alive (Worker::lan_note). Shorter than the
+// shortest idle timeout a session has by default.
+constexpr uint32_t LAN_NOTE_MS = 5000;
+// What marks such a note among the packets of a hand-off ring: an EtherType
+// for local experiments (IEEE 802), which nothing the router forwards has.
+constexpr uint16_t LAN_NOTE_TYPE = 0x88B5;
+
+// The rules and forwards the control socket asks for (control.hpp), made by
+// the main lcore and put in place by worker 0, which leaves the old ones here.
+struct RuleSet {
+    Firewall fw;
+    StaticNat snat;
+};
+
+// A packet that a rule with `log` decided, for the main lcore to print: a
+// worker writes nowhere itself. One writer (the worker), one reader.
+struct FwLogRec {
+    In6 src, dst;                  // an IPv4 address is in the first four bytes
+    uint16_t sport, dport, rule;   // host order; the number of the rule
+    uint8_t proto, dir, v6, allow;
+};
+class FwLog {
+public:
+    static constexpr unsigned N = 256;
+    bool put(const FwLogRec& r) {
+        const uint32_t h = head_.load(std::memory_order_relaxed);
+        if (h - tail_.load(std::memory_order_acquire) == N) return false;
+        rec_[h % N] = r;
+        head_.store(h + 1, std::memory_order_release);
+        return true;
+    }
+    bool take(FwLogRec& r) {
+        const uint32_t t = tail_.load(std::memory_order_relaxed);
+        if (t == head_.load(std::memory_order_acquire)) return false;
+        r = rec_[t % N];
+        tail_.store(t + 1, std::memory_order_release);
+        return true;
+    }
+
+private:
+    FwLogRec rec_[N];
+    std::atomic<uint32_t> head_{0}, tail_{0};
+};
+
 // What worker 0 has to say when an address comes, changes or goes: lines for
 // the main lcore to print, since a worker never writes to a file itself.
 struct EventLog {
@@ -107,6 +155,24 @@ struct Shared {
         gen.fetch_add(1);
         pause_seq.fetch_add(1);
     }
+    // ---- rules that change while the router runs ---------------------------
+    //
+    // The firewall rules, the forwards and the DMZ host are fields of `cfg`
+    // too. The control socket (main lcore) makes a whole new set and leaves
+    // it in rules_new; worker 0 exchanges it with the one in use, inside
+    // change() like any other setting, and says so in rules_done. Each worker
+    // then brings its own state in line (Worker::resync): its pools of public
+    // ports follow the forwards, and its sessions are looked at again under
+    // the new rules. The same look is asked for, without new rules, when a
+    // rule with hours begins or ends to apply (review_ask).
+    std::atomic<RuleSet*> rules_new{nullptr};
+    std::atomic<bool> review_ask{false};
+    std::atomic<bool> ctl_ask{false};             // one of the two above is set: all worker 0 reads per round
+    std::atomic<uint32_t> rules_done{0};          // moves when worker 0 has put a set in place
+    uint32_t rules_gen = 0, review_gen = 0;       // written inside change(): new rules; sessions to look at again
+    // The minute of the week in local time, 0 = Monday 00:00, for the rules
+    // with hours. Written by the main lcore, read when such a rule is judged.
+    std::atomic<uint32_t> tow{0};
     // Packets for the router itself that worker 0 deals with, whichever
     // worker the NIC gave them to: the answers of the DHCP and DHCPv6 servers
     // and the router advertisements of the provider. Null = none are expected.
@@ -175,6 +241,12 @@ struct WorkerStats {
     uint64_t too_big = 0, frag_out = 0;
     uint64_t fwd = 0, dmz = 0;         // packets translated by a port forward or for the DMZ host, both directions
     uint64_t fw_out = 0, fw_in = 0;    // dropped by a firewall rule, IPv4 and IPv6
+    // Between two LAN networks (lan-routing). fw_lan: dropped by a lan rule.
+    // lan_fwd: forwarded. lan_note: notes sent to the worker that sees the
+    // other direction of a flow (not packets of the traffic).
+    uint64_t fw_lan = 0, lan_fwd = 0, lan_note = 0;
+    // Packets a rule with `log` decided that were not reported: more than fw-log-rate in a second.
+    uint64_t fw_log_lost = 0;
     // Port mapping requests of LAN hosts (NAT-PMP, PCP): granted, answered
     // with a refusal, and not answered (malformed, or more than the limit).
     uint64_t portmap = 0, portmap_refused = 0, portmap_drop = 0;
@@ -197,6 +269,13 @@ public:
     void tick(uint64_t now_ms);                  // periodic work of worker 0: router advertisements, port mapping announcements, the watch on the uplinks
     void retry_waiting(uint64_t now_ms);         // packets held for an unresolved neighbour: send, keep or give up
     void frag_expire(uint64_t now_ms);           // fragments held for a first fragment that did not come: give up
+    // Packets between LAN networks held for a note that may be on its way:
+    // reads the hand-off rings dry, then judges them. Nothing to do when none is held.
+    void lan_retry(uint64_t now_ms);
+    // After a change of the rules, or of what a rule with hours says: the
+    // sessions are looked at again, a share of them at each call (policy.cpp).
+    bool reviewing() const { return nat.reviewing() || fw6.reviewing() || lan.reviewing(); }
+    void review(uint64_t now_ms);
     unsigned poll(uint64_t now_ms);              // one iteration of the main loop; returns how many packets it took in
     // Brings this worker in line with a change of the settings (Shared::change). One comparison when there was none.
     void sync() { if (unlikely(gen_ != sh_.gen.load(std::memory_order_acquire))) resync(); }
@@ -211,6 +290,8 @@ public:
 
     Nat nat;
     Fw6 fw6;
+    Fw6 lan;       // the flows between two LAN networks, the half of each that this worker sees (fw6.hpp)
+    FwLog fwlog;   // what the rules with `log` decided, for the main lcore
     WorkerStats st;
     const unsigned id;
     // When run() last went round its loop (clock_ms). Read by the main lcore,
@@ -315,7 +396,8 @@ private:
     uint32_t rnd();
     void ip4_in(rte_mbuf* m, Side side, bool from_nic = false);
     void route4(rte_mbuf* m, const Pkt& p, Side side, bool from_nic);
-    void frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic);
+    // to: the LAN network of the destination when the packet goes from one LAN network to another, else -1.
+    void frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to = -1);
     void frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, bool from_nic);
     void frag_translated(rte_be32_t addr, unsigned up);  // the first fragment being processed was translated: remember how
     void frag_release(const FragKey& k);
@@ -350,14 +432,38 @@ private:
     static unsigned link_of(Side side, unsigned net) { return side == LAN ? 0 : 1 + net; }
     // The uplink the mapping of an inside endpoint belongs on now (uplink.cpp).
     int uplink_of(Proto pr, rte_be32_t host, PubRef& pub);
-    // Firewall verdict on an IPv4 packet that would start a flow; ports in network order.
-    bool fw_pass(FwDir d, Proto pr, rte_be32_t src, rte_be16_t sport, rte_be32_t dst, rte_be16_t dport) {
-        const Firewall& fw = sh_.cfg.fw;
-        if (fw.empty() || fw.judge(d, pr, src, rte_be_to_cpu_16(sport), dst, rte_be_to_cpu_16(dport)) != V_DENY)
-            return true;
-        (d == FW_OUT ? st.fw_out : st.fw_in)++;
-        return false;
+    // Firewall verdict on an IPv4 packet that would start a flow; ports in
+    // network order. up: the uplink it leaves or came in by. net: the LAN
+    // network of its inside end, when the caller has it at hand; otherwise it
+    // is found from the address, if a rule asks.
+    bool fw_pass(FwDir d, Proto pr, rte_be32_t src, rte_be16_t sport, rte_be32_t dst, rte_be16_t dport, unsigned up,
+                 int net = -1) {
+        if (likely(!sh_.cfg.fw.has4(d))) return true;
+        return fw_judge(d, pr, src, sport, dst, dport, up, net);
     }
+    // What a worker does with the rules (policy.cpp)
+    FwCtx fw_ctx() {
+        FwCtx x;
+        x.tow = static_cast<uint16_t>(sh_.tow.load(std::memory_order_relaxed));
+        x.now_ms = now_;
+        x.lim = lim_;
+        return x;
+    }
+    bool fw_judge(FwDir d, Proto pr, rte_be32_t src, rte_be16_t sport, rte_be32_t dst, rte_be16_t dport, unsigned up, int net);
+    Verdict fw6_judge(FwDir d, Proto pr, const In6& src, uint16_t sport, const In6& dst, uint16_t dport, int net = -1);
+    void fw_log(FwDir d, Proto pr, const In6& src, uint16_t sport, const In6& dst, uint16_t dport, bool v6, const FwRule& r);
+    void rules_apply();           // worker 0: what the control socket or the clock asks for
+
+    // Between LAN networks (lan.cpp)
+    void lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic);
+    void lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic);
+    Session6* lan_flow(rte_mbuf* m, const Flow6Key& k, const uint8_t* l4);
+    Verdict lan_verdict(const In6& from, uint16_t from_port, const In6& to, uint16_t to_port, Proto pr, FwCtx x, bool report);
+    Verdict lan_quiet(const In6& from, uint16_t from_port, const In6& to, uint16_t to_port, Proto pr);
+    void lan_touch(Session6& s, const uint8_t* l4);
+    void lan_note(const Flow6Key& k, uint8_t tcp_flags);
+    void lan_noted(const Flow6Key& k, uint8_t tcp_flags);
+    void lan_note_in(rte_mbuf* m);
     void count_static(StaticNat::Kind k) { (k == StaticNat::FORWARD ? st.fwd : st.dmz)++; }
     void nat_out(rte_mbuf* m, const Pkt& p, const Flow& f);
     void nat_in(rte_mbuf* m, const Pkt& p, const Flow& f);
@@ -371,6 +477,8 @@ private:
     void fragment_out(rte_mbuf* m, const Pkt& p, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip);
     void wan_out(rte_mbuf* m, const Pkt& p, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip);
     void emit(rte_mbuf* m, Side side, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip);
+    // The same for a packet that stays between LAN networks: no shaper is in its way.
+    void emit_lan(rte_mbuf* m, rte_be32_t next_hop);
     void pass(unsigned owner, rte_mbuf* m, Side side, bool from_nic);  // hand over to the owning worker
     void finish(rte_mbuf* m, Side side, const rte_ether_addr& mac, bool v6, bool shape, unsigned up);
     void hold(rte_mbuf* m, Side side, const In6& hop, bool v6, bool shape, unsigned up);
@@ -391,7 +499,8 @@ private:
     // Is it an address of the router on that network?
     bool mine6(const Net& n, const In6& a) const { return a == sh_.ll6[n.port] || (n.plen6 && a == n.ip6); }
     bool parse6(rte_mbuf* m, Pkt6& p) const;
-    bool flow6_of(const Pkt6& p, Side side, Flow6& f) const;
+    // between_lans: the packet goes from one LAN host to another, which may answer an echo as well as send one.
+    bool flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans = false) const;
     void ip6_in(rte_mbuf* m, Side side, bool from_nic = false);
     [[gnu::cold, gnu::noinline]] void own6_other(rte_mbuf* m, const Pkt6& p, Side side);
     void forward6(rte_mbuf* m, const Pkt6& p, Side from);
@@ -403,7 +512,7 @@ private:
     void send_ns(Side side, unsigned net, const In6& target);
     void send_na(Side side, unsigned net, const In6& target, const In6& dst, const rte_ether_addr& dmac, bool solicited);
     void send_ra(unsigned net, uint16_t router_lifetime_s);
-    void emit6(rte_mbuf* m, Side side, const In6& next_hop);
+    void emit6(rte_mbuf* m, Side side, const In6& next_hop, bool local = false);
     void tx(Side side, rte_mbuf* m);  // on the port of the network m->vlan_tci names
     void flush_tx(unsigned port);
     void flush_shape(Side side);
@@ -432,6 +541,14 @@ private:
     unsigned pm_ann_left_ = 0;  // announcements still to send after the start (worker 0)
     uint64_t pm_ann_next_ = 0;
     Watch watch_[MAX_WAN];
+    rte_mbuf* lheld_[LAN_HOLD];
+    unsigned nlheld_ = 0;
+    bool lan_final_ = false;             // lan_retry is judging the held packets: none is held a second time
+    FwBucket lim_[FW_MAX_LIMITS];        // the buckets of the rules with a limit, as this worker counts them
+    uint64_t log_window_ = 0;            // rate limit of the packets reported for the rules with `log`
+    uint32_t log_count_ = 0;
+    uint32_t rules_seen_ = 0, review_seen_ = 0;  // Shared::rules_gen and review_gen this worker is in line with
+    uint64_t review_tick_ = 0;
     uint32_t gen_ = 0;                   // Shared::gen this worker is in line with
     uint32_t addr_seen_[MAX_WAN] = {};   // Shared::addr_gen its port pools were built for
     std::unique_ptr<Dyn> dyn_;           // worker 0 of a router with Config::dyn: the clients

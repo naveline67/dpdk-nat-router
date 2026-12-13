@@ -11,9 +11,12 @@ box your provider gave you.
   forwards, a DMZ host, and ports opened at a host's request (NAT-PMP, PCP).
 - **IPv6** forwarded untranslated behind a stateful firewall, with router
   advertisements for the LAN.
-- **Firewall rules** for both, first match decides.
+- **Firewall rules** for both, first match decides: by address, port, LAN
+  network, uplink or time of day, with rate limits and logging. Rules,
+  forwards and the DMZ host can be changed while it runs (`natrouter ctl`).
 - **Traffic shaping** with FQ-CoDel, on a core of its own.
-- **VLANs**: tagged ports, priorities, stacked tags, several LAN networks.
+- **VLANs**: tagged ports, priorities (fixed or from DSCP), stacked tags,
+  several LAN networks, routed to each other or kept apart.
 - **Several uplinks** (up to four) with sharing by host, backups and failover.
 - **Addresses from the provider**: built-in DHCP and DHCPv6 prefix
   delegation clients.
@@ -88,8 +91,9 @@ the way to run without any ("Hugepages" in [docs/MANUAL.md](docs/MANUAL.md)).
   a Xeon w7-2595X, no card in it): 39 to 67 ns per packet of an established
   flow with hugepages, about 10 ns more without. Not measured on a card
   above 1 Gbit/s.
-- Several uplinks and the DHCP clients have only run on TAP devices so far,
-  never on a real card or against a real provider.
+- Several uplinks, the DHCP clients, routing between LAN networks and the
+  control socket have only run on TAP devices so far, never on a real card
+  or against a real provider.
 - Not built: PPPoE, UPnP IGD.
 
 ## Documentation

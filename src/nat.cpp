@@ -56,10 +56,14 @@ size_t Nat::fill_pool(unsigned up) {
         PortFifo& f = free_[up][pr];
         f.v.assign(mine.size() ? mine.size() : 1, 0);
         f.head = f.count = 0;
+        if (pr < 2) resv_[up][pr].assign(1024, 0);
         for (uint16_t p : mine) {
             // A port published by a forward is never handed out, nor the
             // identifier of the echo requests that watch the uplinks.
-            if (cfg_.snat.reserved(up, static_cast<Proto>(pr), p)) continue;
+            if (cfg_.snat.reserved(up, static_cast<Proto>(pr), p)) {
+                resv_[up][pr][p >> 6] |= 1ull << (p & 63);
+                continue;
+            }
             if (pr == P_ICMP && p == PROBE_ID && cfg_.nwan > 1) continue;
             f.push(p);
         }
@@ -177,13 +181,10 @@ void Nat::guess_sessions(const SesKey* keys, unsigned n, const Session** s) cons
     }
 }
 
-Session* Nat::session(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rport, bool create, uint64_t now,
-                      const Session* guess, bool from_outside) {
+Session* Nat::session_lookup(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rport, bool create, uint64_t now,
+                             bool from_outside) {
     const uint16_t pp = ref_port(pub);
     const uint8_t up = static_cast<uint8_t>(ref_up(pub));
-    if (guess && guess->used && guess->remote_ip == rip && guess->remote_port == rport && guess->public_port == pp &&
-        guess->proto == p && guess->up == up)
-        return &ses_[guess - ses_.data()];
     SesKey k{rip, rport, pp, p, up, {0, 0}};
     void* d;
     if (rte_hash_lookup_data(ses_h_, &k, &d) >= 0) return &ses_[reinterpret_cast<uintptr_t>(d)];
@@ -282,7 +283,10 @@ bool Nat::take(Proto p, PubRef pub) {
     if (pp < cfg_.nat_port_first || pp > cfg_.nat_port_last || steer_.pub[up][pp] != id_ || maps_[up][p][pp].used ||
         cfg_.snat.reserved(up, p, pp) || (p == P_ICMP && pp == PROBE_ID && cfg_.nwan > 1))
         return false;
-    PortFifo& f = free_[up][p];
+    return pull(free_[up][p], pp);
+}
+
+bool Nat::pull(PortFifo& f, uint16_t pp) {
     for (size_t i = 0, at = f.head; i < f.count; i++, at = at + 1 == f.v.size() ? 0 : at + 1)
         if (f.v[at] == pp) {
             f.v[at] = f.v[f.head];
@@ -290,6 +294,43 @@ bool Nat::take(Proto p, PubRef pub) {
             return true;
         }
     return false;
+}
+
+void Nat::sync_reserved() {
+    // What a port of this worker's pool is now, and what it was.
+    auto now_resv = [this](unsigned up, unsigned pr, unsigned p) { return cfg_.snat.reserved(up, static_cast<Proto>(pr), static_cast<uint16_t>(p)); };
+    auto was_resv = [this](unsigned up, unsigned pr, unsigned p) { return (resv_[up][pr][p >> 6] >> (p & 63) & 1) != 0; };
+    auto mine = [this](unsigned up, unsigned p) { return steer_.pub[up][p] == id_; };
+    // The ports that leave the pool: whatever holds one of them ends first.
+    // One pass over the sessions, and only when a mapping is in the way.
+    bool held = false;
+    for (unsigned up = 0; up < cfg_.nwan && !held; up++)
+        for (unsigned pr = 0; pr < 2 && !held; pr++)
+            for (unsigned p = cfg_.nat_port_first; p <= cfg_.nat_port_last && !held; p++)
+                held = mine(up, p) && now_resv(up, pr, p) && !was_resv(up, pr, p) && maps_[up][pr][p].used;
+    if (held) {
+        auto leaves = [&](unsigned up, unsigned pr, unsigned p) {
+            return pr < 2 && p >= cfg_.nat_port_first && p <= cfg_.nat_port_last && mine(up, p) && now_resv(up, pr, p) &&
+                   !was_resv(up, pr, p);
+        };
+        for (unsigned i = npins_; i-- > 0;)
+            if (leaves(pins_[i].up, pins_[i].proto, pins_[i].pub)) drop_pin(i);
+        for (uint32_t i = 0; i < ses_.size(); i++)
+            if (ses_[i].used && leaves(ses_[i].up, ses_[i].proto, ses_[i].public_port)) remove(i);
+    }
+    for (unsigned up = 0; up < cfg_.nwan; up++)
+        for (unsigned pr = 0; pr < 2; pr++)
+            for (unsigned p = cfg_.nat_port_first; p <= cfg_.nat_port_last; p++) {
+                if (!mine(up, p) || now_resv(up, pr, p) == was_resv(up, pr, p)) continue;
+                PortFifo& f = free_[up][pr];
+                if (now_resv(up, pr, p)) {
+                    if (pull(f, static_cast<uint16_t>(p))) pool_[up][pr]--;
+                } else {
+                    f.push(static_cast<uint16_t>(p));
+                    pool_[up][pr]++;
+                }
+                resv_[up][pr][p >> 6] ^= 1ull << (p & 63);
+            }
 }
 
 PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, const uint8_t* nonce, uint64_t until_ms,

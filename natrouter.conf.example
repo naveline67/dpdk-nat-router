@@ -60,9 +60,17 @@ wan-gw 203.0.113.1
 # (default off: they are kept for the next start).
 #wan-dhcp-release on
 
-# More networks on the LAN port, each on its own VLAN: VLAN=ADDRESS/LEN[,IPV6/LEN]
-#lan-net 20=192.168.20.1/24
+# More networks on the LAN port, each on its own VLAN: VLAN=ADDRESS/LEN[,IPV6/LEN],
+# then a name for the rules (name=; without it vlan20). The network of
+# lan-ip is named lan.
+#lan-net 20=192.168.20.1/24 name=guests
 #wan-vlan 832:6
+# The priority in the VLAN tag taken from the DSCP field of each packet
+# instead of a fixed one:
+#lan-net 20:dscp=192.168.20.1/24 name=guests
+# The LAN networks reach each other (default off: each only reaches the
+# Internet). The "lan" rules below then say who may open a flow to whom.
+#lan-routing on
 
 # A LAN network on another port (add its device to the "eal -a" lines):
 #lan-net untagged=192.168.30.1/24 port=2
@@ -117,6 +125,26 @@ portmap 192.168.10.0/24
 fw out deny tcp to any port 25
 fw in allow tcp from 198.51.100.0/24 to any port 22
 fw in deny tcp to any port 22
+# A rule may also name a LAN network (net NAME) or an uplink (via NAME),
+# hold only at some times (days, then hours, in the machine's local time),
+# let through no more than so many new flows (limit, on allow rules), and
+# have what it decides written to the log (log):
+#fw out deny from net guests to any time mon-fri 22:00-07:00
+#fw in allow tcp to any port 22 limit 6/m log
+#fw in deny tcp to any port 22 log
+#fw out deny udp to any port 53 via lte
+# Between LAN networks (with lan-routing on): the guests open nothing
+# towards the main network, which may still open flows to them.
+#fw lan deny from net guests to net lan
+# No more than this many log lines a second from each worker (default 20).
+#fw-log-rate 20
+
+# A socket to change forwards, the DMZ host and the rules while the router
+# runs: natrouter ctl fw list, natrouter ctl forward add tcp:8080:192.168.10.5:80
+# (natrouter ctl help). For root only. A change lasts until the router
+# stops: this file is not written. The service has the directory
+# /run/natrouter for it.
+#control-socket /run/natrouter/control
 
 # Metrics for OpenTelemetry (OTLP over HTTP, JSON), here straight into a
 # Prometheus server started with --web.enable-otlp-receiver. A collector

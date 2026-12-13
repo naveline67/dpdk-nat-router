@@ -15,6 +15,10 @@ struct Tag {
     uint16_t vid = 0;    // VLAN, 0 = untagged frames
     uint16_t outer = 0;  // VLAN of a second tag in front of the first, 0 = one tag only
     uint8_t prio = 0;    // priority written in the tags of sent frames; ignored on reception
+    // The priority of a sent frame is taken from the packet in it instead:
+    // the three high bits of its DSCP field (the class selector, RFC 2474),
+    // 0 for a frame that carries no IP packet.
+    bool dscp = false;
     bool carries(uint16_t v, uint16_t o) const { return vid == v && outer == o; }
     unsigned bytes() const { return (vid ? 4u : 0u) + (outer ? 4u : 0u); }
 };
@@ -24,6 +28,7 @@ struct Tag {
 // one with a gateway behind it (Uplink).
 struct Net {
     Tag tag;
+    std::string name;             // what firewall rules call it (`net NAME`, `via NAME`); an uplink always has one
     rte_be32_t ip = 0, mask = 0;  // router address and subnet
     In6 ip6{};                    // router IPv6 address; optional on an uplink
     uint8_t plen6 = 0;            // prefix length, 0 = no IPv6 address on this network
@@ -57,8 +62,7 @@ struct DhcpOpt {
 // One way out to the Internet: a WAN network, its gateway, the public address
 // NAT uses on it, and what decides how much of the traffic it gets.
 struct Uplink : Net {
-    Uplink() { dev = 1; port = 1; }
-    std::string name = "wan";
+    Uplink() { dev = 1; port = 1; name = "wan"; }
     rte_be32_t gw = 0;
     rte_be32_t nat_ip = 0;        // public address used for NAT (default: the address of the uplink)
     In6 gw6{};                    // IPv6 next hop; at most one uplink has one (Config::up6)
@@ -121,6 +125,7 @@ struct Port {
 };
 
 struct Config {
+    Config() { lan[0].name = "lan"; }
     Port ports[MAX_PORTS] = {{0, LAN}, {1, WAN}};  // built from the networks: build_ports()
     unsigned nports = 2;
     uint8_t dev_side[RTE_MAX_ETHPORTS] = {LAN, WAN};  // DPDK port id -> Side
@@ -163,6 +168,16 @@ struct Config {
     std::vector<Prefix4> portmap;
     bool portmap_all = false;           // --portmap on: parse_args turns it into one range per LAN network
     Firewall fw;                        // rules that judge new flows, IPv4 and IPv6
+    // Packets from one LAN network to a host of another are forwarded, behind
+    // the `lan` rules and with sessions (Worker::lan4). Off: the LAN networks
+    // do not reach each other through the router.
+    bool lan_routing = false;
+    // At most so many lines per second and per worker for the packets that
+    // rules with `log` decide; the others are counted (fw_log_lost).
+    uint32_t fw_log_rate = 20;
+    // Unix socket on which forwards, the DMZ host and rules are changed while
+    // the router runs (control.hpp). Empty = none.
+    std::string control_socket;
 
     // IPv6: forwarded, never translated. Enabled by --lan-ip6. It leaves by
     // one uplink, the one that has an IPv6 gateway.
@@ -233,6 +248,13 @@ struct Config {
         return false;
     }
     uint32_t all_up() const { return (1u << nwan) - 1; }
+    // What firewall rules may name: the LAN networks and the uplinks defined so far.
+    FwNames names() const {
+        FwNames n;
+        for (unsigned i = 0; i < nlan; i++) n.lan.push_back(lan[i].name);
+        for (unsigned i = 0; i < nwan; i++) n.up.push_back(wan[i].set ? wan[i].name : std::string());
+        return n;
+    }
 
     // The uplink for the traffic of a LAN host, given which uplinks are alive
     // (bit i = uplink i). A rule decides first; then the alive uplinks of the
@@ -263,6 +285,12 @@ struct Config {
 private:
     uint8_t pick_tab_[1u << MAX_WAN][256] = {};  // [alive uplinks][hash of the host] -> uplink
 };
+
+// What forwards and a DMZ host must respect, whatever their source (the
+// settings at start, the control socket later): each names a host address of
+// a LAN subnet, on an uplink that exists, and leaves UDP port 68 to the DHCP
+// client of an uplink that has one. False, with the reason, otherwise.
+bool check_static(const Config& c, const StaticNat& snat, std::string& err);
 
 // Parses the application arguments (those after "--"), among them
 // --config FILE, whose lines are the same settings under the same names.

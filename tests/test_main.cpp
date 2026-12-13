@@ -17,6 +17,12 @@
 #include <vector>
 
 #include <rte_arp.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+
 #include <rte_eal.h>
 #include <rte_ip.h>
 #include <rte_mempool.h>
@@ -25,6 +31,7 @@
 #include <rte_thash.h>
 #include <rte_udp.h>
 
+#include "control.hpp"
 #include "idle.hpp"
 #include "lease.hpp"
 #include "sdnotify.hpp"
@@ -135,6 +142,7 @@ struct Harness {
         for (int round = 0; round < 4; round++) {
             for (auto& x : w) x->flush();
             for (auto& x : w) x->drain_handoff(now);
+            for (auto& x : w) x->lan_retry(now);  // as Worker::poll: right after the rings
             for (auto& x : w) x->retry_waiting(now);
         }
         for (auto& x : w) x->flush();
@@ -172,12 +180,51 @@ struct Harness {
             t.no_addr += x->st.no_addr; t.dhcp_tx += x->st.dhcp_tx; t.dhcp_rx += x->st.dhcp_rx;
             t.handoff_drop += x->st.handoff_drop; t.arp_req_tx += x->st.arp_req_tx;
             t.in_limit += x->st.in_limit;
+            t.fw_lan += x->st.fw_lan; t.lan_fwd += x->st.lan_fwd; t.lan_note += x->st.lan_note;
+            t.fw_log_lost += x->st.fw_log_lost;
         }
         return t;
     }
     unsigned sessions() const { unsigned n = 0; for (auto& x : w) n += x->nat.sessions_in_use(); return n; }
     unsigned mappings() const { unsigned n = 0; for (auto& x : w) n += x->nat.mappings_in_use(); return n; }
     unsigned sessions6() const { unsigned n = 0; for (auto& x : w) n += x->fw6.sessions_in_use(); return n; }
+    // Between LAN networks: the halves of flows the workers keep (two per flow), and the sessions a review ended.
+    unsigned lan_halves() const { unsigned n = 0; for (auto& x : w) n += x->lan.sessions_in_use(); return n; }
+    uint64_t cut() const { uint64_t n = 0; for (auto& x : w) n += x->nat.st.sess_cut + x->fw6.cut + x->lan.cut; return n; }
+    // A command of the control socket, the workers of the harness taking the
+    // change as those of the router do: worker 0 at its next round, the others at theirs.
+    // What the control socket hands over, taken by worker 0 at its next
+    // round. That round also does worker 0's other periodic work (a router
+    // advertisement, say): what it sends is not what a test of the rules looks at.
+    bool take(RuleSet& next) {
+        const size_t had = out.size();
+        sh.rules_new.store(&next);
+        sh.ctl_ask.store(true);
+        step();
+        for (size_t i = had; i < out.size(); i++) rte_pktmbuf_free(out[i].m);
+        out.resize(had);
+        return sh.rules_new.load() == nullptr;
+    }
+    std::string ctl(const std::string& line) {
+        ControlHooks k;
+        k.apply = [this](RuleSet& next) { return take(next); };
+        k.stats = [] { return std::string("the statistics\n"); };
+        return control_exec(sh, line, k);
+    }
+    // The workers look at their sessions again until all have been seen, a millisecond at a time.
+    void review() {
+        for (int i = 0; i < 5000; i++) {
+            bool any = false;
+            now++;
+            for (auto& x : w) {
+                x->sync();
+                if (!x->reviewing()) continue;
+                x->review(now);
+                any = true;
+            }
+            if (!any) return;
+        }
+    }
     // Moves the clock; the known hosts keep answering ARP meanwhile.
     void advance(uint64_t ms) {
         now += ms;
@@ -190,7 +237,7 @@ struct Harness {
         sh.neigh6.learn(LAN, A6, MAC(0x25), now, false);
         sh.neigh6.learn(LAN, B6, MAC(0x26), now, false);
     }
-    void expire_all() { for (auto& x : w) { x->nat.expire(now, true); x->fw6.expire(now, true); } }
+    void expire_all() { for (auto& x : w) { x->nat.expire(now, true); x->fw6.expire(now, true); x->lan.expire(now, true); } }
 };
 
 // ---- packet builders and accessors -----------------------------------------
@@ -7900,6 +7947,1243 @@ static void test_outside_sessions() {
     }
 }
 
+// ---- rules by network, uplink and time; limits; log ---------------------------
+
+static void test_fw_conditions() {
+    FwNames names;
+    names.lan = {"lan", "iot", "guest"};
+    names.up = {"fibre", "lte"};
+    auto ok = [&names](const char* rule) { Firewall f; std::string e; bool r = f.add(rule, e, &names); if (!r) std::printf("  %s: %s\n", rule, e.c_str()); return r; };
+    auto bad = [&names](const char* rule) { Firewall f; std::string e; return !f.add(rule, e, &names) && !e.empty(); };
+    CHECK(ok("out deny from net iot via lte"));
+    CHECK(ok("in allow tcp to net lan port 22 via fibre log"));
+    CHECK(ok("lan deny from net iot to net lan"));
+    CHECK(ok("lan allow tcp from net lan to net iot port 80 time mon-fri 08:00-18:00 limit 10/s burst 20 log"));
+    CHECK(ok("out deny time sat,sun"));
+    CHECK(ok("out deny time 22:00-06:00"));
+    CHECK(ok("in allow udp to any port 53 limit 100/m"));
+    CHECK(ok("lan allow from 192.168.10.0/24 to net guest"));
+    CHECK(ok("out deny from net lan to 8.8.8.8"));
+    CHECK(ok("lan deny from fd00:10::/64 to fd00:20::/64"));
+    CHECK(bad("out deny from net nowhere"));
+    CHECK(bad("in deny from net lan"));          // from outside: the LAN network is the one it goes to
+    CHECK(bad("out deny to net iot"));           // to outside: the LAN network is the one it comes from
+    CHECK(bad("lan deny via fibre"));            // no uplink between two LAN networks
+    CHECK(bad("out deny via cable"));
+    CHECK(bad("out deny via"));
+    CHECK(bad("in deny icmp limit 5/s"));        // a limit lets through, it does not refuse
+    CHECK(bad("in allow icmp limit 0/s"));
+    CHECK(bad("in allow icmp limit 5/x"));
+    CHECK(bad("in allow icmp limit 5"));
+    CHECK(bad("in allow icmp limit 5/s burst 0"));
+    CHECK(bad("in allow icmp burst 5"));
+    CHECK(bad("out deny time"));
+    CHECK(bad("out deny time mon-fri 08:00-08:00"));
+    CHECK(bad("out deny time 25:00-26:00"));
+    CHECK(bad("out deny time funday"));
+    CHECK(bad("out deny time mon time tue"));
+    CHECK(bad("out deny log log"));
+    CHECK(bad("sideways deny"));
+    {   // Without names neither a network nor an uplink can be named.
+        Firewall f;
+        std::string e;
+        CHECK(!f.add("out deny from net lan", e) && !f.add("out deny via fibre", e));
+        CHECK(f.add("out deny time mon", e) && f.timed() && !f.nets());
+    }
+    {   // The list: numbers, texts, a rule put before another, a rule taken away.
+        Firewall f;
+        std::string e;
+        CHECK(f.add("out deny tcp to any port 25", e, &names) && f.add("lan deny from net iot to net lan log", e, &names));
+        CHECK(f.add("in  allow   icmp limit 5/s", e, &names, 1));
+        CHECK(f.count() == 3 && f.list()[0].text == "in allow icmp limit 5/s" && f.list()[0].dir == FW_IN);
+        CHECK(f.list()[1].text == "out deny tcp to any port 25" && f.list()[2].dir == FW_LAN && f.list()[2].r.log);
+        CHECK(f.has4(FW_OUT) && f.has6(FW_OUT) && f.has(FW_LAN) && f.has4(FW_IN) && f.nets() && !f.timed());
+        CHECK(!f.add("out deny", e, &names, 5) && !f.del(0) && !f.del(4) && f.del(1));
+        CHECK(f.count() == 2 && f.list()[0].text == "out deny tcp to any port 25" && !f.has(FW_IN));
+        // The number a rule is reported under is its place in the list.
+        FwCtx x;
+        x.net[0] = 1; x.net[1] = 0;
+        CHECK(f.judge(FW_LAN, P_UDP, IP4(192, 168, 20, 5), 1, A, 2, x) == V_DENY && x.hit && x.hit->no == 2 && x.hit->log);
+        f.clear();
+        CHECK(f.empty() && !f.has(FW_LAN) && !f.nets());
+    }
+    {   // Days and hours. Minute 0 of the week is Monday 00:00.
+        Firewall f;
+        std::string e;
+        CHECK(f.add("out deny time mon-fri 08:00-18:00", e) && f.add("out deny time fri 22:00-06:00", e) &&
+              f.add("out deny time sat,sun", e) && f.add("out deny time 12:00-13:00", e) && f.add("out deny time sun-mon", e));
+        const auto& l = f.list();
+        auto at = [](unsigned day, unsigned h, unsigned m) { return day * 1440 + h * 60 + m; };
+        CHECK(l[0].r.at(at(0, 8, 0)) && !l[0].r.at(at(0, 7, 59)) && l[0].r.at(at(4, 17, 59)) && !l[0].r.at(at(4, 18, 0)));
+        CHECK(!l[0].r.at(at(5, 10, 0)) && !l[0].r.at(at(6, 10, 0)));
+        // Over midnight: the window belongs to the day it begins on.
+        CHECK(l[1].r.at(at(4, 23, 0)) && l[1].r.at(at(5, 5, 59)) && !l[1].r.at(at(5, 6, 0)) && !l[1].r.at(at(5, 22, 30)) &&
+              !l[1].r.at(at(4, 5, 0)) && !l[1].r.at(at(4, 21, 59)));
+        CHECK(l[2].r.at(at(5, 0, 0)) && l[2].r.at(at(6, 23, 59)) && !l[2].r.at(at(0, 0, 0)) && !l[2].r.at(at(4, 23, 59)));
+        CHECK(l[3].r.at(at(2, 12, 30)) && l[3].r.at(at(6, 12, 0)) && !l[3].r.at(at(2, 13, 0)));
+        CHECK(l[4].r.at(at(6, 3, 0)) && l[4].r.at(at(0, 3, 0)) && !l[4].r.at(at(1, 3, 0)));  // a range over the end of the week
+        // The state of the hours moves exactly when a rule begins or ends to apply.
+        CHECK(f.time_state(at(1, 7, 59)) != f.time_state(at(1, 8, 0)) && f.time_state(at(1, 8, 0)) == f.time_state(at(1, 11, 59)));
+        CHECK(f.time_state(at(1, 11, 59)) != f.time_state(at(1, 12, 0)));
+        // Judged with the time: the same packet, refused only in the hours.
+        Firewall g;
+        CHECK(g.add("out deny udp to 8.8.8.8 time mon 08:00-09:00", e));
+        FwCtx x;
+        x.tow = static_cast<uint16_t>(at(0, 8, 30));
+        CHECK(g.judge(FW_OUT, P_UDP, A, 1, R1, 53, x) == V_DENY);
+        x.tow = static_cast<uint16_t>(at(0, 9, 0));
+        CHECK(g.judge(FW_OUT, P_UDP, A, 1, R1, 53, x) == V_NONE);
+        x.tow = static_cast<uint16_t>(at(1, 8, 30));
+        CHECK(g.judge(FW_OUT, P_UDP, A, 1, R1, 53, x) == V_NONE);
+    }
+    {   // Networks and uplinks: a rule that names one does not match a packet of another, or of none.
+        Firewall f;
+        std::string e;
+        CHECK(f.add("out deny udp from net iot", e, &names) && f.add("out deny tcp via lte", e, &names) &&
+              f.add("in deny udp to net guest via fibre", e, &names));
+        FwCtx x;
+        CHECK(f.judge(FW_OUT, P_UDP, A, 1, R1, 53, x) == V_NONE);  // nothing known of the packet
+        x.net[0] = 1;
+        CHECK(f.judge(FW_OUT, P_UDP, A, 1, R1, 53, x) == V_DENY);
+        x.net[0] = 0;
+        CHECK(f.judge(FW_OUT, P_UDP, A, 1, R1, 53, x) == V_NONE);
+        x.up = 1;
+        CHECK(f.judge(FW_OUT, P_TCP, A, 1, R1, 53, x) == V_DENY);
+        x.up = 0;
+        CHECK(f.judge(FW_OUT, P_TCP, A, 1, R1, 53, x) == V_NONE);
+        x.net[1] = 2;
+        CHECK(f.judge(FW_IN, P_UDP, R1, 53, A, 1, x) == V_DENY);
+        x.up = 1;
+        CHECK(f.judge(FW_IN, P_UDP, R1, 53, A, 1, x) == V_NONE);
+        // IPv6 the same.
+        x = FwCtx{};
+        x.net[0] = 1;
+        CHECK(f.judge6(FW_OUT, P_UDP, A6, 1, R6a, 53, x) == V_DENY);
+        x.net[0] = 2;
+        CHECK(f.judge6(FW_OUT, P_UDP, A6, 1, R6a, 53, x) == V_NONE);
+    }
+    {   // A limit: the rule lets a burst through, then as many per second as it says; what is over goes on to the next rule.
+        Firewall f;
+        std::string e;
+        CHECK(f.add("in allow icmp limit 2/s burst 3", e) && f.add("in deny icmp", e) && f.add("in allow udp limit 60/m", e));
+        FwBucket lim[FW_MAX_LIMITS];
+        FwCtx x;
+        x.lim = lim;
+        x.now_ms = 5000;
+        unsigned allowed = 0;
+        for (int i = 0; i < 10; i++) allowed += f.judge(FW_IN, P_ICMP, R1, 0, WAN_IP, 0, x) == V_ALLOW;
+        CHECK(allowed == 3 && x.hit && x.hit->no == 2);
+        x.now_ms += 1000;
+        allowed = 0;
+        for (int i = 0; i < 10; i++) allowed += f.judge(FW_IN, P_ICMP, R1, 0, WAN_IP, 0, x) == V_ALLOW;
+        CHECK(allowed == 2);
+        x.now_ms += 60000;  // never more than the burst, however long nothing came
+        allowed = 0;
+        for (int i = 0; i < 10; i++) allowed += f.judge(FW_IN, P_ICMP, R1, 0, WAN_IP, 0, x) == V_ALLOW;
+        CHECK(allowed == 3);
+        // Each rule counts for itself; without "burst" the burst is the rate's number.
+        allowed = 0;
+        for (int i = 0; i < 100; i++) allowed += f.judge(FW_IN, P_UDP, R1, 0, WAN_IP, 0, x) == V_ALLOW;
+        CHECK(allowed == 60);
+        x.now_ms += 2000;
+        allowed = 0;
+        for (int i = 0; i < 100; i++) allowed += f.judge(FW_IN, P_UDP, R1, 0, WAN_IP, 0, x) == V_ALLOW;
+        CHECK(allowed == 2);
+        // A look that must change nothing (no buckets given) counts nothing: the rule matches.
+        FwCtx quiet;
+        for (int i = 0; i < 10; i++) CHECK(f.judge(FW_IN, P_ICMP, R1, 0, WAN_IP, 0, quiet) == V_ALLOW);
+        // No more rules with a limit than there are buckets.
+        Firewall many;
+        unsigned n = 0;
+        while (many.add("in allow icmp limit 1/s", e)) n++;
+        CHECK(n == FW_MAX_LIMITS && e.find("limit") != std::string::npos);
+    }
+}
+
+// ---- routing between LAN networks ------------------------------------------------
+
+// Three LAN networks routed to each other: "lan" untagged with hosts A and B,
+// "iot" on VLAN 20 with host C (IPv4 and IPv6), "guest" on VLAN 30 with host D (IPv4 only).
+static const rte_be32_t IOT_IP = IP4(192, 168, 20, 1), C = IP4(192, 168, 20, 25), GUEST_IP = IP4(10, 30, 0, 1), D = IP4(10, 30, 4, 4);
+static const In6 IOT6 = IP6("fd00:20::1"), C6 = IP6("fd00:20::25");
+static void routed(Config& c) {
+    c.nlan = 3;
+    c.lan[1].name = "iot";
+    c.lan[1].tag.vid = 20;
+    c.lan[1].ip = IOT_IP; c.lan[1].mask = IP4(255, 255, 255, 0);
+    c.lan[1].ip6 = IOT6; c.lan[1].plen6 = 64;
+    c.lan[2].name = "guest";
+    c.lan[2].tag.vid = 30;
+    c.lan[2].ip = GUEST_IP; c.lan[2].mask = IP4(255, 255, 0, 0);
+    c.wan[0].set = true;  // so that rules may name it: "via wan"
+    c.lan_routing = true;
+}
+static void add_rule(Config& c, const char* rule) {
+    std::string e;
+    const FwNames names = c.names();
+    must(c.fw.add(rule, e, &names), e);
+}
+static void routed_learn(Harness& h) {
+    h.sh.neigh.learn(LAN, C, MAC(0x35), h.now, true);
+    h.sh.neigh.learn(LAN, D, MAC(0x44), h.now, true);
+    h.sh.neigh6.learn(LAN, C6, MAC(0x35), h.now, true);
+}
+// A frame as the wire carries it from a host of LAN network `net`.
+static rte_mbuf* from_lan(Harness& h, unsigned net, rte_mbuf* m) {
+    const uint16_t vid = h.sh.cfg.lan[net].tag.vid;
+    return vid ? tagged(m, vid) : m;
+}
+// A frame the router sent on the LAN port: true when it carries the tag of that network (taken off here).
+static bool to_lan(Harness& h, const Out& o, unsigned net) {
+    const Tag& t = h.sh.cfg.lan[net].tag;
+    if (o.port != h.sh.cfg.ports[LAN].id) return false;
+    if (!t.vid) return etype(o.m) != RTE_ETHER_TYPE_VLAN;
+    return (pop(o.m) & 0xfff) == t.vid;
+}
+// What the LAN port's NIC does with a frame of network `net`: the hash covers
+// the packet inside the tag. Returns the worker it was given to.
+static unsigned nic_lan(Harness& h, unsigned net, rte_mbuf* m) {
+    const uint8_t* ip = iph(m);
+    uint8_t t[36];
+    unsigned len;
+    if ((ip[0] >> 4) == 6) {
+        std::memcpy(t, ip + V6_SRC, 32);
+        const bool ports = ip[V6_NH] == IPPROTO_TCP || ip[V6_NH] == IPPROTO_UDP;
+        if (ports) std::memcpy(t + 32, l6h(m), 4);
+        len = ports ? 36 : 32;
+    } else {
+        std::memcpy(t, ip + IPH_SRC, 8);
+        const bool ports = (ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP) && !(ld16(ip + IPH_FRAG) & RTE_BE16(0x3fff));
+        if (ports) std::memcpy(t + 8, l4h(m), 4);
+        len = ports ? 12 : 8;
+    }
+    const uint32_t hash = toeplitz(h.sh.steer.key[LAN], 52, t, len);
+    m = from_lan(h, net, m);
+    m->hash.rss = hash;
+    m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+    const unsigned q = h.sh.steer.queue_of(LAN, hash);
+    h.in(q, m);
+    return q;
+}
+
+static void test_lan_routing() {
+    {   // One worker, no rule: any host to any host, nothing translated.
+        Harness h(1, false, 1024, 65535, true, routed);
+        routed_learn(h);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, C, 53));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        rte_mbuf* o = h.out[0].m;
+        CHECK(to_lan(h, h.out[0], 1) && src(o) == A && dst(o) == C && sport(o) == 5000 && dport(o) == 53 && csums_ok(o));
+        CHECK(iph(o)[IPH_TTL] == 63 && same_mac(edst(o), MAC(0x35)) && same_mac(esrc(o), h.sh.mac[LAN]));
+        CHECK(h.total().lan_fwd == 1 && h.sessions() == 0 && h.mappings() == 0);
+        // The flow is known in both directions; with one worker no note crosses anything.
+        CHECK(h.lan_halves() == 2 && h.total().lan_note == 0 && h.total().handoff == 0);
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, 5000)));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && src(h.out[0].m) == C && dst(h.out[0].m) == A &&
+              same_mac(edst(h.out[0].m), MAC(0x25)) && csums_ok(h.out[0].m));
+        CHECK(h.lan_halves() == 2);
+        h.clear();
+        // From the stacked... third network to the second, and echo both ways.
+        h.in(0, from_lan(h, 2, mk_tcp(h, LAN, 0x44, D, 40000, C, 80, TCP_SYN)));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && src(h.out[0].m) == D && dport(h.out[0].m) == 80);
+        h.clear();
+        h.in(0, mk_echo(h, LAN, 0x25, A, C, 8, 77));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && l4h(h.out[0].m)[0] == 8 && csums_ok(h.out[0].m));
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_echo(h, LAN, 0x35, C, A, 0, 77)));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && l4h(h.out[0].m)[0] == 0 && dst(h.out[0].m) == A);
+        h.clear();
+        CHECK(h.lan_halves() == 6 && h.total().lan_fwd == 5);
+
+        // What is not forwarded.
+        WorkerStats t0 = h.total();
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5001, B, 53));                         // the sender's own network
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5001, IP4(192, 168, 20, 255), 53));    // a whole network
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5001, IP4(192, 168, 20, 0), 53));
+        CHECK(h.out.empty() && h.total().not_for_us == t0.not_for_us + 3);
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x25, A, 5001, D, 53)));         // a source that is not of the VLAN it comes on
+        CHECK(h.out.empty() && h.total().spoof == t0.spoof + 1);
+        uint8_t gre[8] = {};
+        h.in(0, mk_ip(h, LAN, 0x25, A, C, 47, gre, sizeof gre));                // not TCP, UDP or ICMP
+        uint8_t ts[20] = {13};
+        h.in(0, mk_ip(h, LAN, 0x25, A, C, IPPROTO_ICMP, ts, sizeof ts));        // ICMP that is neither echo nor an error
+        CHECK(h.out.empty() && h.total().unsupported == t0.unsupported + 2);
+        // The router's address on another network answers a ping itself.
+        h.in(0, mk_echo(h, LAN, 0x25, A, IOT_IP, 8, 5));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && src(h.out[0].m) == IOT_IP && l4h(h.out[0].m)[0] == 0);
+        h.clear();
+        // TTL 1: Time Exceeded from the router's address on the sender's network.
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 5002, A, 53, 1)));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && src(h.out[0].m) == IOT_IP && dst(h.out[0].m) == C &&
+              l4h(h.out[0].m)[0] == 11 && h.total().ttl == t0.ttl + 1);
+        h.clear();
+        // An ICMP error about a flow that exists goes to the host it is for; about anything else, nowhere.
+        t0 = h.total();
+        h.in(0, from_lan(h, 1, mk_err(h, LAN, 0x35, C, A, mk_udp(h, LAN, 0x25, A, 5000, C, 53))));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && dst(h.out[0].m) == A && l4h(h.out[0].m)[0] == 3 &&
+              csums_ok(h.out[0].m) && h.total().icmp_err == t0.icmp_err + 1);
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_err(h, LAN, 0x35, C, A, mk_udp(h, LAN, 0x25, A, 6000, C, 53))));
+        CHECK(h.out.empty() && h.total().filtered == t0.filtered + 1);
+        // ... and only to the sender of what it quotes.
+        h.in(0, from_lan(h, 1, mk_err(h, LAN, 0x35, C, B, mk_udp(h, LAN, 0x25, A, 5000, C, 53))));
+        CHECK(h.out.empty() && h.total().unsupported == t0.unsupported + 1);
+        // A host nobody has heard of yet: asked for on its own VLAN, and the packet waits for the answer.
+        const rte_be32_t E = IP4(192, 168, 20, 99);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5003, E, 53));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              ld32(&arph(h.out[0].m)->arp_data.arp_tip) == E && ld32(&arph(h.out[0].m)->arp_data.arp_sip) == IOT_IP);
+        h.clear();
+        h.sh.neigh.learn(LAN, E, MAC(0x63), h.now, true);
+        h.pump();
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && dst(h.out[0].m) == E && same_mac(edst(h.out[0].m), MAC(0x63)));
+        h.clear();
+        // To the Internet nothing changed: translated, by the uplink.
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 5000, R1, 53)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && src(h.out[0].m) == WAN_IP && h.mappings() == 1);
+        CHECK(h.total().rss_mismatch == 0);
+    }
+    {   // IPv6 between the two networks that have a prefix.
+        Harness h(1, false, 1024, 65535, true, routed);
+        routed_learn(h);
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, C6, 53));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        CHECK(to_lan(h, h.out[0], 1) && src6(h.out[0].m) == A6 && dst6(h.out[0].m) == C6 && iph(h.out[0].m)[V6_HLIM] == 63 &&
+              csum6_ok(h.out[0].m) && same_mac(edst(h.out[0].m), MAC(0x35)));
+        CHECK(h.lan_halves() == 2 && h.sessions6() == 0 && h.total().lan_fwd == 1 && h.total().v6_fwd == 0);
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_udp6(h, LAN, 0x35, C6, 53, A6, 5000)));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && dst6(h.out[0].m) == A6 && same_mac(edst(h.out[0].m), MAC(0x25)));
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_echo6(h, LAN, 0x35, C6, A6, I6_ECHO_REQ, 9)));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && l6h(h.out[0].m)[0] == I6_ECHO_REQ);
+        h.clear();
+        h.in(0, mk_echo6(h, LAN, 0x25, A6, C6, I6_ECHO_REP, 9));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && l6h(h.out[0].m)[0] == I6_ECHO_REP);
+        h.clear();
+        // Hop limit 1: Time Exceeded. An error about a flow that exists is forwarded, another is not.
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5001, C6, 53, 1));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && l6h(h.out[0].m)[0] == I6_TIME_EXCEEDED && src6(h.out[0].m) == LAN6);
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_err6(h, LAN, 0x35, C6, A6, I6_UNREACH, mk_udp6(h, LAN, 0x25, A6, 5000, C6, 53))));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && dst6(h.out[0].m) == A6 && l6h(h.out[0].m)[0] == I6_UNREACH);
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_err6(h, LAN, 0x35, C6, A6, I6_UNREACH, mk_udp6(h, LAN, 0x25, A6, 7000, C6, 53))));
+        CHECK(h.out.empty() && h.total().filtered == 1);
+        // Fragments and other protocols are not carried between the networks.
+        uint8_t fr[16] = {IPPROTO_UDP};
+        h.in(0, mk_ip6(h, LAN, 0x25, A6, C6, IPPROTO_FRAGMENT, fr, sizeof fr));
+        CHECK(h.out.empty() && h.total().frag == 1);
+        h.in(0, mk_ip6(h, LAN, 0x25, A6, C6, 47, fr, sizeof fr));
+        CHECK(h.out.empty() && h.total().unsupported == 1);
+        // The router's own address on the other network: answered by the router.
+        h.in(0, mk_echo6(h, LAN, 0x25, A6, IOT6, I6_ECHO_REQ, 3));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && src6(h.out[0].m) == IOT6 && l6h(h.out[0].m)[0] == I6_ECHO_REP);
+        h.clear();
+        // To the Internet as before, through the IPv6 firewall.
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && h.sessions6() == 1);
+    }
+    {   // Off (the default): the networks do not reach each other, and no table is kept for it.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { routed(c); c.lan_routing = false; });
+        routed_learn(h);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, C, 53));
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, C6, 53));
+        CHECK(h.out.empty() && h.total().not_for_us == 2 && h.lan_halves() == 0);
+    }
+    {   // Four workers and the NIC's steering: each direction of a flow comes
+        // to the worker of its sender, no packet crosses to another worker,
+        // and the two workers tell each other of the flow with notes.
+        Harness h(4, false, 1024, 65535, true, routed);
+        routed_learn(h);
+        unsigned flows = 0, two_workers = 0, used[4] = {};
+        for (unsigned host = 40; host < 60; host++) {
+            const rte_be32_t a = IP4(192, 168, 10, host), c = IP4(192, 168, 20, host + 50);
+            h.sh.neigh.learn(LAN, a, MAC(static_cast<uint8_t>(host)), h.now, true);
+            h.sh.neigh.learn(LAN, c, MAC(static_cast<uint8_t>(host + 50)), h.now, true);
+            for (uint16_t sp = 30000; sp < 30004; sp++) {
+                const unsigned qa = nic_lan(h, 0, mk_udp(h, LAN, static_cast<uint8_t>(host), a, sp, c, 443));
+                CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && src(h.out[0].m) == a && dst(h.out[0].m) == c);
+                h.clear();
+                const unsigned qc = nic_lan(h, 1, mk_udp(h, LAN, static_cast<uint8_t>(host + 50), c, 443, a, sp));
+                CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && src(h.out[0].m) == c && dst(h.out[0].m) == a);
+                h.clear();
+                CHECK(qa == h.sh.steer.inside(a, rte_cpu_to_be_16(sp)) && qc == h.sh.steer.inside(c, RTE_BE16(443)));
+                flows++;
+                two_workers += qa != qc;
+                used[qa]++;
+            }
+            // Echo has no ports: the NIC goes by the addresses, and so does the router.
+            const unsigned qa = nic_lan(h, 0, mk_echo(h, LAN, static_cast<uint8_t>(host), a, c, 8, 1));
+            const unsigned qc = nic_lan(h, 1, mk_echo(h, LAN, static_cast<uint8_t>(host + 50), c, a, 0, 1));
+            CHECK(h.out.size() == 2 && qa == h.sh.steer.inside(a, 0) && qc == h.sh.steer.inside(c, 0));
+            h.clear();
+            flows++;
+            two_workers += qa != qc;
+        }
+        WorkerStats t = h.total();
+        CHECK(t.handoff == 0 && t.rss_mismatch == 0 && t.fw_lan == 0 && t.lan_fwd == 2 * flows);
+        CHECK(h.lan_halves() == 2 * flows && two_workers > flows / 2);
+        // A note when a flow opens and one when its other end first answers, for the flows on two workers.
+        CHECK(t.lan_note == 2 * two_workers);
+        for (unsigned u : used) CHECK(u > 0);
+        // IPv6 the same.
+        for (unsigned host = 0x40; host < 0x50; host++) {
+            In6 a = A6, c = C6;
+            a.b[15] = static_cast<uint8_t>(host);
+            c.b[15] = static_cast<uint8_t>(host + 0x40);
+            h.sh.neigh6.learn(LAN, a, MAC(static_cast<uint8_t>(host)), h.now, true);
+            h.sh.neigh6.learn(LAN, c, MAC(static_cast<uint8_t>(host + 0x40)), h.now, true);
+            nic_lan(h, 0, mk_tcp6(h, LAN, static_cast<uint8_t>(host), a, 50000, c, 22, TCP_SYN));
+            CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && dst6(h.out[0].m) == c);
+            h.clear();
+            nic_lan(h, 1, mk_tcp6(h, LAN, static_cast<uint8_t>(host + 0x40), c, 22, a, 50000, TCP_SYN | TCP_ACK));
+            CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && dst6(h.out[0].m) == a);
+            h.clear();
+        }
+        CHECK(h.total().handoff == 0 && h.total().rss_mismatch == 0 && h.lan_halves() == 2 * flows + 32);
+        // A frame the NIC did not place (a device without RSS): handed to the worker of its sender, which forwards it.
+        const unsigned owner = h.sh.steer.inside(A, RTE_BE16(6000));
+        h.in((owner + 1) % 4, mk_udp(h, LAN, 0x25, A, 6000, C, 53));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1) && h.total().handoff == 1 && h.w[owner]->st.lan_fwd > 0);
+    }
+    {   // How long a flow is remembered, and that the half which only hears of
+        // the flow through notes lives as long as the one that sees its packets.
+        Harness h(4, false, 1024, 65535, true, routed);
+        routed_learn(h);
+        auto advance = [&h](uint64_t ms) { h.advance(ms); routed_learn(h); };  // the hosts keep answering ARP meanwhile
+        // A TCP connection from A to C on two workers.
+        uint16_t sp = 41000;
+        while (h.sh.steer.inside(A, rte_cpu_to_be_16(sp)) == h.sh.steer.inside(C, RTE_BE16(80))) sp++;
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x25, A, sp, C, 80, TCP_SYN, 100));
+        CHECK(h.out.size() == 1 && h.lan_halves() == 2);
+        h.clear();
+        // Never answered: forgotten after the time of a connection that is not established.
+        advance(239000);
+        h.expire_all();
+        CHECK(h.lan_halves() == 2);
+        advance(2000);
+        h.expire_all();
+        CHECK(h.lan_halves() == 0);
+        // Established: both halves stay for hours, whichever side is silent.
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x25, A, sp, C, 80, TCP_SYN, 100));
+        nic_lan(h, 1, mk_tcp(h, LAN, 0x35, C, 80, A, sp, TCP_SYN | TCP_ACK, 500, 101));
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x25, A, sp, C, 80, TCP_ACK, 101, 501));
+        CHECK(h.out.size() == 3 && h.lan_halves() == 2);
+        h.clear();
+        advance(3600000);
+        h.expire_all();
+        CHECK(h.lan_halves() == 2);
+        // Closed by both ends: each half learns of the other end's FIN and both go after the short time.
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x25, A, sp, C, 80, TCP_FIN | TCP_ACK, 101, 501));
+        nic_lan(h, 1, mk_tcp(h, LAN, 0x35, C, 80, A, sp, TCP_FIN | TCP_ACK, 501, 102));
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x25, A, sp, C, 80, TCP_ACK, 102, 502));
+        CHECK(h.out.size() == 3);
+        h.clear();
+        advance(11000);
+        h.expire_all();
+        CHECK(h.lan_halves() == 0);
+        // A reset from one end closes both halves too.
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x25, A, sp, C, 80, TCP_SYN, 100));
+        nic_lan(h, 1, mk_tcp(h, LAN, 0x35, C, 80, A, sp, TCP_RST | TCP_ACK, 0, 101));
+        h.clear();
+        advance(11000);
+        h.expire_all();
+        CHECK(h.lan_halves() == 0);
+        // UDP in one direction only, a packet every 4 s for 3 minutes: the
+        // half of the silent end is kept by the notes, one every 5 s at most.
+        uint16_t up = 42000;
+        while (h.sh.steer.inside(A, rte_cpu_to_be_16(up)) == h.sh.steer.inside(C, RTE_BE16(9000))) up++;
+        const uint64_t notes0 = h.total().lan_note;
+        for (int i = 0; i < 45; i++) {
+            nic_lan(h, 0, mk_udp(h, LAN, 0x25, A, up, C, 9000));
+            CHECK(h.out.size() == 1);
+            h.clear();
+            advance(4000);
+            h.expire_all();
+            CHECK(h.lan_halves() == 2);
+        }
+        const uint64_t notes = h.total().lan_note - notes0;
+        CHECK(notes >= 180 / 8 - 1 && notes <= 180 / 5 + 2);
+        // Silence: gone after the time of a UDP flow nobody answered.
+        advance(31000);
+        h.expire_all();
+        CHECK(h.lan_halves() == 0);
+        CHECK(h.total().handoff == 0 && h.total().rss_mismatch == 0);
+    }
+}
+
+// The `lan` rules: who may open a flow to whom, the answers pass.
+static void test_lan_rules() {
+    auto guarded = [](Config& c) {
+        routed(c);
+        add_rule(c, "lan allow tcp from net iot to 192.168.10.26 port 8883");
+        add_rule(c, "lan deny from net iot to net lan log");
+        add_rule(c, "lan deny from net guest");
+        c.fw_log_rate = 3;
+    };
+    // The next packet of the flow A:sp -> C:dp whose two directions come to two workers.
+    auto split_port = [](Harness& h, rte_be32_t a, rte_be32_t c, uint16_t dp, uint16_t from) {
+        uint16_t sp = from;
+        while (h.sh.steer.inside(a, rte_cpu_to_be_16(sp)) == h.sh.steer.inside(c, rte_cpu_to_be_16(dp))) sp++;
+        return sp;
+    };
+    {   // The answer that is read before the note. C's worker takes the
+        // answer from its port while the note of the flow still waits in its
+        // ring. The answer is kept until the ring has been read; judged at
+        // once it would be a flow that C opens, which these rules refuse.
+        Harness h(4, false, 1024, 65535, true, guarded);
+        routed_learn(h);
+        const uint16_t sp = split_port(h, A, C, 53, 5000);
+        Worker& wa = *h.w[h.sh.steer.inside(A, rte_cpu_to_be_16(sp))];
+        Worker& wc = *h.w[h.sh.steer.inside(C, RTE_BE16(53))];
+        rte_mbuf* q = mk_udp(h, LAN, 0x25, A, sp, C, 53);
+        wa.sync();
+        wa.burst(&q, 1, h.now);
+        wa.lan_retry(h.now);  // judged, opened, and the note written
+        CHECK(wa.st.lan_note == 1 && wa.lan.sessions_in_use() == 1 && wc.lan.sessions_in_use() == 0);
+        rte_mbuf* r = from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, sp));
+        wc.sync();
+        wc.burst(&r, 1, h.now);
+        CHECK(wc.lan.sessions_in_use() == 0 && h.total().fw_lan == 0 && h.total().lan_fwd == 1);
+        wc.lan_retry(h.now);  // reads the ring itself before it judges
+        CHECK(wc.lan.sessions_in_use() == 1 && h.total().fw_lan == 0 && h.total().lan_fwd == 2);
+        h.pump();
+        CHECK(h.out.size() == 2);
+    }
+    {
+        Harness h(4, false, 1024, 65535, true, guarded);
+        routed_learn(h);
+        // From the trusted network to the other: opened, and the answers come back.
+        const uint16_t sp = split_port(h, A, C, 53, 5000);
+        nic_lan(h, 0, mk_udp(h, LAN, 0x25, A, sp, C, 53));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1));
+        h.clear();
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, sp));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && dst(h.out[0].m) == A && h.total().fw_lan == 0);
+        h.clear();
+        // The other way nothing opens: another port, another host, TCP, echo.
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, static_cast<uint16_t>(sp + 1)));
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, B, sp));
+        nic_lan(h, 1, mk_tcp(h, LAN, 0x35, C, 40000, A, 22, TCP_SYN));
+        nic_lan(h, 1, mk_echo(h, LAN, 0x35, C, A, 8, 3));
+        nic_lan(h, 1, mk_echo(h, LAN, 0x35, C, A, 0, 3));  // an answer to a question nobody asked
+        CHECK(h.out.empty() && h.total().fw_lan == 5);
+        // Each refusal of the rule with "log" is reported, up to fw-log-rate a second and worker.
+        unsigned lines = 0;
+        FwLogRec r;
+        for (auto& w : h.w)
+            while (w->fwlog.take(r)) {
+                lines++;
+                CHECK(r.dir == FW_LAN && !r.allow && !r.v6 && r.rule == 2 && ld32(r.src.b) == C);
+                CHECK(ld32(r.dst.b) == A || ld32(r.dst.b) == B);
+                if (r.proto == P_TCP) CHECK(r.sport == 40000 && r.dport == 22);
+            }
+        CHECK(lines + h.total().fw_log_lost == 5 && lines >= 3);
+        // The exception above the refusal: that one port of that one host.
+        nic_lan(h, 1, mk_tcp(h, LAN, 0x35, C, 40001, B, 8883, TCP_SYN));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && dst(h.out[0].m) == B);
+        h.clear();
+        nic_lan(h, 0, mk_tcp(h, LAN, 0x26, B, 8883, C, 40001, TCP_SYN | TCP_ACK));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1));
+        h.clear();
+        // A ping from the trusted side, answered; an error about the first flow passes too.
+        nic_lan(h, 0, mk_echo(h, LAN, 0x25, A, C, 8, 4));
+        nic_lan(h, 1, mk_echo(h, LAN, 0x35, C, A, 0, 4));
+        nic_lan(h, 1, mk_err(h, LAN, 0x35, C, A, mk_udp(h, LAN, 0x25, A, sp, C, 53)));
+        CHECK(h.out.size() == 3 && h.total().fw_lan == 5);
+        h.clear();
+        // The guests open nothing to anybody, and are reached by everybody.
+        nic_lan(h, 2, mk_udp(h, LAN, 0x44, D, 7000, A, 53));
+        nic_lan(h, 2, mk_udp(h, LAN, 0x44, D, 7000, C, 53));
+        CHECK(h.out.empty() && h.total().fw_lan == 7);
+        const uint16_t gp = split_port(h, C, D, 80, 7100);
+        nic_lan(h, 1, mk_tcp(h, LAN, 0x35, C, gp, D, 80, TCP_SYN));
+        nic_lan(h, 2, mk_tcp(h, LAN, 0x44, D, 80, C, gp, TCP_SYN | TCP_ACK));
+        CHECK(h.out.size() == 2 && to_lan(h, h.out[0], 2) && to_lan(h, h.out[1], 1) && h.total().fw_lan == 7);
+        h.clear();
+        // IPv6 under the same rules (they name networks, not addresses).
+        nic_lan(h, 1, mk_udp6(h, LAN, 0x35, C6, 53, A6, 5000));
+        CHECK(h.out.empty() && h.total().fw_lan == 8);
+        nic_lan(h, 0, mk_udp6(h, LAN, 0x25, A6, 5000, C6, 53));
+        nic_lan(h, 1, mk_udp6(h, LAN, 0x35, C6, 53, A6, 5000));
+        CHECK(h.out.size() == 2 && to_lan(h, h.out[0], 1) && to_lan(h, h.out[1], 0) && h.total().fw_lan == 8);
+        h.clear();
+        nic_lan(h, 1, mk_echo6(h, LAN, 0x35, C6, A6, I6_ECHO_REQ, 1));
+        CHECK(h.out.empty() && h.total().fw_lan == 9);
+        // (The one ICMP error may have been handed to the worker that knows its flow.)
+        CHECK(h.total().handoff <= 1 && h.total().rss_mismatch == 0);
+        // The rules of the LAN say nothing about the way out: C reaches the Internet.
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && src(h.out[0].m) == WAN_IP);
+    }
+    {   // The answer that comes before the note: the note is in the ring of
+        // the worker, the answer in the burst of the port, which is read
+        // first. The answer waits for the ring and is not taken for a new flow.
+        Harness h(4, false, 1024, 65535, true, guarded);
+        routed_learn(h);
+        const uint16_t sp = split_port(h, A, C, 53, 5000);
+        const unsigned qa = h.sh.steer.inside(A, rte_cpu_to_be_16(sp)), qc = h.sh.steer.inside(C, RTE_BE16(53));
+        rte_mbuf* ask = mk_udp(h, LAN, 0x25, A, sp, C, 53);
+        rte_mbuf* answer = from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, sp));
+        Worker& wa = *h.w[qa];
+        Worker& wc = *h.w[qc];
+        // A round of the sender's worker: the port, the rings, what waited, and everything out.
+        wa.burst(&ask, 1, h.now);
+        CHECK(h.out.empty());  // nothing is known of the flow: not judged before the rings are read
+        wa.drain_handoff(h.now);
+        wa.lan_retry(h.now);
+        wa.flush();
+        CHECK(h.out.size() == 1 && wa.st.lan_note == 1 && wc.lan.sessions_in_use() == 0);
+        // A round of the other worker, the answer first.
+        wc.burst(&answer, 1, h.now);
+        CHECK(h.out.size() == 1 && wc.st.fw_lan == 0);
+        wc.drain_handoff(h.now);
+        wc.lan_retry(h.now);
+        wc.flush();
+        CHECK(h.out.size() == 2 && to_lan(h, h.out[1], 0) && dst(h.out[1].m) == A && wc.st.fw_lan == 0);
+        CHECK(wc.lan.sessions_in_use() == 1 && wa.lan.sessions_in_use() == 1);
+        h.clear();
+        // More new flows in one round than a worker keeps waiting: the rest is judged at once, none is lost.
+        std::vector<rte_mbuf*> many;
+        for (uint16_t p = 0; p < 2 * LAN_HOLD; p++) many.push_back(mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(20000 + p), C, 99));
+        h.in_burst(0, many);
+        CHECK(h.out.size() == 2 * LAN_HOLD);
+    }
+    {   // Fragments between the networks: the first one names the flow, the others follow it, nothing is changed.
+        Harness h(4, false, 1024, 65535, true, guarded);
+        routed_learn(h);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id;
+        std::vector<uint8_t> d = datagram(A, 5000, C, 6000, 4000, 0x1234);
+        for (rte_mbuf* m : cut(h, LAN, 0x25, d)) nic_lan(h, 0, m);
+        CHECK(h.out.size() == 3);
+        for (Out& o : h.out) CHECK(to_lan(h, o, 1) && same_mac(edst(o.m), MAC(0x35)) && iph(o.m)[IPH_TTL] == 63);
+        std::vector<uint8_t> r = reassemble(h, LANP, 0x1234);
+        CHECK(same_data(d, r) && dsrc(r) == A && ddst(r) == C && dsport(r) == 5000 && datagram_ok(r));
+        CHECK(h.total().frag_fwd == 3 && h.total().lan_fwd == 3 && h.total().rss_mismatch == 0);
+        h.clear();
+        // The first fragment last: the others wait for it.
+        d = datagram(A, 5001, C, 6000, 4000, 0x1235);
+        std::vector<rte_mbuf*> f = cut(h, LAN, 0x25, d);
+        nic_lan(h, 0, f[2]);
+        nic_lan(h, 0, f[1]);
+        CHECK(h.out.empty() && h.total().frag_wait == 2);
+        nic_lan(h, 0, f[0]);
+        CHECK(h.out.size() == 3);
+        for (Out& o : h.out) CHECK(to_lan(h, o, 1));
+        r = reassemble(h, LANP, 0x1235);
+        CHECK(same_data(d, r) && datagram_ok(r));
+        h.clear();
+        // A datagram the rules refuse: its first fragment is dropped by the rule, the others because of it.
+        d = datagram(C, 5000, A, 6000, 4000, 0x1236);
+        for (rte_mbuf* m : cut(h, LAN, 0x35, d)) nic_lan(h, 1, m);
+        CHECK(h.out.empty() && h.total().fw_lan == 1 && h.total().frag == 2);
+        // The answer to the first datagram, in fragments as well.
+        d = datagram(C, 6000, A, 5000, 3000, 0x1237);
+        for (rte_mbuf* m : cut(h, LAN, 0x35, d)) nic_lan(h, 1, m);
+        CHECK(h.out.size() == 3);
+        for (Out& o : h.out) CHECK(to_lan(h, o, 0));
+        CHECK(same_data(d, reassemble(h, LANP, 0x1237)) && h.total().rss_mismatch == 0);
+    }
+}
+
+// ---- rules and forwards changed while the router runs ----------------------------
+
+static bool ends_ok(const std::string& reply) { return reply.size() >= 3 && reply.compare(reply.size() - 3, 3, "ok\n") == 0; }
+static bool is_error(const std::string& reply) { return reply.compare(0, 7, "error: ") == 0; }
+
+static void test_control_rules() {
+    {   // Rules come and go; the sessions they now refuse end, the others stay.
+        Harness h(4, true);
+        CHECK(h.ctl("fw list") == "ok\n" && ends_ok(h.ctl("help")) && h.ctl("stats") == "the statistics\nok\n");
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R2, 53));
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x26, B, 5000, R1, 53));
+        CHECK(h.out.size() == 3 && h.sessions() == 3);
+        if (h.out.size() != 3) return;
+        const uint16_t pub = sport(h.out[0].m);
+        h.clear();
+        // Endpoint-independent filtering: another remote opens a session from outside on A's port.
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, IP4(9, 9, 9, 9), 4000, WAN_IP, pub));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == A && h.sessions() == 4);
+        h.clear();
+
+        CHECK(h.ctl("fw add out deny udp from 192.168.10.25 to 8.8.8.8") == "ok\n");
+        CHECK(h.ctl("fw list") == "1  out deny udp from 192.168.10.25 to 8.8.8.8\nok\n");
+        CHECK(h.sessions() == 4);  // looked at in the rounds that follow, not in the change itself
+        h.review();
+        CHECK(h.sessions() == 3 && h.cut() == 1);
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.empty() && h.total().fw_out == 1);
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R2, 53));
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x26, B, 5000, R1, 53));
+        CHECK(h.out.size() == 2);
+        h.clear();
+        // A rule for what comes in ends the session that was opened from outside, and only that one.
+        CHECK(h.ctl("fw insert 1 in deny from 9.9.9.0/24 log") == "ok\n");
+        CHECK(h.ctl("fw list") == "1  in deny from 9.9.9.0/24 log\n2  out deny udp from 192.168.10.25 to 8.8.8.8\nok\n");
+        h.review();
+        CHECK(h.sessions() == 2 && h.cut() == 2);
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, IP4(9, 9, 9, 9), 4000, WAN_IP, pub));
+        CHECK(h.out.empty() && h.total().fw_in == 1);
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R2, 53, WAN_IP, pub));
+        CHECK(h.out.size() == 1);
+        h.clear();
+        // Taken away again: the flow opens as before. A review then finds nothing to end.
+        CHECK(h.ctl("fw del 2") == "ok\n" && h.ctl("fw list") == "1  in deny from 9.9.9.0/24 log\nok\n");
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && sport(h.out[0].m) == pub && h.sessions() == 3);
+        h.clear();
+        h.review();
+        CHECK(h.sessions() == 3 && h.cut() == 2);
+        CHECK(h.ctl("fw flush") == "ok\n" && h.ctl("fw list") == "ok\n");
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, IP4(9, 9, 9, 9), 4000, WAN_IP, pub));
+        CHECK(h.out.size() == 1);
+        h.clear();
+        // What is refused changes nothing.
+        const uint32_t gen = h.sh.rules_gen;
+        CHECK(is_error(h.ctl("fw add out refuse")) && is_error(h.ctl("fw del 1")) && is_error(h.ctl("fw insert 3 out deny")));
+        CHECK(is_error(h.ctl("fw insert x out deny")) && is_error(h.ctl("fw")) && is_error(h.ctl("")) && is_error(h.ctl("reboot")));
+        CHECK(is_error(h.ctl("fw add out deny from net nowhere")) && is_error(h.ctl("fw add")) && is_error(h.ctl("fw list all")));
+        CHECK(h.sh.rules_gen == gen && h.sh.cfg.fw.empty());
+        CHECK(h.total().handoff == 0 && h.total().rss_mismatch == 0);
+    }
+    {   // IPv6: a flow from the LAN ends when a rule refuses it; one from outside ends when the rule that let it in goes.
+        Harness h(4);
+        CHECK(h.ctl("fw add in allow tcp to fd00:10::26 port 22") == "ok\n");
+        nic_rx6(h, LAN, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53));
+        nic_rx6(h, LAN, mk_udp6(h, LAN, 0x25, A6, 5000, R6b, 53));
+        nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, R6a, 40000, B6, 22, TCP_SYN));
+        CHECK(h.out.size() == 3 && h.sessions6() == 3);
+        h.clear();
+        CHECK(h.ctl("fw add out deny to 2606:4700:4700::1111") == "ok\n");
+        h.review();
+        CHECK(h.sessions6() == 2 && h.cut() == 1);
+        nic_rx6(h, LAN, mk_udp6(h, LAN, 0x25, A6, 5000, R6b, 53));
+        CHECK(h.out.empty() && h.total().fw_out == 1);
+        CHECK(h.ctl("fw del 1") == "ok\n");
+        h.review();
+        CHECK(h.sessions6() == 1 && h.cut() == 2);
+        nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, R6a, 40000, B6, 22, TCP_ACK, 1, 1));
+        CHECK(h.out.empty());
+        nic_rx6(h, LAN, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53));
+        CHECK(h.out.size() == 1 && h.total().rss_mismatch == 0);
+    }
+    {   // Between LAN networks: both halves of a flow end with the permission to open it; a rule about the other direction leaves it alone.
+        Harness h(4, false, 1024, 65535, true, routed);
+        routed_learn(h);
+        for (uint16_t sp = 5000; sp < 5008; sp++) {
+            nic_lan(h, 0, mk_udp(h, LAN, 0x25, A, sp, C, 53));
+            nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, sp));
+        }
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 6000, A, 6000));
+        CHECK(h.out.size() == 17 && h.lan_halves() == 18);  // nine flows, two halves each
+        h.clear();
+        CHECK(h.ctl("fw add lan deny from net iot to net lan") == "ok\n");
+        h.review();
+        CHECK(h.lan_halves() == 16 && h.cut() == 2);  // what C had opened, in both its halves
+        for (uint16_t sp = 5000; sp < 5008; sp++) nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, sp));
+        CHECK(h.out.size() == 8 && h.total().fw_lan == 0);
+        h.clear();
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 6000, A, 6000));
+        CHECK(h.out.empty() && h.total().fw_lan == 1);
+        nic_lan(h, 0, mk_udp(h, LAN, 0x25, A, 6000, C, 6000));  // the same flow, opened from the side that may
+        nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 6000, A, 6000));
+        CHECK(h.out.size() == 2 && h.lan_halves() == 18);
+        h.clear();
+        CHECK(h.ctl("fw insert 1 lan deny udp from net lan to 192.168.20.25 port 53") == "ok\n");
+        h.review();
+        CHECK(h.lan_halves() == 2 && h.cut() == 2 + 16);
+        // A note that is late, written for a flow the rules have ended, does not bring its other half back.
+        for (uint16_t sp = 5000; sp < 5008; sp++) nic_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, sp));
+        CHECK(h.out.empty() && h.lan_halves() == 2);
+        // ... and neither does a note that is late: written for a flow, read
+        // after the rules have ended that flow. Here the note waits in the
+        // ring of the other worker while the rules change and the sessions are
+        // looked at again.
+        {
+            Harness g(4, false, 1024, 65535, true, routed);
+            routed_learn(g);
+            uint16_t sp = 5000;
+            while (g.sh.steer.inside(A, rte_cpu_to_be_16(sp)) == g.sh.steer.inside(C, RTE_BE16(53))) sp++;
+            nic_lan(g, 0, mk_udp(g, LAN, 0x25, A, sp, C, 53));
+            nic_lan(g, 1, mk_udp(g, LAN, 0x35, C, 53, A, sp));
+            CHECK(g.out.size() == 2 && g.lan_halves() == 2);
+            g.clear();
+            g.advance(6000);  // the next packet is one the other half is told about
+            routed_learn(g);
+            Worker& wa = *g.w[g.sh.steer.inside(A, rte_cpu_to_be_16(sp))];
+            Worker& wc = *g.w[g.sh.steer.inside(C, RTE_BE16(53))];
+            const uint64_t notes = wa.st.lan_note;
+            rte_mbuf* m = mk_udp(g, LAN, 0x25, A, sp, C, 53);
+            wa.burst(&m, 1, g.now);
+            CHECK(wa.st.lan_note == notes + 1);
+            RuleSet next{g.sh.cfg.fw, g.sh.cfg.snat};
+            std::string e;
+            const FwNames names = g.sh.cfg.names();
+            must(next.fw.add("lan deny udp from net lan to 192.168.20.25 port 53", e, &names), e);
+            g.sh.rules_new.store(&next);
+            g.sh.ctl_ask.store(true);
+            g.w[0]->sync();
+            g.w[0]->tick(g.now);
+            g.review();
+            CHECK(g.lan_halves() == 0 && wc.lan.sessions_in_use() == 0);
+            g.pump();  // now the note is read
+            CHECK(g.lan_halves() == 0 && wc.lan.sessions_in_use() == 0);
+        }
+        // TCP says who opens, so a connection the rules have ended is not
+        // back with the next packet of the end that may still open: a packet
+        // from the middle of a connection nothing is known of passes only
+        // where either end may open towards the other.
+        {
+            Harness g(4, false, 1024, 65535, true, routed);
+            routed_learn(g);
+            uint16_t sp = 41000;
+            while (g.sh.steer.inside(A, rte_cpu_to_be_16(sp)) == g.sh.steer.inside(C, RTE_BE16(443))) sp++;
+            // No rule: a connection from before a restart goes on, whichever
+            // end sends first. That end counts as the one that opened it.
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, 8443, A, sp, TCP_ACK));
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, sp, C, 8443, TCP_ACK));
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, sp, C, 443, TCP_ACK));
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, 443, A, sp, TCP_ACK));
+            CHECK(g.out.size() == 4 && g.lan_halves() == 4 && g.total().fw_lan == 0);
+            g.clear();
+            // A may no longer open towards C; C may still open towards A.
+            CHECK(g.ctl("fw add lan deny tcp from net lan to net iot") == "ok\n");
+            g.review();
+            CHECK(g.lan_halves() == 2 && g.cut() == 2);  // the one C's packet began stays: C may open towards A
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, 443, A, sp, TCP_ACK));  // the server goes on sending
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, sp, C, 443, TCP_ACK));
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, 443, A, sp, TCP_SYN | TCP_ACK));  // an answer to nothing
+            CHECK(g.out.empty() && g.lan_halves() == 2 && g.total().fw_lan == 3);
+            // What C opens itself is a connection like any other, and may be reset and opened again.
+            uint16_t cp = 40000;
+            while (g.sh.steer.inside(C, rte_cpu_to_be_16(cp)) == g.sh.steer.inside(A, RTE_BE16(22))) cp++;
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, cp, A, 22, TCP_SYN));
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, 22, C, cp, TCP_SYN | TCP_ACK));
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, cp, A, 22, TCP_ACK));
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, 22, C, cp, TCP_ACK));
+            CHECK(g.out.size() == 4 && g.lan_halves() == 4 && g.total().fw_lan == 3);
+            g.clear();
+            // UDP has no such word: after the same kind of change a packet of
+            // the end that may open is the first packet of a flow of its own.
+            CHECK(g.ctl("fw flush") == "ok\n");
+            nic_lan(g, 0, mk_udp(g, LAN, 0x25, A, 7000, C, 7000));
+            nic_lan(g, 1, mk_udp(g, LAN, 0x35, C, 7000, A, 7000));
+            CHECK(g.out.size() == 2);
+            g.clear();
+            CHECK(g.ctl("fw add lan deny udp from net lan to net iot") == "ok\n");
+            g.review();
+            nic_lan(g, 0, mk_udp(g, LAN, 0x25, A, 7000, C, 7000));
+            CHECK(g.out.empty());
+            nic_lan(g, 1, mk_udp(g, LAN, 0x35, C, 7000, A, 7000));
+            nic_lan(g, 0, mk_udp(g, LAN, 0x25, A, 7000, C, 7000));
+            CHECK(g.out.size() == 2);
+        }
+        // The note of such a packet that is late. A's connection to C is
+        // ended by a rule while A's worker has not yet read what C's worker
+        // wrote about a packet of the middle of it. C may still open towards
+        // A, but this note opens nothing: it makes no half for A's packets.
+        {
+            Harness g(4, false, 1024, 65535, true, routed);
+            routed_learn(g);
+            uint16_t sp = 41000;
+            while (g.sh.steer.inside(A, rte_cpu_to_be_16(sp)) == g.sh.steer.inside(C, RTE_BE16(443))) sp++;
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, sp, C, 443, TCP_SYN));
+            nic_lan(g, 1, mk_tcp(g, LAN, 0x35, C, 443, A, sp, TCP_SYN | TCP_ACK));
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, sp, C, 443, TCP_ACK));
+            CHECK(g.out.size() == 3 && g.lan_halves() == 2);
+            g.clear();
+            g.advance(6000);
+            routed_learn(g);
+            Worker& wa = *g.w[g.sh.steer.inside(A, rte_cpu_to_be_16(sp))];
+            Worker& wc = *g.w[g.sh.steer.inside(C, RTE_BE16(443))];
+            const uint64_t notes = wc.st.lan_note;
+            rte_mbuf* m = from_lan(g, 1, mk_tcp(g, LAN, 0x35, C, 443, A, sp, TCP_ACK));
+            wc.burst(&m, 1, g.now);
+            CHECK(wc.st.lan_note == notes + 1);
+            RuleSet next{g.sh.cfg.fw, g.sh.cfg.snat};
+            std::string e;
+            const FwNames names = g.sh.cfg.names();
+            must(next.fw.add("lan deny tcp from net lan to net iot", e, &names), e);
+            g.sh.rules_new.store(&next);
+            g.sh.ctl_ask.store(true);
+            g.w[0]->sync();
+            g.w[0]->tick(g.now);
+            g.review();
+            CHECK(g.lan_halves() == 0 && wa.lan.sessions_in_use() == 0);
+            g.pump();  // now the note is read
+            CHECK(g.lan_halves() == 0 && wa.lan.sessions_in_use() == 0);
+            g.clear();
+            nic_lan(g, 0, mk_tcp(g, LAN, 0x25, A, sp, C, 443, TCP_ACK));
+            CHECK(g.out.empty() && g.total().fw_lan == 1);
+        }
+        // A lan rule on a router that does not route between its networks is taken, with a word about it.
+        Harness plain(1);
+        const std::string reply = plain.ctl("fw add lan deny");
+        CHECK(ends_ok(reply) && reply.find("lan-routing is off") != std::string::npos);
+    }
+    {   // Hours: a rule that begins to apply ends the flows it refuses, as a new rule would.
+        Harness h(1);
+        auto at = [&h](unsigned day, unsigned hour, unsigned minute) {  // the clock of the main lcore
+            h.sh.tow.store(day * 1440 + hour * 60 + minute);
+        };
+        at(0, 7, 59);
+        CHECK(h.ctl("fw add out deny udp to 8.8.8.8 time mon-fri 08:00-17:00") == "ok\n");
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R2, 53));
+        CHECK(h.out.size() == 2 && h.sessions() == 2);
+        h.clear();
+        const uint64_t before = h.sh.cfg.fw.time_state(h.sh.tow.load());
+        at(0, 8, 0);
+        CHECK(h.sh.cfg.fw.time_state(h.sh.tow.load()) != before);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));  // the flow exists: the rules are not asked
+        CHECK(h.out.size() == 1);
+        h.clear();
+        h.sh.review_ask.store(true);                     // what the main lcore does when the state of the hours moves
+        h.sh.ctl_ask.store(true);
+        h.step();
+        h.clear();
+        h.review();
+        CHECK(h.sessions() == 1 && h.cut() == 1);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.empty() && h.total().fw_out == 1);
+        at(0, 17, 0);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1);
+        h.clear();
+        at(5, 9, 0);  // a Saturday
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5001, R1, 53));
+        CHECK(h.out.size() == 1 && h.total().fw_out == 1);
+    }
+    {   // A limit and "log" on the packet path: pings to the router, a few a second.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { c.fw_log_rate = 100; });
+        CHECK(h.ctl("fw add in allow icmp limit 2/s burst 2") == "ok\n" && h.ctl("fw add in deny icmp log") == "ok\n");
+        for (int i = 0; i < 6; i++) h.in(0, mk_echo(h, WAN, 0x99, R1, WAN_IP, 8, 1));
+        CHECK(h.out.size() == 2 && h.total().fw_in == 4);
+        h.clear();
+        h.advance(1000);
+        for (int i = 0; i < 6; i++) h.in(0, mk_echo(h, WAN, 0x99, R1, WAN_IP, 8, 1));
+        CHECK(h.out.size() == 2 && h.total().fw_in == 8);
+        h.clear();
+        unsigned lines = 0;
+        FwLogRec r;
+        while (h.w[0]->fwlog.take(r)) {
+            lines++;
+            CHECK(r.dir == FW_IN && r.proto == P_ICMP && !r.allow && r.rule == 2 && ld32(r.src.b) == R1 && ld32(r.dst.b) == WAN_IP);
+        }
+        CHECK(lines == 8 && h.total().fw_log_lost == 0);
+        // New rules: the limits count from nothing.
+        CHECK(h.ctl("fw add out deny tcp to any port 25") == "ok\n");
+        for (int i = 0; i < 6; i++) h.in(0, mk_echo(h, WAN, 0x99, R1, WAN_IP, 8, 1));
+        CHECK(h.out.size() == 2);
+    }
+    {   // By network: what one LAN network may not do, another may. Out, and in to a forward.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            routed(c);
+            c.lan_routing = false;
+            add_fwd(c, "udp:7000:192.168.20.25:7000");
+            add_fwd(c, "udp:7001:192.168.10.25:7001");
+            add_rule(c, "out deny udp from net iot to any port 53");
+            add_rule(c, "in deny udp to net iot via wan");
+        });
+        routed_learn(h);
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 5000, R1, 53)));
+        CHECK(h.out.empty() && h.total().fw_out == 1);
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 5000, R1, 123)));
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 2 && h.total().fw_out == 1);
+        h.clear();
+        h.in(0, mk_udp(h, WAN, 0x99, R1, 9, WAN_IP, 7000));
+        CHECK(h.out.empty() && h.total().fw_in == 1);
+        h.in(0, mk_udp(h, WAN, 0x99, R1, 9, WAN_IP, 7001));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == A);
+        h.clear();
+        // IPv6: the same rule holds for the prefix of that network.
+        h.in(0, from_lan(h, 1, mk_udp6(h, LAN, 0x35, C6, 5000, R6a, 53)));
+        CHECK(h.out.empty() && h.total().fw_out == 2);
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53));
+        CHECK(h.out.size() == 1);
+    }
+    {   // By uplink: the hosts that leave by one uplink are refused what the others may.
+        Harness h(1, false, 1024, 65535, true, dual);
+        const rte_be32_t on_fibre = host_on(h, 0), on_lte = host_on(h, 1);
+        CHECK(h.ctl("fw add out deny udp to any port 53 via lte") == "ok\n");
+        CHECK(is_error(h.ctl("fw add out deny via cable")));
+        h.in(0, mk_udp(h, LAN, last(on_fibre), on_fibre, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 0));
+        h.clear();
+        h.in(0, mk_udp(h, LAN, last(on_lte), on_lte, 5000, R1, 53));
+        CHECK(h.out.empty() && h.total().fw_out == 1);
+        h.in(0, mk_udp(h, LAN, last(on_lte), on_lte, 5000, R1, 123));
+        CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1));
+    }
+}
+
+static void test_control_forwards() {
+    {
+        Harness h(4);
+        // A forward added while the router runs works as one of the configuration.
+        CHECK(h.ctl("forward list") == "ok\n" && h.ctl("dmz show") == "dmz off\nok\n");
+        nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 40000, WAN_IP, 8080, TCP_SYN));
+        CHECK(h.out.empty() && h.total().no_mapping == 1);
+        CHECK(h.ctl("forward add tcp:8080:192.168.10.26:80") == "ok\n");
+        CHECK(h.ctl("forward list") == "tcp:8080:192.168.10.26:80\nok\n");
+        nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 40000, WAN_IP, 8080, TCP_SYN));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && dst(h.out[0].m) == B && dport(h.out[0].m) == 80 && csums_ok(h.out[0].m));
+        h.clear();
+        nic_rx(h, LAN, mk_tcp(h, LAN, 0x26, B, 80, R1, 40000, TCP_SYN | TCP_ACK));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && src(h.out[0].m) == WAN_IP && sport(h.out[0].m) == 8080);
+        h.clear();
+        CHECK(h.total().fwd == 2 && h.sessions() == 0);
+        // A range for both protocols, then one of the two taken away.
+        CHECK(h.ctl("forward add both:9000-9009:192.168.10.25:7000") == "ok\n");
+        CHECK(h.ctl("forward list") == "tcp:8080:192.168.10.26:80\ntcp:9000-9009:192.168.10.25:7000\nudp:9000-9009:192.168.10.25:7000\nok\n");
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, 9004));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 7004);
+        h.clear();
+        CHECK(h.ctl("forward del udp:9000-9009") == "ok\n");
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, 9004));
+        CHECK(h.out.empty());
+        nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 40000, WAN_IP, 9004, TCP_SYN));
+        CHECK(h.out.size() == 1 && dport(h.out[0].m) == 7004);
+        h.clear();
+        // What cannot be: nothing changes, and the reason is said.
+        const uint32_t gen = h.sh.rules_gen;
+        CHECK(is_error(h.ctl("forward add tcp:8080:192.168.10.25:81")));       // that public port is taken
+        CHECK(is_error(h.ctl("forward add tcp:8081:192.168.10.26:80")));       // that inside endpoint is published already
+        CHECK(is_error(h.ctl("forward add tcp:8082:10.9.9.9:80")));            // not a host of the LAN
+        CHECK(is_error(h.ctl("forward add tcp:8082:192.168.10.1:80")));        // the router itself
+        CHECK(is_error(h.ctl("forward add tcp:8082:192.168.10.26:80@cable")));
+        CHECK(is_error(h.ctl("forward add sctp:1:192.168.10.26")) && is_error(h.ctl("forward add")));
+        CHECK(is_error(h.ctl("forward del tcp:8081")) && is_error(h.ctl("forward del udp:9000-9009")));
+        CHECK(is_error(h.ctl("forward del tcp:9000")) && is_error(h.ctl("forward del both:8080")) && is_error(h.ctl("forward del 8080")));
+        CHECK(is_error(h.ctl("dmz 10.9.9.9")) && is_error(h.ctl("dmz 192.168.10.26@cable")) && is_error(h.ctl("dmz")));
+        CHECK(h.sh.rules_gen == gen && h.sh.cfg.snat.fwd.size() == 2);
+        // The DMZ host.
+        CHECK(h.ctl("dmz 192.168.10.26") == "ok\n" && h.ctl("dmz show") == "dmz 192.168.10.26\nok\n");
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, 12345));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == B && dport(h.out[0].m) == 12345 && h.total().dmz == 1);
+        h.clear();
+        CHECK(h.ctl("dmz off") == "ok\n" && h.ctl("dmz show") == "dmz off\nok\n");
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, 12345));
+        CHECK(h.out.empty());
+        CHECK(h.total().handoff == 0 && h.total().rss_mismatch == 0);
+    }
+    {   // The public port of a new forward leaves the pool of the worker that
+        // has it. A mapping that holds it ends there, with its sessions: the
+        // port is the forward's from now on. Taken away, the port comes back.
+        Harness h(4);
+        auto free_udp = [&h] { size_t n = 0; for (auto& w : h.w) n += w->nat.free_ports(P_UDP); return n; };
+        auto pool_udp = [&h] { size_t n = 0; for (auto& w : h.w) n += w->nat.pool_ports(P_UDP); return n; };
+        const size_t pool0 = pool_udp(), free0 = free_udp();
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5001, R1, 53));
+        CHECK(h.out.size() == 2);
+        if (h.out.size() != 2) return;
+        const uint16_t p0 = sport(h.out[0].m), p1 = sport(h.out[1].m);
+        h.clear();
+        CHECK(h.mappings() == 2 && h.sessions() == 2 && free_udp() == free0 - 2 && pool_udp() == pool0);
+        CHECK(h.ctl("forward add udp:" + std::to_string(p0) + ":192.168.10.26:9") == "ok\n");
+        CHECK(h.mappings() == 1 && h.sessions() == 1 && pool_udp() == pool0 - 1 && free_udp() == free0 - 2);
+        // The other mapping of the same host is untouched; the endpoint that lost its port gets another.
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, p1));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 5001);
+        h.clear();
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, p0));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == B && dport(h.out[0].m) == 9);
+        h.clear();
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && sport(h.out[0].m) != p0 && sport(h.out[0].m) != p1 && h.mappings() == 2);
+        h.clear();
+        // No dynamic mapping is ever given the forward's port, however many are made.
+        for (uint16_t sp = 6000; sp < 6400; sp++) {
+            nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, sp, R1, 53));
+            CHECK(h.out.size() == 1 && sport(h.out[0].m) != p0);
+            h.clear();
+        }
+        CHECK(h.ctl("forward del udp:" + std::to_string(p0)) == "ok\n");
+        CHECK(pool_udp() == pool0 && free_udp() == pool0 - h.mappings());
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, p0));
+        CHECK(h.out.empty());
+        // A port of a range that no mapping held: only the pool changes.
+        const size_t maps = h.mappings();
+        CHECK(h.ctl("forward add udp:1024-1033:192.168.10.26:2000") == "ok\n");
+        CHECK(pool_udp() + (maps - h.mappings()) >= pool0 - 10 && pool_udp() <= pool0 - 10 + 10 && pool_udp() < pool0);
+        CHECK(free_udp() == pool_udp() - h.mappings());
+        CHECK(h.ctl("forward del udp:1024-1033") == "ok\n" && pool_udp() == pool0 && free_udp() == pool0 - h.mappings());
+        CHECK(h.total().handoff == 0 && h.total().rss_mismatch == 0);
+    }
+    {   // Several uplinks: a forward and the DMZ host on the uplink that is named.
+        Harness h(1, false, 1024, 65535, true, dual);
+        CHECK(h.ctl("forward add tcp:8080:192.168.10.26:80@lte") == "ok\n" && h.ctl("dmz 192.168.10.25@fibre") == "ok\n");
+        CHECK(h.ctl("forward list") == "tcp:8080:192.168.10.26:80@lte\nok\n" && h.ctl("dmz show") == "dmz 192.168.10.25@fibre\nok\n");
+        h.in(0, by(h, 1, mk_tcp(h, WAN, 0x98, R1, 40000, WAN2_IP, 8080, TCP_SYN)));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == B && dport(h.out[0].m) == 80);
+        h.clear();
+        h.in(0, by(h, 0, mk_tcp(h, WAN, 0x99, R1, 40000, WAN_IP, 8080, TCP_SYN)));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 8080);  // on the other uplink the port is the DMZ host's
+        h.clear();
+        CHECK(is_error(h.ctl("forward del tcp:8080")) && h.ctl("forward del tcp:8080@lte") == "ok\n");
+    }
+}
+
+// The socket itself: who may open it, a command and its answer, what is left behind.
+static void test_control_socket() {
+    Harness h(1);
+    char dir[] = "/tmp/nr-ctl-XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false); return; }
+    const std::string path = std::string(dir) + "/control";
+    ControlHooks hooks;
+    hooks.apply = [&h](RuleSet& next) { return h.take(next); };
+    hooks.stats = [] { return std::string("numbers\n"); };
+    Control c;
+    std::string err;
+    CHECK(c.open(path, err));
+    struct stat st{};
+    CHECK(stat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
+    // One client at a time, each with one command; the router's loop serves them when it comes round.
+    auto ask = [&](const std::string& line) {
+        std::string reply, e;
+        bool sent = false;
+        std::thread client([&] { sent = control_request(path, line, reply, e); });
+        for (int i = 0; i < 100 && reply.empty(); i++) c.serve(h.sh, hooks, 20);
+        client.join();
+        return sent ? reply : "no answer: " + e;
+    };
+    CHECK(ask("fw add out deny tcp to any port 25 log") == "ok\n");
+    CHECK(ask("fw list") == "1  out deny tcp to any port 25 log\nok\n");
+    CHECK(ask("stats") == "numbers\nok\n" && is_error(ask("nonsense")));
+    h.in(0, mk_tcp(h, LAN, 0x25, A, 5000, R1, 25, TCP_SYN));
+    CHECK(h.out.empty() && h.total().fw_out == 1);
+    // A second router on the same path is refused while the first one answers...
+    Control second;
+    CHECK(!second.open(path, err) && !err.empty());
+    // ... and takes the place of a socket nobody listens on any more.
+    c.close();
+    CHECK(stat(path.c_str(), &st) != 0);
+    {
+        sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        std::memcpy(sa.sun_path, path.c_str(), path.size());
+        const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(bind(fd, reinterpret_cast<const sockaddr*>(&sa), sizeof sa) == 0);
+        close(fd);  // the file stays: what a router that was killed leaves
+    }
+    CHECK(stat(path.c_str(), &st) == 0 && second.open(path, err));
+    std::string reply;
+    CHECK(!control_request(std::string(dir) + "/nothing", "fw list", reply, err) && !err.empty());
+    // Something that is not a socket is not removed.
+    second.close();
+    const std::string file = std::string(dir) + "/file";
+    FILE* f = std::fopen(file.c_str(), "w");
+    if (f) std::fclose(f);
+    CHECK(!second.open(file, err) && stat(file.c_str(), &st) == 0);
+    unlink(file.c_str());
+    rmdir(dir);
+}
+
+// The priority of a VLAN tag taken from the packet (VLAN:dscp).
+static void test_dscp_priority() {
+    auto both = [](Config& c) {
+        c.lan[0].tag.vid = 10; c.lan[0].tag.dscp = true; c.lan[0].tag.prio = 1;
+        c.wan[0].tag.vid = 832; c.wan[0].tag.dscp = true;
+        c.wan[0].nd_prio = 6;
+    };
+    Harness h(1, false, 1024, 65535, true, both);
+    // tos: the second byte of the IPv4 header, the DSCP field in its six high bits.
+    auto with_tos = [](rte_mbuf* m, uint8_t tos) {
+        uint8_t* ip = iph(m);
+        ip[1] = tos;
+        put<uint16_t>(ip + IPH_CSUM, 0);
+        put<uint16_t>(ip + IPH_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ip, 20)));
+        return m;
+    };
+    struct { uint8_t tos; int prio; } cases[] = {{0x00, 0}, {0xb8, 5}, {0x20, 1}, {0xe0, 7}, {0x28, 1}, {0x03, 0}, {0x88, 4}};
+    uint16_t pub = 0;
+    for (auto& k : cases) {
+        h.in(0, tagged(with_tos(mk_udp(h, LAN, 0x25, A, 5000, R1, 53), k.tos), 10));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1);
+        if (h.out.size() != 1) return;
+        CHECK(pop(h.out[0].m) == (k.prio << 13 | 832) && iph(h.out[0].m)[1] == k.tos && csums_ok(h.out[0].m));
+        pub = sport(h.out[0].m);
+        h.clear();
+        h.in(0, tagged(with_tos(mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pub), k.tos), 832));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && pop(h.out[0].m) == (k.prio << 13 | 10) && dst(h.out[0].m) == A);
+        h.clear();
+    }
+    // IPv6: the traffic class is spread over the first two bytes.
+    rte_mbuf* m = mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53);
+    iph(m)[0] = 0x6b;  // class 0xb8: expedited forwarding
+    iph(m)[1] = 0x80;
+    h.in(0, tagged(m, 10));
+    CHECK(h.out.size() == 1 && pop(h.out[0].m) == (5 << 13 | 832) && iph(h.out[0].m)[0] == 0x6b);
+    h.clear();
+    // What carries no IP packet has priority 0: the router's ARP answer on the LAN...
+    h.in(0, tagged(mk_arp(A, LAN_IP, 0x25), 10));
+    CHECK(h.out.size() == 1 && pop(h.out[0].m) == 10 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP);
+    h.clear();
+    // ... unless the frame is one the router gives a priority of its own (nd-prio on the uplink).
+    rte_mbuf* q = mk_arp(GW, WAN_IP, 0x99);
+    rte_pktmbuf_mtod(q, rte_ether_hdr*)->dst_addr = h.sh.mac[WAN];
+    q->port = h.sh.cfg.ports[WAN].id;
+    h.in(0, tagged(q, 832));
+    CHECK(h.out.size() == 1 && pop(h.out[0].m) == (6 << 13 | 832) && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP);
+    h.clear();
+    // The ping answered by the router itself is an IP packet like another.
+    h.in(0, tagged(with_tos(mk_echo(h, LAN, 0x25, A, LAN_IP, 8, 1), 0xc0), 10));
+    CHECK(h.out.size() == 1 && pop(h.out[0].m) == (6 << 13 | 10));
+}
+
+// The settings of all this, as the command line and the configuration file take them.
+static void test_lan_config() {
+    Config c;
+    std::vector<const char*> base{"--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1"};
+    auto with = [&base](std::initializer_list<const char*> more) {
+        std::vector<const char*> a = base;
+        a.insert(a.end(), more);
+        return a;
+    };
+    CHECK(conf(c, with({})) && !c.lan_routing && c.fw_log_rate == 20 && c.control_socket.empty() && c.lan[0].name == "lan");
+    CHECK(conf(c, with({"--lan-net", "20=192.168.20.1/24", "--lan-net", "30=10.30.0.1/16 name=guest", "--lan-net",
+                        "7.40=10.40.0.1/16", "--lan-routing", "on", "--fw", "lan deny from net vlan20 to net lan log",
+                        "--fw", "lan deny from net guest", "--fw", "out deny from net vlan7-40 via wan", "--fw-log-rate", "50",
+                        "--control-socket", "/run/natrouter/control"})));
+    CHECK(c.nlan == 4 && c.lan[1].name == "vlan20" && c.lan[2].name == "guest" && c.lan[3].name == "vlan7-40" && c.lan_routing);
+    CHECK(c.fw.count() == 3 && c.fw.has(FW_LAN) && c.fw.nets() && c.fw_log_rate == 50 && c.control_socket == "/run/natrouter/control");
+    CHECK(c.fw.list()[0].r.net[0] == 1 && c.fw.list()[0].r.net[1] == 0 && c.fw.list()[1].r.net[0] == 2 && c.fw.list()[2].r.up == 0);
+    // A name is taken once, and is a word; a rule names only what is defined above it.
+    CHECK(!conf(c, with({"--lan-net", "20=192.168.20.1/24 name=lan"})));
+    CHECK(!conf(c, with({"--lan-net", "20=192.168.20.1/24 name=iot", "--lan-net", "30=10.30.0.1/16 name=iot"})));
+    CHECK(!conf(c, with({"--lan-net", "20=192.168.20.1/24 name=2fast"})));
+    CHECK(!conf(c, with({"--lan-net", "20=192.168.20.1/24 name=a,b"})));
+    CHECK(!conf(c, with({"--fw", "lan deny from net iot", "--lan-net", "20=192.168.20.1/24 name=iot"})));
+    CHECK(conf(c, with({"--lan-net", "20=192.168.20.1/24 name=iot", "--fw", "lan deny from net iot"})));
+    CHECK(!conf(c, with({"--lan-routing", "maybe"})) && !conf(c, with({"--fw-log-rate", "0"})) &&
+          !conf(c, with({"--fw-log-rate", "10001"})) && !conf(c, with({"--control-socket", ""})));
+    const std::string longpath(108, 'x');
+    CHECK(!conf(c, with({"--control-socket", longpath.c_str()})));
+    // The priority from the DSCP field: a word in the place of the number.
+    CHECK(conf(c, with({"--lan-vlan", "10:dscp", "--wan-vlan", "100.832:dscp", "--lan-net", "20:3=192.168.20.1/24"})));
+    CHECK(c.lan[0].tag.vid == 10 && c.lan[0].tag.dscp && c.wan[0].tag.vid == 832 && c.wan[0].tag.outer == 100 && c.wan[0].tag.dscp);
+    CHECK(c.lan[1].tag.prio == 3 && !c.lan[1].tag.dscp);
+    CHECK(!conf(c, with({"--lan-vlan", "10:8"})) && !conf(c, with({"--lan-vlan", "10:dsc"})) && !conf(c, with({"--lan-vlan", "dscp"})));
+    // A forward or a DMZ host the configuration cannot have is one the control socket cannot have either.
+    CHECK(conf(c, with({})));
+    StaticNat s;
+    std::string err;
+    CHECK(parse_forward("tcp:80:192.168.10.5", s, err) && check_static(c, s, err));
+    s.dmz = IP4(192, 168, 11, 5);
+    CHECK(!check_static(c, s, err) && !err.empty());
+    s.dmz = IP4(192, 168, 10, 255);
+    CHECK(!check_static(c, s, err));
+    s.dmz = 0;
+    CHECK(parse_forward("tcp:81:192.168.10.6", s, err, 1) && !check_static(c, s, err));  // an uplink that does not exist
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -7965,6 +9249,14 @@ int main() {
     test_port_choice();
     test_wan_source();
     test_outside_sessions();
+    test_fw_conditions();
+    test_lan_routing();
+    test_lan_rules();
+    test_control_rules();
+    test_control_forwards();
+    test_control_socket();
+    test_dscp_priority();
+    test_lan_config();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

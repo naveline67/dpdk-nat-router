@@ -87,12 +87,19 @@ static void usage(const char* prog) {
         "  --lan-vlan VLAN         802.1Q VLAN of the LAN network of --lan-ip (default: untagged frames)\n"
         "  --wan-vlan VLAN         802.1Q VLAN of the WAN side (default: untagged frames)\n"
         "                          VLAN is [OUTER.]ID[:PRIO]: ID 1-4094; PRIO 0-7 is the priority written\n"
-        "                          in sent frames (default 0); OUTER.ID is two stacked tags, e.g. 100.832:6\n"
-        "  --lan-net \"VLAN=A.B.C.D/len[,ADDR6/LEN] [port=P]\"\n"
+        "                          in sent frames (default 0), or \"dscp\": the priority of each frame is\n"
+        "                          the class of its packet (the three high bits of its DSCP field), e.g.\n"
+        "                          832:dscp; OUTER.ID is two stacked tags, e.g. 100.832:6\n"
+        "  --lan-net \"VLAN=A.B.C.D/len[,ADDR6/LEN] [port=P] [name=NAME]\"\n"
         "                          one more LAN network, with its own subnet and optionally its own IPv6\n"
         "                          prefix (may be repeated): on its own VLAN of the LAN port, e.g.\n"
         "                          20=192.168.20.1/24, or on another port, where VLAN may be \"untagged\",\n"
-        "                          e.g. \"untagged=192.168.30.1/24 port=0000:04:00.3\"\n"
+        "                          e.g. \"untagged=192.168.30.1/24 port=0000:04:00.3\". NAME is what firewall\n"
+        "                          rules call it (default: vlan20 for VLAN 20, else lan2, lan3, ... by its\n"
+        "                          place; the network of --lan-ip is \"lan\")\n"
+        "  --lan-routing on|off    forward packets between the LAN networks (default off: they do not reach\n"
+        "                          each other). The \"lan\" firewall rules judge each new flow; without a\n"
+        "                          matching rule it is accepted\n"
         "  --outer-tpid 88a8|8100  EtherType of the outer tag of stacked tags (default 88a8)\n"
         "  --lan-mtu BYTES         largest IP packet on the LAN link, 1500 (default) to 9000. Above 1500 the\n"
         "                          LAN port takes jumbo frames and every packet buffer grows to hold one;\n"
@@ -115,8 +122,21 @@ static void usage(const char* prog) {
         "                          PCP, UDP port 5351), as torrent clients do: on = every LAN network, or\n"
         "                          a range of addresses (may be repeated), e.g. 192.168.10.0/24 (default off)\n"
         "  --fw RULE               firewall rule, first match decides (may be repeated):\n"
-        "                          out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port N[-M]]]\n"
-        "                          [to ADDR[/LEN] [port N[-M]]], e.g. \"out deny tcp to any port 25\"\n"
+        "                          out|in|lan allow|deny [tcp|udp|icmp|all]\n"
+        "                          [from ADDR[/LEN]|net NAME [port N[-M]]] [to ADDR[/LEN]|net NAME [port N[-M]]]\n"
+        "                          [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]\n"
+        "                          e.g. \"out deny tcp to any port 25\", \"lan deny from net vlan20 to net lan\",\n"
+        "                          \"out deny from 192.168.10.50 time mon-fri 22:00-07:00\",\n"
+        "                          \"in allow icmp limit 5/s\", \"in deny tcp to any port 22 log\".\n"
+        "                          out: from the LAN to an uplink; in: from an uplink; lan: between two\n"
+        "                          LAN networks (--lan-routing). net: a LAN network by its name; via: the\n"
+        "                          uplink of the flow; time: only then (local time; a rule that begins or\n"
+        "                          ends to apply also ends the flows it now refuses); limit: the rule\n"
+        "                          matches that often at most, per worker; log: say each packet it decides\n"
+        "  --fw-log-rate N         lines per second and per worker for the rules with \"log\", 1 to 10000\n"
+        "                          (default 20); what is over is counted, not said\n"
+        "  --control-socket PATH   Unix socket on which rules, forwards and the DMZ host are changed while\n"
+        "                          the router runs: natrouter ctl [-s PATH] help\n"
         "  --udp-timeout S         idle time after which a UDP flow is forgotten (default 120)\n"
         "  --udp-unanswered-timeout S\n"
         "                          the same for a UDP flow seen in one direction only (default 30)\n"
@@ -283,7 +303,7 @@ static bool parse_dhcp_opt(const char* s, bool v6, std::vector<DhcpOpt>& opts, s
     return true;
 }
 
-// [OUTER.]ID[:PRIO]
+// [OUTER.]ID[:PRIO], PRIO being 0 to 7 or "dscp"
 static bool parse_tag(const char* s, Tag& t) {
     unsigned a = 0, b = 0, p = 0;
     int end = 0;
@@ -298,7 +318,9 @@ static bool parse_tag(const char* s, Tag& t) {
         return false;
     }
     if (b < 1 || b > 4094 || s[0] < '0' || s[0] > '9') return false;
-    if (s[end] == ':') {
+    if (s[end] == ':' && !std::strcmp(s + end + 1, "dscp")) {
+        r.dscp = true;
+    } else if (s[end] == ':') {
         int e2 = 0;
         if (std::sscanf(s + end + 1, "%1u%n", &p, &e2) != 1 || p > 7 || s[end + 1 + e2]) return false;
         r.prio = static_cast<uint8_t>(p);
@@ -373,14 +395,19 @@ static std::vector<std::string> words(const char* v) {
     return t;
 }
 
+// The name of an uplink or of a LAN network: a letter, then letters, digits, - or _, 15 characters at most.
+static bool good_name(const std::string& name) {
+    bool good = !name.empty() && name.size() <= 15 && std::isalpha(static_cast<unsigned char>(name[0]));
+    for (char ch : name) good = good && (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_');
+    return good;
+}
+
 // "NAME KEY=VALUE ...": makes the uplink NAME or changes it.
 static bool parse_uplink(const char* v, Config& c, std::string& err) {
     std::vector<std::string> t = words(v);
     if (t.empty()) { err = "expected NAME KEY=VALUE ..."; return false; }
     const std::string& name = t[0];
-    bool good = name.size() <= 15 && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z'));
-    for (char ch : name) good = good && (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_');
-    if (!good) { err = "an uplink name starts with a letter and has up to 15 letters, digits, - or _"; return false; }
+    if (!good_name(name)) { err = "an uplink name starts with a letter and has up to 15 letters, digits, - or _"; return false; }
     Uplink* u = uplink_named(c, name, true);
     if (!u) { err = "too many uplinks (" + std::to_string(MAX_WAN) + " at most)"; return false; }
     for (size_t i = 1; i < t.size(); i++) {
@@ -424,6 +451,7 @@ enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UD
        MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
        LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
        WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO, DHCPREL, LEASEFILE,
+       LANROUTE, FWLOGRATE, CTLSOCK,
        CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
@@ -457,6 +485,8 @@ static const option opts[] = {
     {"wan-pd-hint", required_argument, nullptr, PDHINT}, {"wan-dhcp-prio", required_argument, nullptr, DHCPPRIO},
     {"wan-nd-prio", required_argument, nullptr, NDPRIO}, {"wan-dhcp-release", required_argument, nullptr, DHCPREL},
     {"lease-file", required_argument, nullptr, LEASEFILE},
+    {"lan-routing", required_argument, nullptr, LANROUTE}, {"fw-log-rate", required_argument, nullptr, FWLOGRATE},
+    {"control-socket", required_argument, nullptr, CTLSOCK},
     {"config", required_argument, nullptr, CONFIG},
     {"help", no_argument, nullptr, HELP},
     {nullptr, 0, nullptr, 0}};
@@ -609,9 +639,9 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     }
     case LANVLAN: if (!parse_tag(v, c.lan[0].tag)) return bad(); break;
     case WANVLAN: if (!parse_tag(v, wan->tag)) return bad(); break;
-    case LANNET: {  // VLAN=ADDR/LEN[,ADDR6/LEN] [port=P]
+    case LANNET: {  // VLAN=ADDR/LEN[,ADDR6/LEN] [port=P] [name=NAME]
         std::vector<std::string> t = words(v);
-        if (t.empty() || t.size() > 2) return bad();
+        if (t.empty() || t.size() > 3) return bad();
         const std::string& s = t[0];
         auto eq = s.find('='), comma = s.find(',');
         if (eq == std::string::npos) return bad();
@@ -622,10 +652,26 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
             !parse_cidr(s.substr(eq + 1, comma == std::string::npos ? comma : comma - eq - 1).c_str(), n.ip, n.mask) ||
             (comma != std::string::npos && !parse_lan6(s.c_str() + comma + 1, n)))
             return bad();
-        if (t.size() == 2) {
-            if (t[1].compare(0, 5, "port=") != 0 || !parse_port(t[1].c_str() + 5, n.dev)) return bad("expected port=P after the network");
-            n.dev_set = true;
+        auto taken = [&c](const std::string& name) {
+            for (unsigned i = 0; i < c.nlan; i++) if (c.lan[i].name == name) return true;
+            return false;
+        };
+        for (size_t i = 1; i < t.size(); i++) {
+            if (t[i].compare(0, 5, "port=") == 0 && !n.dev_set) {
+                if (!parse_port(t[i].c_str() + 5, n.dev)) return bad("port=P: a DPDK port id or a device name");
+                n.dev_set = true;
+            } else if (t[i].compare(0, 5, "name=") == 0 && n.name.empty()) {
+                n.name = t[i].substr(5);
+                if (!good_name(n.name)) return bad("a network name starts with a letter and has up to 15 letters, digits, - or _");
+                if (taken(n.name)) return bad("another LAN network has the name " + n.name);
+            } else {
+                return bad("expected port=P or name=NAME after the network");
+            }
         }
+        // Without a name of its own: that of its VLAN, or of its place when that one is taken.
+        if (n.name.empty() && n.tag.vid)
+            n.name = "vlan" + (n.tag.outer ? std::to_string(n.tag.outer) + "-" : "") + std::to_string(n.tag.vid);
+        for (unsigned k = c.nlan + 1; n.name.empty() || taken(n.name); k++) n.name = "lan" + std::to_string(k);
         c.lan[c.nlan++] = n;
         break;
     }
@@ -646,7 +692,18 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         c.mbufs = n;
         break;
     }
-    case FWRULE: if (!c.fw.add(v, err)) return bad(err); break;
+    case FWRULE: {
+        const FwNames names = c.names();
+        if (!c.fw.add(v, err, &names)) return bad(err);
+        break;
+    }
+    case LANROUTE: if (!parse_onoff(v, c.lan_routing)) return bad(); break;
+    case FWLOGRATE: if (!parse_u32(v, c.fw_log_rate) || c.fw_log_rate < 1 || c.fw_log_rate > 10000) return bad("1 to 10000"); break;
+    case CTLSOCK:
+        // sockaddr_un holds 108 bytes, the final zero among them.
+        if (!*v || std::strlen(v) > 107) return bad("a path of 107 characters at most");
+        c.control_socket = v;
+        break;
     case OTLPEP: {
         OtlpEndpoint e;
         if (!otlp_parse_endpoint(v, e, err)) return bad(err);
@@ -827,9 +884,9 @@ bool parse_args(int argc, char** argv, Config& c) {
             return false;
         }
         // The answers of the DHCP server come to UDP port 68 of the address it gave.
-        if (u.dhcp && (c.nat_port_first <= 68 || c.snat.reserved(i, P_UDP, 68))) {
+        if (u.dhcp && c.nat_port_first <= 68) {
             std::fprintf(stderr, "uplink %s takes its address by DHCP: UDP port 68 is the client's, keep it out of "
-                                 "--nat-ports and --forward\n", u.name.c_str());
+                                 "--nat-ports\n", u.name.c_str());
             return false;
         }
         // The MAC address is the port's: two uplinks of one port (two VLANs) cannot differ.
@@ -954,20 +1011,16 @@ bool parse_args(int argc, char** argv, Config& c) {
         }
     }
     if (c.snat.dmz && c.snat.dmz_up >= c.nwan) c.snat.dmz_up = 0;
-    // A forward or the DMZ host names a host the router reaches on the LAN.
-    auto lan_host = [&c](rte_be32_t a) {
-        int i = c.lan_of(a);
-        return i >= 0 && a != c.lan[i].ip && (a & ~c.lan[i].mask) && (a | c.lan[i].mask) != 0xffffffffu;
-    };
-    for (const Forward& f : c.snat.fwd)
-        if (!lan_host(f.host)) {
-            std::fprintf(stderr, "--forward: the host must be a host address of a LAN subnet\n");
-            return false;
-        }
-    if (c.snat.dmz && !lan_host(c.snat.dmz)) {
-        std::fprintf(stderr, "--dmz-host must be a host address of a LAN subnet\n");
+    if (!check_static(c, c.snat, perr)) {
+        std::fprintf(stderr, "%s\n", perr.c_str());
         return false;
     }
+    // Rules between LAN networks judge nothing while those are not routed to each other.
+    if (c.fw.has(FW_LAN) && !c.lan_routing)
+        std::fprintf(stderr, "warning: lan rules without --lan-routing on: the LAN networks do not reach each other, "
+                             "the rules judge nothing\n");
+    if (c.lan_routing && c.nlan < 2)
+        std::fprintf(stderr, "warning: --lan-routing on with one LAN network: there is nothing to route\n");
     // Who may ask for port mappings: hosts of the LAN, never a wider range.
     for (const Prefix4& r : c.portmap) {
         int i = c.lan_of(r.ip);
@@ -981,8 +1034,29 @@ bool parse_args(int argc, char** argv, Config& c) {
         for (unsigned i = 0; i < c.nlan; i++) c.portmap.push_back({c.lan[i].ip & c.lan[i].mask, c.lan[i].mask});
     }
     if (c.v6 && !c.fw6 && c.fw.has6())
-        std::fprintf(stderr, "warning: --ip6-firewall off: the --fw rules do not apply to IPv6\n");
+        std::fprintf(stderr, "warning: --ip6-firewall off: the out and in rules of --fw do not apply to IPv6\n");
     if (c.max_sessions < 16) c.max_sessions = 16;
+    return true;
+}
+
+bool check_static(const Config& c, const StaticNat& snat, std::string& err) {
+    // A forward or the DMZ host names a host the router reaches on the LAN.
+    auto lan_host = [&c](rte_be32_t a) {
+        int i = c.lan_of(a);
+        return i >= 0 && a != c.lan[i].ip && (a & ~c.lan[i].mask) && (a | c.lan[i].mask) != 0xffffffffu;
+    };
+    for (const Forward& f : snat.fwd) {
+        if (!lan_host(f.host)) { err = "forward: the host must be a host address of a LAN subnet"; return false; }
+        if (f.up >= c.nwan) { err = "forward: no such uplink"; return false; }
+    }
+    if (snat.dmz && !lan_host(snat.dmz)) { err = "dmz-host must be a host address of a LAN subnet"; return false; }
+    if (snat.dmz && snat.dmz_up >= c.nwan) { err = "dmz-host: no such uplink"; return false; }
+    // The answers of a DHCP server come to UDP port 68 of the address it gave.
+    for (unsigned u = 0; u < c.nwan; u++)
+        if (c.wan[u].dhcp && snat.reserved(u, P_UDP, 68)) {
+            err = "uplink " + c.wan[u].name + " takes its address by DHCP: UDP port 68 is the client's, keep it out of the forwards";
+            return false;
+        }
     return true;
 }
 

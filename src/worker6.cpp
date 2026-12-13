@@ -43,7 +43,7 @@ bool Worker::parse6(rte_mbuf* m, Pkt6& p) const {
 // Extracts the flow a packet belongs to, always written from the inside
 // host's point of view. For an ICMPv6 error the flow is the one of the quoted
 // packet, which travelled in the opposite direction.
-bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f) const {
+bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) const {
     std::memset(&f, 0, sizeof f);
     const uint8_t* ip = p.ip;
     const uint8_t* l4 = p.l4;
@@ -60,8 +60,10 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f) const {
             nh = ip[V6_NH];
             from_inside = !from_inside;
             f.err = true;
-            if (nh == IPPROTO_ICMPV6 && l4[ICMP_TYPE] != (from_inside ? I6_ECHO_REQ : I6_ECHO_REP)) return false;
-        } else if (type != (from_inside ? I6_ECHO_REQ : I6_ECHO_REP)) {
+            if (nh == IPPROTO_ICMPV6 && l4[ICMP_TYPE] != (from_inside ? I6_ECHO_REQ : I6_ECHO_REP) &&
+                !(between_lans && (l4[ICMP_TYPE] == I6_ECHO_REQ || l4[ICMP_TYPE] == I6_ECHO_REP)))
+                return false;
+        } else if (type != (from_inside ? I6_ECHO_REQ : I6_ECHO_REP) && !(between_lans && type == I6_ECHO_REP)) {
             return false;
         }
     }
@@ -117,7 +119,7 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         if (dst == sh_.ll6[net_of(m, side).port] || (side == LAN && c.lan_ip6(dst)) || (u6.plen6 && dst == u6.ip6)) {
             if (p.nh != IPPROTO_ICMPV6 || p.l4_len < 8) return own6_other(m, p, side);
             if (p.l4[ICMP_TYPE] == I6_ECHO_REQ) {  // a ping to the router: from outside, the rules may refuse it
-                if (side == WAN && c.fw.judge6(FW_IN, P_ICMP, src, 0, dst, 0) == V_DENY) return drop(m, st.fw_in);
+                if (side == WAN && fw6_judge(FW_IN, P_ICMP, src, 0, dst, 0) == V_DENY) return drop(m, st.fw_in);
                 return echo6(m, p, side);
             }
             return nd_in(m, p, side);
@@ -127,11 +129,15 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
     // Only two routes exist: the LAN prefixes on their LAN ports, everything else by the uplink.
     if (side == LAN) {
         // The source must belong to the network (the VLAN) the frame came in
-        // on. A destination on any LAN network is not routed: the networks
-        // of the LAN port do not reach each other through the router.
+        // on. A destination on another LAN network is reached only when the
+        // networks are routed to each other (lan.cpp).
         const Net& net = net_of(m, LAN);
         if (!net.has6(src) || src == net.ip6) return drop(m, st.spoof);
-        if (c.on_lan6(dst) || dst.link_local()) return drop(m, st.not_for_us);
+        if (dst.link_local()) return drop(m, st.not_for_us);
+        if (const int to = c.lan_of6(dst); to >= 0) {
+            if (!c.lan_routing || static_cast<unsigned>(to) == m->vlan_tci || c.lan_ip6(dst)) return drop(m, st.not_for_us);
+            return lan6(m, p, static_cast<unsigned>(to), from_nic);
+        }
         // With jumbo frames on the LAN: a packet longer than the WAN link
         // takes is answered with Packet Too Big, by whichever worker has it
         // and before it creates any state. IPv6 routers do not fragment.
@@ -172,9 +178,9 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
                 uint16_t ip = rte_be_to_cpu_16(f.k.inside_port), rp = rte_be_to_cpu_16(f.k.remote_port);
                 Proto pr = static_cast<Proto>(f.k.proto);
                 if (side == LAN) {
-                    if (c.fw.judge6(FW_OUT, pr, src, ip, dst, rp) == V_DENY) return drop(m, st.fw_out);
+                    if (fw6_judge(FW_OUT, pr, src, ip, dst, rp, m->vlan_tci) == V_DENY) return drop(m, st.fw_out);
                 } else {
-                    Verdict v = pr == P_ICMP ? V_NONE : c.fw.judge6(FW_IN, pr, src, rp, dst, ip);
+                    Verdict v = pr == P_ICMP ? V_NONE : fw6_judge(FW_IN, pr, src, rp, dst, ip);
                     if (v != V_ALLOW) return drop(m, v == V_DENY ? st.fw_in : st.filtered);
                 }
                 if (!(s = fw6.open(f.k, now_, side == WAN)))
@@ -437,7 +443,7 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
 
 // Last step for a forwarded packet, as Worker::emit for IPv4. --shape-host
 // names an IPv4 host: when it is set, IPv6 is not shaped.
-void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop) {
+void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop, bool local) {
     const Config& c = sh_.cfg;
     if (side == LAN) {  // the LAN network of the next hop decides the port and the tag
         int net = c.lan_of6(next_hop);
@@ -448,7 +454,7 @@ void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop) {
     } else {
         m->vlan_tci = static_cast<uint16_t>(c.up6);
     }
-    bool shape = sh_.shape[id][side] && c.wan[c.up6].shape_bps[side] && !c.shape_host;
+    bool shape = sh_.shape[id][side] && !local && c.wan[c.up6].shape_bps[side] && !c.shape_host;
     rte_ether_addr mac;
     bool want_req;
     bool ok = sh_.neigh6.lookup(link_of(side, m->vlan_tci), next_hop, mac, now_, want_req);
@@ -468,6 +474,7 @@ void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop) {
 void Worker::tick(uint64_t now) {
     const Config& c = sh_.cfg;
     if (id != 0) return;
+    if (unlikely(sh_.ctl_ask.load(std::memory_order_relaxed))) rules_apply();
     if (unlikely(pm_ann_left_) && now >= pm_ann_next_) portmap_announce(now);
     if (unlikely(c.nwan > 1) && now >= watch_next_) watch_uplinks(now);
     if (unlikely(c.dyn)) dyn_tick(now);

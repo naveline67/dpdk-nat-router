@@ -16,6 +16,7 @@
 #include <rte_ring.h>
 #include <rte_version.h>
 
+#include "control.hpp"
 #include "lease.hpp"
 #include "sdnotify.hpp"
 #include "shaper.hpp"
@@ -253,14 +254,16 @@ static const char* why_down(unsigned up) {
     }
 }
 
-static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[][2]) {
+// out: where to; the share of the time the lcores slept is said to the standard output only, which it is counted for.
+static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[][2], FILE* out = stdout) {
     const Config& c = g_sh.cfg;
     WorkerStats t;
     uint64_t sessions = 0, mappings = 0, sessions6 = 0, pinned = 0, on_up[MAX_WAN] = {};
-    std::printf("workers rx:");
+    uint64_t lan_flows = 0, cut = 0;
+    std::fprintf(out, "workers rx:");
     for (auto& w : ws) {
         const WorkerStats& s = w->st;
-        std::printf(" %lu", s.rx);
+        std::fprintf(out, " %lu", s.rx);
         t.rx += s.rx; t.tx += s.tx; t.tx_drop += s.tx_drop; t.handoff += s.handoff;
         t.rss_mismatch += s.rss_mismatch; t.handoff_wan += s.handoff_wan; t.handoff_drop += s.handoff_drop; t.shaped += s.shaped; t.shape_drop += s.shape_drop;
         t.hairpin += s.hairpin; t.arp_rx += s.arp_rx; t.arp_req_tx += s.arp_req_tx;
@@ -275,23 +278,26 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         sessions6 += w->fw6.sessions_in_use();
         t.v6_fwd += s.v6_fwd; t.nd_rx += s.nd_rx; t.ns_tx += s.ns_tx; t.ra_tx += s.ra_tx;
         t.fwd += s.fwd; t.dmz += s.dmz; t.fw_out += s.fw_out; t.fw_in += s.fw_in;
+        t.fw_lan += s.fw_lan; t.lan_fwd += s.lan_fwd; t.lan_note += s.lan_note; t.fw_log_lost += s.fw_log_lost;
+        lan_flows += w->lan.sessions_in_use();
+        cut += w->nat.st.sess_cut + w->fw6.cut + w->lan.cut;
         t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
         t.no_uplink += s.no_uplink; t.failover += s.failover; t.probe_tx += s.probe_tx;
         t.no_addr += s.no_addr; t.dhcp_tx += s.dhcp_tx; t.dhcp_rx += s.dhcp_rx;
         pinned += w->nat.pins_in_use();
         for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w->nat.mappings_on(u);
     }
-    std::printf("\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
+    std::fprintf(out, "\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
                 t.rx, t.tx, t.tx_drop, t.handoff, t.handoff_wan, t.handoff_drop, t.rss_mismatch, t.hairpin, sessions, mappings);
-    std::printf("  drops: not_ip %lu bad_ip %lu bad_csum %lu frag %lu not_for_us %lu spoof %lu unsupported %lu no_mapping %lu "
+    std::fprintf(out, "  drops: not_ip %lu bad_ip %lu bad_csum %lu frag %lu not_for_us %lu spoof %lu unsupported %lu no_mapping %lu "
                 "filtered %lu no_port %lu no_session %lu in_limit %lu ttl %lu neigh_miss %lu wrong_vlan %lu too_big %lu\n",
                 t.not_ip, t.bad_ip, t.bad_csum, t.frag, t.not_for_us, t.spoof, t.unsupported, t.no_mapping, t.filtered,
                 t.no_port, t.no_session, t.in_limit, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
-    std::printf("  arp rx %lu req_tx %lu neigh_wait %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
+    std::fprintf(out, "  arp rx %lu req_tx %lu neigh_wait %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
                 t.arp_rx, t.arp_req_tx, t.neigh_wait, t.local_echo, t.icmp_err, t.shaped, t.shape_drop, t.csum_sw);
     // A worker's pool of public ports runs dry on its own, whatever the others
     // have left: for each protocol, the pool with the smallest share still free.
-    std::printf("  public ports free, in the fullest pool:");
+    std::fprintf(out, "  public ports free, in the fullest pool:");
     static const char* proto[P_COUNT] = {"tcp", "udp", "icmp"};
     for (int p = 0; p < P_COUNT; p++) {
         size_t low = 0, of = 0;
@@ -304,26 +310,31 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
                 if (any && !(n == 0 ? of != 0 : f * of < low * n)) continue;
                 low = f; of = n; at = w->id; on = u; any = true;
             }
-        std::printf(" %s %zu of %zu (worker %u%s%s)%s", proto[p], low, of, at, c.nwan > 1 ? ", " : "",
+        std::fprintf(out, " %s %zu of %zu (worker %u%s%s)%s", proto[p], low, of, at, c.nwan > 1 ? ", " : "",
                     c.nwan > 1 ? c.wan[on].name.c_str() : "", p + 1 < P_COUNT ? "," : "\n");
     }
-    std::printf("  fragments: frag_fwd %lu frag_wait %lu frag_out %lu\n", t.frag_fwd, t.frag_wait, t.frag_out);
-    if (g_sh.cfg.snat.active() || !g_sh.cfg.fw.empty())
-        std::printf("  rules: port forwards %lu dmz host %lu | firewall drops out %lu in %lu\n", t.fwd, t.dmz, t.fw_out,
-                    t.fw_in);
+    std::fprintf(out, "  fragments: frag_fwd %lu frag_wait %lu frag_out %lu\n", t.frag_fwd, t.frag_wait, t.frag_out);
+    // Rules may come and go while the router runs: the line stays once it has had something to say.
+    if (g_sh.cfg.snat.active() || !g_sh.cfg.fw.empty() || t.fwd || t.dmz || t.fw_out || t.fw_in || t.fw_lan || cut)
+        std::fprintf(out, "  rules: port forwards %lu dmz host %lu | firewall drops out %lu in %lu lan %lu | sessions ended by a "
+                          "change of the rules %lu | log lines lost %lu\n",
+                     t.fwd, t.dmz, t.fw_out, t.fw_in, t.fw_lan, cut, t.fw_log_lost);
+    if (c.lan_routing)
+        std::fprintf(out, "  between LAN networks: forwarded %lu, flows %lu (each counted on the two workers that see it), notes %lu\n",
+                     t.lan_fwd, lan_flows, t.lan_note);
     if (!g_sh.cfg.portmap.empty())
-        std::printf("  port mappings on request: granted %lu refused %lu dropped %lu | pinned %lu\n", t.portmap,
+        std::fprintf(out, "  port mappings on request: granted %lu refused %lu dropped %lu | pinned %lu\n", t.portmap,
                     t.portmap_refused, t.portmap_drop, pinned);
     if (g_sh.cfg.v6)
-        std::printf("  ipv6: forwarded %lu sessions %lu | nd rx %lu ns_tx %lu ra_tx %lu\n", t.v6_fwd, sessions6, t.nd_rx,
+        std::fprintf(out, "  ipv6: forwarded %lu sessions %lu | nd rx %lu ns_tx %lu ra_tx %lu\n", t.v6_fwd, sessions6, t.nd_rx,
                     t.ns_tx, t.ra_tx);
     if (c.nwan > 1) {
         const uint32_t alive = g_sh.up_mask.load(std::memory_order_relaxed);
-        std::printf("  uplinks:");
+        std::fprintf(out, "  uplinks:");
         for (unsigned u = 0; u < c.nwan; u++)
-            std::printf(" %s %s (%lu mappings)%s", c.wan[u].name.c_str(), alive >> u & 1 ? "up" : "DOWN", on_up[u],
+            std::fprintf(out, " %s %s (%lu mappings)%s", c.wan[u].name.c_str(), alive >> u & 1 ? "up" : "DOWN", on_up[u],
                         u + 1 < c.nwan ? "," : "");
-        std::printf(" | failover %lu no_uplink %lu probe_tx %lu\n", t.failover, t.no_uplink, t.probe_tx);
+        std::fprintf(out, " | failover %lu no_uplink %lu probe_tx %lu\n", t.failover, t.no_uplink, t.probe_tx);
     }
     if (c.dyn) {
         // What worker 0 last wrote about the addresses the provider gives.
@@ -333,14 +344,14 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
             if (g_sh.status4[u][0]) line += std::string(line.empty() ? "" : ", ") + g_sh.status4[u];
         if (g_sh.status6[0]) line += std::string(line.empty() ? "" : ", ") + g_sh.status6;
         rte_spinlock_unlock(&g_sh.status_lock);
-        std::printf("  from the provider: %s | dhcp tx %lu rx %lu, no_addr %lu\n", line.empty() ? "nothing yet" : line.c_str(),
+        std::fprintf(out, "  from the provider: %s | dhcp tx %lu rx %lu, no_addr %lu\n", line.empty() ? "nothing yet" : line.c_str(),
                     t.dhcp_tx, t.dhcp_rx, t.no_addr);
     }
     for (unsigned p = 0; p < c.nports; p++) {
         const uint16_t dev = c.ports[p].id;
         rte_eth_stats es{};
         if (rte_eth_stats_get(dev, &es) == 0)
-            std::printf("  %s port: rx %lu tx %lu | rx missed %lu rx errors %lu rx no-buffer %lu tx errors %lu\n",
+            std::fprintf(out, "  %s port: rx %lu tx %lu | rx missed %lu rx errors %lu rx no-buffer %lu tx errors %lu\n",
                         g_port_name[p].c_str(), es.ipackets, es.opackets, es.imissed, es.ierrors, es.rx_nombuf, es.oerrors);
         // Name the driver counters behind a non-zero error total.
         if (es.ierrors || es.oerrors) {
@@ -352,7 +363,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
                     for (int i = 0; i < n; i++)
                         if (xs[i].value && std::strstr(xn[i].name, "error") && std::strchr(xn[i].name, '_') &&
                             std::strcmp(xn[i].name, "rx_errors") && std::strcmp(xn[i].name, "tx_errors"))
-                            std::printf("    %s %lu\n", xn[i].name, xs[i].value);
+                            std::fprintf(out, "    %s %lu\n", xn[i].name, xs[i].value);
             }
         }
     }
@@ -362,7 +373,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
             const Shaper* sp = shapers[u][sd];
             if (!sp) continue;
             // With one uplink the line reads as it always did.
-            std::printf("  shaper %s%s%s: sent %lu pkts %lu bytes, backlog %u pkts, drops codel %lu overflow %lu\n",
+            std::fprintf(out, "  shaper %s%s%s: sent %lu pkts %lu bytes, backlog %u pkts, drops codel %lu overflow %lu\n",
                         c.nwan > 1 ? c.wan[u].name.c_str() : "", c.nwan > 1 ? " " : "", dir[sd], sp->sent_pkts,
                         sp->sent_bytes, sp->q.backlog_pkts, sp->q.drops_codel, sp->q.drops_overflow);
         }
@@ -370,7 +381,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
     // of that time its loop slept. A worker near 0 is busy, or gets packets
     // too close together to sleep between them. Not said at the end: the
     // lcores have stopped by then, and the share would be of a time they were gone for.
-    if (c.idle_sleep_us && !g_sh.stop.load(std::memory_order_relaxed)) {
+    if (c.idle_sleep_us && out == stdout && !g_sh.stop.load(std::memory_order_relaxed)) {
         static uint64_t prev[MAX_WORKERS + 1], prev_at = g_sh.start_ms * 1000000;
         const uint64_t at = clock_ns(), span = at > prev_at ? at - prev_at : 1;
         auto share = [&](unsigned i, uint64_t slept) {
@@ -378,15 +389,46 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
             prev[i] = slept;
             return static_cast<unsigned>(RTE_MIN(100ull, d * 100 / span));
         };
-        std::printf("  asleep, of the time since the last statistics: workers");
-        for (auto& w : ws) std::printf(" %u", share(w->id, w->st.sleep_ns));
-        std::printf(" %%");
+        std::fprintf(out, "  asleep, of the time since the last statistics: workers");
+        for (auto& w : ws) std::fprintf(out, " %u", share(w->id, w->st.sleep_ns));
+        std::fprintf(out, " %%");
         if (g_sh.shape[0][LAN] || g_sh.shape[0][WAN])
-            std::printf(", shaper %u %%", share(MAX_WORKERS, g_sh.shaper_sleep_ns.load(std::memory_order_relaxed)));
-        std::printf("\n");
+            std::fprintf(out, ", shaper %u %%", share(MAX_WORKERS, g_sh.shaper_sleep_ns.load(std::memory_order_relaxed)));
+        std::fprintf(out, "\n");
         prev_at = at;
     }
-    std::fflush(stdout);
+    std::fflush(out);
+}
+
+// The minute of the week in local time, Monday 00:00 = 0: what the rules with hours go by.
+static uint32_t minute_of_week() {
+    const time_t t = time(nullptr);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    return static_cast<uint32_t>(((lt.tm_wday + 6) % 7) * 1440 + lt.tm_hour * 60 + lt.tm_min);
+}
+
+// What the rules with `log` decided, as the workers left it (Worker::fw_log).
+static bool print_fw_log(const std::vector<std::unique_ptr<Worker>>& ws) {
+    static const char* dir[FW_DIRS] = {"out", "in", "lan"};
+    static const char* proto[P_COUNT] = {"tcp", "udp", "icmp"};
+    bool any = false;
+    FwLogRec r;
+    for (auto& w : ws)
+        for (unsigned n = 0; n < FwLog::N && w->fwlog.take(r); n++) {
+            char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
+            inet_ntop(r.v6 ? AF_INET6 : AF_INET, r.src.b, a, sizeof a);
+            inet_ntop(r.v6 ? AF_INET6 : AF_INET, r.dst.b, b, sizeof b);
+            const char* l = r.v6 ? "[" : "";
+            const char* e = r.v6 ? "]" : "";
+            if (r.proto == P_ICMP)
+                std::printf("fw: %s %s icmp %s -> %s (rule %u)\n", dir[r.dir % FW_DIRS], r.allow ? "allow" : "deny", a, b, r.rule);
+            else
+                std::printf("fw: %s %s %s %s%s%s:%u -> %s%s%s:%u (rule %u)\n", dir[r.dir % FW_DIRS], r.allow ? "allow" : "deny",
+                            proto[r.proto % P_COUNT], l, a, e, r.sport, l, b, e, r.dport, r.rule);
+            any = true;
+        }
+    return any;
 }
 
 // The periodic export of the metrics, and what is said about it: a line when
@@ -479,6 +521,8 @@ static void save_leases(const Config& cfg, bool now) {
 }
 
 int main(int argc, char** argv) {
+    // `natrouter ctl ...` talks to a router that runs (control.hpp): no EAL, no ports.
+    if (argc >= 2 && !std::strcmp(argv[1], "ctl")) return control_client(argc - 2, argv + 2);
     if (argc == 2 && !std::strcmp(argv[1], "--version")) {
         std::printf("natrouter " NR_VERSION " (%s)\n", rte_version());
         return 0;
@@ -594,10 +638,15 @@ int main(int argc, char** argv) {
             else std::printf("%s network %s/%d", sd == LAN ? "LAN" : "WAN", a, __builtin_popcount(n.mask));
             if (cfg.nports > 2) std::printf(" on the %s port", g_port_name[n.port].c_str());
             std::printf(": ");
-            if (!n.tag.vid) std::printf("untagged frames\n");
-            else if (!n.tag.outer) std::printf("VLAN %u, priority %u\n", n.tag.vid, n.tag.prio);
-            else std::printf("VLAN %u inside VLAN %u (outer tag type 0x%04x), priority %u\n", n.tag.vid, n.tag.outer,
-                             cfg.outer_tpid, n.tag.prio);
+            char prio[40];
+            if (n.tag.dscp) std::snprintf(prio, sizeof prio, "priority from DSCP");
+            else std::snprintf(prio, sizeof prio, "priority %u", n.tag.prio);
+            if (!n.tag.vid) std::printf("untagged frames");
+            else if (!n.tag.outer) std::printf("VLAN %u, %s", n.tag.vid, prio);
+            else std::printf("VLAN %u inside VLAN %u (outer tag type 0x%04x), %s", n.tag.vid, n.tag.outer, cfg.outer_tpid, prio);
+            // The name a firewall rule calls a LAN network by (net NAME), when there is a choice.
+            if (sd == LAN && cfg.nlan > 1) std::printf("; in the rules: net %s", n.name.c_str());
+            std::printf("\n");
             if (sd != WAN) continue;
             const Uplink& up = cfg.wan[i];
             if (up.tag.vid && (up.dhcp_prio >= 0 || up.nd_prio >= 0)) {
@@ -643,7 +692,13 @@ int main(int argc, char** argv) {
         std::printf("when a better uplink is alive again, existing mappings %s\n",
                     cfg.failback_move ? "move back to it at once" : "stay where they are");
     }
-    if (cfg.nlan > 1) std::printf("the %u LAN networks are not routed to each other\n", cfg.nlan);
+    if (cfg.nlan > 1) {
+        if (!cfg.lan_routing) std::printf("the %u LAN networks are not routed to each other\n", cfg.nlan);
+        else
+            std::printf("the %u LAN networks are routed to each other (%s); each worker follows the direction of a flow it "
+                        "receives, nothing of it is shaped\n", cfg.nlan,
+                        cfg.fw.has(FW_LAN) ? "the lan rules say who may open a flow to whom" : "no lan rule: any host to any host");
+    }
 
     if (cfg.v6) {
         char a[INET6_ADDRSTRLEN], b[INET6_ADDRSTRLEN];
@@ -742,6 +797,43 @@ int main(int argc, char** argv) {
         std::printf("telemetry: OTLP metrics to %s every %u s\n", cfg.otlp_endpoint.c_str(), cfg.otlp_interval_s);
     }
 
+    // The control socket (control.hpp). A path that cannot be listened on is a
+    // start error: whoever set it counts on it.
+    Control control;
+    if (!cfg.control_socket.empty()) {
+        std::string err;
+        if (!control.open(cfg.control_socket, err)) {
+            std::fprintf(stderr, "control-socket %s: %s\n", cfg.control_socket.c_str(), err.c_str());
+            die("the control socket cannot be opened");
+        }
+        std::printf("control socket %s (natrouter ctl -s %s help)\n", cfg.control_socket.c_str(), cfg.control_socket.c_str());
+    }
+    ControlHooks hooks;
+    hooks.apply = [](RuleSet& next) {
+        // Worker 0 takes the set at its next round and says when every
+        // worker runs with it. A router whose workers do not go round (it is
+        // stopping) is not waited for; a set that worker 0 has taken is.
+        const uint32_t before = g_sh.rules_done.load();
+        g_sh.rules_new.store(&next);
+        g_sh.ctl_ask.store(true);
+        for (const uint64_t t0 = clock_ms(); g_sh.rules_done.load() == before; rte_delay_us_sleep(100))
+            if ((clock_ms() - t0 > 2000 || g_sh.stop.load()) && g_sh.rules_new.exchange(nullptr)) return false;
+        return true;
+    };
+    hooks.stats = [&workers, &shapers] {
+        char* text = nullptr;
+        size_t len = 0;
+        FILE* f = open_memstream(&text, &len);
+        if (!f) return std::string();
+        print_stats(workers, shapers, f);
+        std::fclose(f);
+        std::string s(text, len);
+        std::free(text);
+        return s;
+    };
+    g_sh.tow.store(minute_of_week());
+    uint64_t time_state = cfg.fw.time_state(g_sh.tow.load());
+
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     std::signal(SIGUSR1, on_usr1);
@@ -777,7 +869,24 @@ int main(int argc, char** argv) {
     uint32_t alive = cfg.all_up();
     bool stalled = false;
     while (!g_sh.stop.load()) {
-        rte_delay_us_sleep(100000);
+        // A tenth of a second, or less when someone talks to the control socket.
+        if (cfg.control_socket.empty()) rte_delay_us_sleep(100000);
+        else control.serve(g_sh, hooks, 100);
+        // The time the rules with hours go by. When one of them begins or
+        // ends to apply, the workers look at their sessions again: a flow
+        // does not outlive the hours it was allowed in. (The rules are read
+        // here and changed by worker 0 only while hooks.apply waits for it.)
+        if (const uint32_t tow = minute_of_week(); tow != g_sh.tow.load(std::memory_order_relaxed)) {
+            g_sh.tow.store(tow, std::memory_order_relaxed);
+            if (const uint64_t ts = cfg.fw.time_state(tow); ts != time_state) {
+                time_state = ts;
+                g_sh.review_ask.store(true);
+                g_sh.ctl_ask.store(true);
+            }
+        } else if (cfg.fw.timed()) {
+            time_state = cfg.fw.time_state(tow);  // rules that came through the control socket: no review of their own
+        }
+        if (print_fw_log(workers)) std::fflush(stdout);
         bool link_changed = false;
         for (unsigned p = 0; p < cfg.nports; p++) {
             rte_eth_link link{};
@@ -854,6 +963,8 @@ int main(int argc, char** argv) {
     rte_eal_mp_wait_lcore();
     // What worker 0 said and did on its way out: a lease given back is no longer in the file.
     for (char line[EventLog::LEN]; g_sh.events.take(line);) std::printf("%s\n", line);
+    print_fw_log(workers);
+    control.close();
     if (!cfg.lease_file.empty()) save_leases(cfg, false);
     print_stats(workers, shapers);
     if (exporting) exporter.run(workers, shapers, link_up, link_mbps);  // the final values

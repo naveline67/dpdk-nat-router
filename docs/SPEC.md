@@ -8,11 +8,13 @@ uplinks by priority and weight, and a watch that moves them off a dead
 one (section 3, "Several uplinks, and networks on any port"). Several
 worker cores each own a private NAT table and a private IPv6
 session table; an optional extra core shapes traffic. Port forwards, a DMZ
-host and firewall rules are settings read at start, from a configuration
-file or the command line; a LAN host may also ask the router for a public
+host and firewall rules are settings, from a configuration file or the
+command line, and can be changed while the router runs through a control
+socket; a LAN host may also ask the router for a public
 port itself (NAT-PMP, PCP). Each port may
 be on an 802.1Q VLAN, with a priority or two stacked tags, and the LAN port may
-carry several networks, each on its own VLAN with its own subnet.
+carry several networks, each on its own VLAN with its own subnet, routed
+to each other when asked.
 
 This document started from three design conversations (a single-core NAT
 starter with ARP, a multi-core RSS design for endpoint-independent mapping on
@@ -56,6 +58,8 @@ service, and the build for another machine.
 | 18 | Every lcore polls all the time, as a DPDK program does: each worker and the shaper keep a core at 100 % with or without traffic. | A worker or the shaper that has had nothing to do for a while sleeps between two rounds of its loop, up to `idle-sleep` microseconds at a time (100 by default; 0 = never). Under traffic it polls as before (section 3, "Idle sleep"). | On a home line the router is idle most of the day, and five busy cores are heat and noise for nothing: on TAP devices each lcore went from 100 % to 2.4 % of a core. The price is a wait of one sleep at most for the first packet after a quiet moment. A plain timed sleep, not receive interrupts: a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers. |
 | 19 | The addresses of an uplink are settings: the WAN address, its gateway and the LAN's IPv6 prefix are fixed at start, and everything computed from them (who owns which public port, each worker's pools) is computed once. The MAC address is the card's. | An uplink may take its IPv4 address by DHCP, the LAN's IPv6 prefix by DHCPv6 prefix delegation and its IPv6 gateway from the provider's router advertisement, with clients built into the router; the MAC address of its port, the options these clients send and the 802.1p priority of their messages are settings (section 3, "Addresses from the provider"). | Without it the router cannot replace the box of a provider that gives addresses by DHCP, and some providers answer only to what looks like their box (its MAC address, its options, a priority on DHCP). A client outside the router is not possible: a port taken by DPDK has no kernel interface for `dhclient` to use. The price is settings that change while the workers run. They are written by one worker while the others wait between two rounds of their loop, so the packet path still reads them as plain fields; a changed public address ends every mapping on that uplink, as it does on any NAT. |
 | 20 | A packet from the WAN is judged by where it goes: its source address is not looked at. A new mapping takes the public port at the head of its worker's queue, so the ports come in the order of the pool. A session is a session, whoever caused it: one table and one set of TCP states for all. | A WAN port does not hear a source address that is on the inside, the router's own, or no host's. The public port of a new mapping is chosen at random among the free ones. The sessions that packets from outside create take half of a worker's table at most, and a TCP connection opened from outside is kept 30 s until the outside has acknowledged the answer of the LAN host (section 4, "What the outside may not do"). | A review of the router as the gateway of a home, where anyone can send to the WAN port (2026-12-13). Three things cost the sender little and the LAN much: packets under made-up sources to an open mapping filled a worker's session table, and the LAN hosts then got no new flow; a public port could be told from the one before it, which is most of what a forged DNS answer or a forged reset needs; and a forward or the DMZ host passed on packets that claimed to come from the LAN or from the router. |
+| 21 | The LAN networks do not reach each other. Routing them is one of two things: forwarding without state, which is easy and cannot tell who opened a flow, or sessions, which need both directions of a flow on one worker. | With `lan-routing on` they are routed, always with state, and no packet changes worker for it: each worker keeps the half of a flow that it receives, and the two workers of a flow tell each other with small notes over the hand-off ring that it exists, that the other end answers and that it is closing (section 3, "Between LAN networks"). | A rule that lets the main network open flows to the guests and not the reverse has to know who opened a flow. The LAN key steers by source address and port, so the two directions of a flow between two LAN hosts arrive on two workers, and one worker cannot be given both without passing every packet of one direction between cores: ordinary traffic on the hand-off rings, which the requirement of section 3 rules out. A note is a few bytes when a flow opens, when its state changes and every 5 s of traffic. |
+| 22 | Forwards, the DMZ host and the rules are read at start and never change (amendment 14: "a rule that never changes can be read by both"). A forward added at run time was refused in amendment 15 for two reasons: a table that changes under the workers, and a public port taken from the pool of a worker that may be using it. | They change through a control socket (section 4, "Rules and forwards that change while the router runs"). The main lcore makes the new set beside the one in use; worker 0 puts it in place while every other worker waits between two rounds of its loop; each worker then takes the public ports of the forwards out of its pools and looks at its sessions again under the new rules. | A restart to change one rule ends every flow of the house and asks the provider for the addresses again. The way was already there since amendment 19: settings written by one worker while the others wait, read as plain fields on the packet path. The two reasons of amendment 15 are answered by it: nothing reads the table while it is exchanged, and a mapping that holds the public port of a new forward is ended on its own worker. A port a host asks for itself is still a pinned mapping, not a forward. |
 
 ## 3. Threads and ownership
 
@@ -251,8 +255,9 @@ port each on its own VLAN, or on other ports ("Several uplinks, and
 networks on any port", below).
 
 ```
---wan-vlan VLAN      --lan-vlan VLAN      --lan-net VLAN=ADDR/LEN[,ADDR6/LEN] [port=P]
-VLAN = [OUTER.]ID[:PRIO]                  --lan-net untagged=ADDR/LEN[,ADDR6/LEN] port=P
+--wan-vlan VLAN      --lan-vlan VLAN      --lan-net VLAN=ADDR/LEN[,ADDR6/LEN] [port=P] [name=NAME]
+VLAN = [OUTER.]ID[:PRIO|:dscp]            --lan-net untagged=ADDR/LEN[,ADDR6/LEN] port=P [name=NAME]
+--lan-routing on|off
 ```
 
 - `--lan-vlan` and `--wan-vlan` tag the networks of `--lan-ip` and
@@ -262,7 +267,14 @@ VLAN = [OUTER.]ID[:PRIO]                  --lan-net untagged=ADDR/LEN[,ADDR6/LEN
   it is always on a VLAN; `port=P` puts it on another port, where it may
   also be `untagged`.
 - `ID` is the VLAN, 1 to 4094. `PRIO`, 0 to 7, is the priority written in
-  the tags of every frame sent on that network (default 0).
+  the tags of every frame sent on that network (default 0). `dscp` in its
+  place takes the priority of each frame from its packet ("Priority from
+  DSCP", below).
+- A LAN network has a name, for the rules that name a network (section 4,
+  "Firewall rules") and for the messages: `name=NAME`, or else `lan` for
+  the network of `--lan-ip`, `vlan20` (`vlan7-40` with two tags) for one
+  on a VLAN, `lan2`, `lan3`... for an untagged one on another port. Two
+  networks with one name are refused.
 - `OUTER.ID` is two stacked tags, e.g. `--wan-vlan 100.832:6`: VLAN 100
   outside, VLAN 832 inside, priority 6 in both. The inner tag has
   EtherType 0x8100. The outer one has 0x88a8, or 0x8100 with
@@ -296,11 +308,12 @@ Several networks on the LAN port:
 - All of them go out through the same NAT, the same public address and
   the same port pools. Inbound packets, forwards and the DMZ host reach a
   host on whichever network its address belongs to.
-- **They are not routed to each other**: a packet from one LAN network to
-  an address of another is dropped (`not_for_us`), IPv4 and IPv6. The
-  public address is the one way across: a host reaches a forward, the DMZ
-  host or (with `eif`) a mapping of another network through it, like a
-  host outside would.
+- **They are not routed to each other unless `--lan-routing on` says so**
+  ("Between LAN networks", below). Without it a packet from one LAN
+  network to an address of another is dropped (`not_for_us`), IPv4 and
+  IPv6, and the public address is the one way across: a host reaches a
+  forward, the DMZ host or (with `eif`) a mapping of another network
+  through it, like a host outside would.
 - A ping to any LAN address of the router is answered on the network it
   came from. Time Exceeded comes from the router's address on the sender's
   network.
@@ -308,8 +321,8 @@ Several networks on the LAN port:
   VLAN, with its prefix. A network without one gets none and its IPv6
   packets are dropped. The link-local address of the LAN port is the same
   on all of them. IPv6 is on as soon as one LAN network has a prefix.
-- Firewall rules, forwards and the DMZ host name hosts by address; no
-  option names a network.
+- Forwards and the DMZ host name hosts by address. A firewall rule may
+  name a network instead (`from net guests`).
 
 How it is built:
 
@@ -381,10 +394,191 @@ Not verified:
 - Reception without promiscuous mode on port 1 (the untagged control
   frames did not all come back either).
 
-Not built: routing between the LAN networks; a priority taken from the
-packet (DSCP) instead of one per network; more than two tags; tag
-insertion, removal or filtering by the NIC; rules or forwards that name a
-network instead of addresses.
+Not built: more than two tags; tag insertion, removal or filtering by the
+NIC; forwards that name a network instead of addresses.
+
+#### Priority from DSCP
+
+`--lan-vlan 10:dscp`, `--wan-vlan 832:dscp`, `--lan-net 20:dscp=...`: the
+priority in the tags of a frame sent on that network is the class
+selector of its packet, the three high bits of the DSCP field (IPv4: the
+TOS byte; IPv6: the traffic class). DSCP 46 (EF) gives priority 5, DSCP
+0 gives 0. With two tags both carry it.
+
+- It is read where the tag is written (`Shared::tag`, `dscp_prio`), from
+  the packet as it leaves: the router does not change DSCP, so this is
+  the field as the sender wrote it. A frame that is not IP (ARP) gets 0.
+- A frame of the router's own that has a priority of its own (the DHCP
+  messages of an uplink, `wan-dhcp-prio`) keeps it.
+- Nothing else uses the priority: the shaper does not look at DSCP, and
+  the priority of a received frame is ignored as before.
+- Whose word it is: on a LAN network, the LAN host's for what goes
+  between LAN networks and the Internet's for what comes in; on an
+  uplink, the LAN host's. A provider that polices by priority sees what
+  any LAN host chose to write. A fixed priority is the setting for an
+  uplink where that matters.
+
+Verified, on TAP devices (`tests/e2e-lan.sh`, the tag read on the bare
+tap): to VLAN 20, an IPv4 packet with DSCP 46 priority 5, one without
+priority 0, an IPv6 packet with DSCP 26 priority 3, and an answer from
+the far host with DSCP 46 priority 5; on an uplink on VLAN 832, 5 and 0.
+Unit tests: every class, both families, two tags, a frame that is not IP,
+a frame with its own priority, the fixed priority untouched. Not
+verified: on the X710, where no VLAN tag has gone through the router at
+all.
+
+### Between LAN networks
+
+```
+--lan-routing on       --fw "lan allow|deny ... [from net NAME] [to net NAME] ..."
+```
+
+Off by default: each LAN network reaches the Internet and nothing else,
+as before. With `lan-routing on` a host of one LAN network reaches the
+hosts of the others, IPv4 and IPv6, through the router: nothing is
+translated, the hop limit goes down by one. The `lan` rules (section 4,
+"Firewall rules") say who may open a flow to whom; without any, every
+host may open a flow to every other.
+
+What is carried, and what is not:
+
+- TCP, UDP and echo (ping), each as a flow with the states and idle
+  timeouts of the NAT. The answers of a flow pass whatever the rules say
+  about their direction: a rule judges who opens.
+- ICMP errors (IPv4: unreachable, time exceeded, parameter problem;
+  IPv6: types 1 to 4) when the packet they quote belongs to a flow that
+  exists, and the error goes to the host that sent that packet. They
+  never open or refresh a flow.
+- IPv4 fragments: the first fragment is judged like a whole packet, the
+  later ones follow it as they do through the NAT (section 4,
+  "Fragments").
+- Not carried: other protocols (`unsupported`), IPv6 fragments and
+  packets with extension headers (`frag`, `unsupported`), as through the
+  IPv6 firewall. Multicast and broadcast stay on their network.
+- An address of the router on another network is the router: a ping to
+  it is answered, nothing is forwarded. The network and broadcast
+  addresses of another network are dropped (`not_for_us`).
+- A host still cannot use an address of another network than its own
+  (`spoof`), and the Time Exceeded for a packet that ends at the router
+  comes from the router's address on the sender's network.
+- Nothing between LAN networks goes through the shaper: it limits the
+  line to the provider, and this traffic never leaves the house.
+- A packet for a host that is on the sender's own network is not
+  forwarded (`not_for_us`): the router sends no redirects.
+
+How it is built (`src/lan.cpp`):
+
+- The two directions of a flow between hosts A and B arrive on two
+  workers in general: the LAN key steers a packet by its source address
+  and port (steering, above), so A's packets go to the worker of A's
+  endpoint and B's to the worker of B's. No packet is passed between
+  them for that (amendment 21).
+- Each worker has one more session table, of the kind the IPv6 firewall
+  uses (`Fw6`, IPv4 addresses kept as `::ffff:a.b.c.d`), and keeps in it
+  the *half* of a flow that it receives: "inside" is the host whose
+  packets come to this worker, "remote" the host they go to. A flow is
+  two halves, one on each of two workers, or both on one worker when the
+  hash says so. The statistics count halves.
+- A worker that opens a half sends a *note* to the worker of the other
+  half: a few bytes in a buffer over the hand-off ring (EtherType 0x88B5,
+  never sent on a wire), with the flow and the TCP flags of the packet.
+  The worker that gets it opens its own half, marked as opened by the
+  other end, or brings the state of its half up to date. Notes follow
+  when the state of a half changes (the other end answered, a FIN, a
+  reset) and every 5 s while packets go by, so the two halves expire
+  together and a TCP connection closes on both. A note is counted in
+  `lan_note`, not in `handoff`.
+- A packet that finds no half is not judged at once. The note that
+  would open its half may be in the ring while the packet itself is in
+  the burst of the port, which is read first. The packet is kept (64 per
+  worker and round at most) until the rings have been read at the end of
+  the same round, and only when there is still no half is it the first
+  packet of a new flow, for the `lan` rules to judge. The note of a flow
+  is put in the ring before the packet that opened it is sent, so an
+  answer cannot overtake it.
+- A note that would open a half is judged again by the worker that gets
+  it, under the rules of that moment. Without that, a note on its way
+  while the rules change could open again what the new rules had just
+  ended.
+- An ICMP error names its flow by the packet it quotes; the half that
+  the answers of that flow come to is on the worker of the quoted
+  packet's destination, so an error received by another worker is handed
+  to it (`handoff`, `icmp_err`). This is the one kind of traffic between
+  LAN networks that crosses cores, like ICMP errors through the NAT.
+- Routing is on or off for the whole router; the table exists on each
+  worker only when it is on, and the packet path to and from the
+  Internet does not look at it.
+
+What it costs, and its limits:
+
+- A flow takes an entry on each of two workers, in tables of
+  `--max-sessions` entries each, apart from the NAT's and the IPv6
+  firewall's. A worker whose table is full drops the new flow
+  (`no_session`).
+- The flows are followed even when there is no `lan` rule at all: the
+  rules may come later through the control socket, and must then find
+  who opened what.
+- Only TCP says in a packet who opens. A TCP packet that is not a SYN
+  and has no half (the router restarted, or the rules ended the
+  connection) passes only where the rules let either end open towards
+  the other, and the same holds for a note about such a packet; a SYN
+  with an ACK is such a packet too. So between two networks without a
+  one-way rule a connection survives a restart of the router, as it does
+  through the NAT, and under a one-way rule it does not: a connection
+  that a change of the rules ended is not back with the next packet of
+  the end that may still open. Refused packets of that kind are counted
+  in `lan` among the firewall drops, and not reported by `log`.
+- UDP and echo have no such word. After a change of the rules that
+  forbids A to open towards B, a flow A had opened is ended on both
+  workers, and A's packets are refused; but a packet of B on the same
+  ports, coming after, is the first packet of a flow of B's when B may
+  open towards A, and A's packets then pass as its answers.
+- A first fragment is judged at once, not kept for the end of the round:
+  the first fragment of an answer that overtakes its note is judged as a
+  new flow, and dropped when the rules do not let that side open.
+- The same for what goes beyond the 64 packets kept in a round: only
+  packets without a half are kept, so first packets, and the 65th of one
+  worker in one round is judged without waiting for the notes.
+
+Verified:
+
+- Unit tests (the real worker code, a simulated NIC with the LAN key, 4
+  workers): flows of each kind in both families with the two halves on
+  two workers and on one; no hand-off for TCP and UDP; an answer in the
+  same burst as the note; TCP closing on both halves; the idle timeouts;
+  rules that let one side open and not the other; TCP packets from the
+  middle of a connection with and without a one-way rule; ICMP errors
+  for a flow and for none; fragments; what is not carried; the spoof
+  check; routing off.
+- `tests/e2e-lan.sh`, three LAN networks in three namespaces on one TAP
+  device (one untagged, VLAN 20, VLAN 30), kernel stacks as hosts: ping
+  both ways in both families, a flood of 2000 pings without a loss,
+  20 MB over TCP in IPv4 and IPv6 with the file compared, 40 downloads
+  at once, UDP, a 4000-byte datagram in fragments both ways, Time
+  Exceeded from the router, port unreachable from a closed port of the
+  other network, and two `lan` rules: the guests open nothing towards
+  the main network while it downloads 20 MB from them, and one port
+  closed in one direction. With `lan-routing off` the same hosts do not
+  reach each other.
+- That test shows the behaviour, not the steering. On a TAP device the
+  kernel chooses the queue of a packet, and sends a flow to the queue
+  the router last wrote that flow's packets from; with both ends of a
+  flow behind one TAP device that is one worker or the other in turn, so
+  about four packets in ten changed worker there (`handoff` 320,789 of
+  853,622 received). That TCP and UDP between LAN networks need no
+  hand-off on a card that hashes as the keys say is shown by the unit
+  tests only, on the simulated NIC.
+
+Not verified: anything on the X710 (it needs two LAN networks, so VLAN
+tags through the router on the card, which have never been tried: "Not
+verified" under "VLANs and LAN networks"); LAN networks on two ports of
+a card; speed (the benchmark has no flow between LAN networks); hosts
+that are separate machines.
+
+Not built: routing only between some of the networks (the rules do
+that); static routes to networks behind a LAN host; redirects; IPv6
+fragments and extension headers; multicast between networks (mDNS, SSDP:
+a printer or a television on another network is not found by name).
 
 ### Several uplinks, and networks on any port
 
@@ -489,8 +683,9 @@ Failover and failback:
 What belongs to one uplink:
 
 - A forward and the DMZ host: `@NAME`, the first uplink without it. They
-  are read-only rules (amendment 14), so nothing moves them: on a dead
-  uplink they are simply not reachable. The same public port may be
+  are rules, not mappings (amendment 14), so nothing moves them by
+  itself: on a dead uplink they are simply not reachable (the control
+  socket can put one on another uplink by hand). The same public port may be
   forwarded on each uplink, to the same host or to different ones. The
   answers of a forwarded endpoint leave by the forward's uplink, whichever
   uplink the host uses for its own traffic.
@@ -1709,11 +1904,18 @@ listening port.
 
 ### Firewall rules
 
-`--fw "out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port N[-M]]] [to ADDR[/LEN] [port N[-M]]]"`,
-as many as needed. `ADDR` is an IPv4 or IPv6 address or `any`.
+```
+--fw "out|in|lan allow|deny [tcp|udp|icmp|all] [from WHO [port N[-M]]] [to WHO [port N[-M]]]
+      [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]"
+WHO = ADDR[/LEN] | any | net NAME
+```
+
+As many as needed, 1024 at most. `ADDR` is an IPv4 or IPv6 address.
 
 - `out` rules judge what comes from the LAN, `in` rules what comes from the
-  WAN. In each list the first rule that matches decides.
+  WAN, `lan` rules what goes from one LAN network to another (section 3,
+  "Between LAN networks"). In each list the first rule that matches
+  decides.
 - A rule sees a packet as the LAN host sends or receives it: the inside
   address and port on one end, the remote ones on the other. An `in` rule
   for a forward of public port 8080 to port 80 of a host matches
@@ -1747,6 +1949,196 @@ as many as needed. `ADDR` is an IPv4 or IPv6 address or `any`.
   sent back to the sender.
 - A packet hairpinned to a forward or to the DMZ host is judged by the `in`
   rules like one from outside; its source is the public address.
+
+Conditions that are not in the packet (2026-12-13; they were item 8 of
+section 8):
+
+- `net NAME` in the place of an address: the hosts of that LAN network
+  (its name: section 3, "VLANs and LAN networks"), IPv4 and IPv6. It is
+  the network the packet came in on or goes out to, not a comparison of
+  addresses, though the two agree since a source is only accepted on the
+  network of its subnet. It names the inside end: after `from` in an
+  `out` rule, after `to` in an `in` rule, after either in a `lan` rule.
+  A network must exist when the rule is read; a name that no network has
+  is refused.
+- `via UPLINK`: the flow leaves or arrives by that uplink (`wan` when
+  there is one). Not in a `lan` rule. For an `out` rule the uplink is
+  the one already chosen for the host: a rule does not choose an uplink
+  (that is `uplink-rule`).
+- `time [DAYS] [HH:MM-HH:MM]`: the rule exists only at these times. Days
+  are `mon` to `sun`, a range (`mon-fri`, `fri-mon`) or a list
+  (`sat,sun`); without days, every day; without hours, the whole day.
+  The end is not included. Hours that pass midnight (`22:00-07:00`)
+  belong to the day they begin on: `fri 22:00-07:00` is Friday evening
+  and Saturday morning. The time is the local time of the machine, with
+  its time zone and its summer time, read by the main lcore ten times a
+  second (the workers get the minute of the week as one number,
+  `Shared::tow`). A machine with a wrong clock has wrong hours: nothing
+  in the router sets the clock.
+- `limit N/s`, `N/m` or `N/h`, optionally `burst B`: the rule decides no
+  more than N packets in that time, with B at once after a quiet moment
+  (default: N). Beyond that it does not match, and the rules after it
+  decide: an `allow` with a limit is followed by the `deny` that takes
+  the rest, or by nothing when the rest may pass (which only makes sense
+  with `log`). Only on `allow` rules; 64 rules with a limit at most. As
+  rules judge what starts a flow, the limit is one of new flows (new
+  connections, new UDP exchanges, each new `ping` command), except for a
+  forward and the DMZ host, whose every packet is judged: there it is a
+  limit of packets.
+- **A limit is per worker.** Each worker has its own count (a token
+  bucket), since a count shared between workers would be written by
+  all of them on the packet path. From the WAN, and from one LAN host,
+  the flows spread over the workers by their ports, so `limit 6/m` lets
+  through up to 6 a minute on each worker, 24 with four. Seen from one
+  remote host trying one port it is less regular: it depends on which
+  workers its source ports fall on.
+- `log`: each packet the rule decides, allowed or refused, is reported
+  as a line of the router's output:
+  `fw: in deny tcp 203.0.113.9:51234 -> 192.168.10.5:22 (rule 3)`, with
+  the number the rule has in `natrouter ctl fw list`. A worker writes
+  nothing itself: it leaves a small record in a queue of its own (256
+  records) that the main lcore prints, and no more than `fw-log-rate` of
+  them in a second (default 20, per worker); the rest is counted (`log
+  lines lost`). Addresses are those the rule saw: the inside address of
+  the LAN host, not the public one.
+
+Built in `src/rules.cpp` (the rules, `Firewall::match_extra`) and
+`src/policy.cpp` (what a worker gives them: `Worker::fw_judge`). The
+cost: a router without rules of a direction does not call the rules for
+it, as before; the benchmark, which has no rules, counts the same
+instructions per packet as before these conditions within 4, either
+way (section 8).
+
+Verified: unit tests for each condition alone and together, in both
+families, the hours at their edges and across midnight and the end of
+the week, the buckets, the log queue and its rate; `tests/e2e-lan.sh`
+for a rule by network, one by uplink, one by time (refusing inside its
+minutes, another one silent outside its hours, and the first one ending
+by itself with the minute), a limit of 3 a minute (of 40 connections at
+once 12 pass: 3 on each of the 4 workers) and the log lines of a `deny`
+and of an `allow` rule. Not verified: a change of summer time; a rule by
+uplink with two uplinks outside the unit tests.
+
+### Rules and forwards that change while the router runs
+
+```
+control-socket PATH              natrouter ctl [-s PATH] COMMAND...
+```
+
+With `control-socket` the router listens on a Unix socket, and
+`natrouter ctl` (the same program, which then starts no EAL) sends it
+one command and prints the answer:
+
+```
+fw list | fw add RULE | fw insert N RULE | fw del N | fw flush
+forward list | forward add SPEC[@UPLINK] | forward del tcp|udp|both:PUBLIC[-LAST][@UPLINK]
+dmz show | dmz ADDR[@UPLINK] | dmz off
+stats | help
+```
+
+- A rule and a forward are written as in the configuration. `fw list`
+  numbers the rules of the three lists together, in the order they were
+  given; `fw insert N` puts a rule before rule N, `fw del N` removes
+  rule N. `stats` prints the statistics as SIGUSR1 does, to the caller.
+- The exit status of `natrouter ctl` is 0 when the router took the
+  command, 1 when it refused it (the reason is printed), 2 when no
+  router answers on the socket. Without `-s` the socket is
+  `/run/natrouter/control`, the path of the service.
+- What is checked at start is checked here: a forward or a DMZ host
+  that is not a host of a LAN network, a public port another forward
+  has, UDP port 68 of an uplink that takes its address by DHCP, a
+  network or an uplink nobody has. A refused command changes nothing.
+- **A change lasts until the router stops.** The configuration file is
+  not written: what should stay goes into the file as well.
+- The protocol is one line in, lines out, the last one `ok` or `error:
+  ...`, one command per connection, so `socat` or a few lines of any
+  language do as well as `natrouter ctl`.
+- Who may: the socket is created for its owner only (mode 0600), and the
+  router runs as root. There is no other check: whoever can write to
+  the socket can open the firewall.
+- A socket file left by a router that died is replaced at start. One
+  that another process still answers on is a start error, as is a path
+  that holds something else than a socket.
+
+How a change is made (amendment 22):
+
+- Everything about the socket runs on the main lcore, between two
+  looks at the statistics (it waits there instead of sleeping): a
+  command is parsed and checked there, on a copy of the rules and
+  forwards in use (`RuleSet`), with the same code as at start.
+- The main lcore then leaves the new set for worker 0
+  (`Shared::rules_new`). Worker 0 exchanges it with the set in use
+  inside `Shared::change`, the gate of amendment 19: every other worker
+  is between two rounds of its loop and has said so. Exchanging two
+  sets moves a few pointers; nothing is allocated or freed by a worker,
+  and the old set goes back to the main lcore, which frees it.
+- No worker reads the rules while they are exchanged, and none needs a
+  lock or an atomic to read them afterwards: the packet path is the one
+  of before.
+- The main lcore waits for worker 0 to say it is done (2 s at most; a
+  router whose workers do not go round answers `error`), then answers
+  the caller. The change is printed in the router's output (`control:
+  fw add ...`).
+- Each worker, at its next round (`Worker::resync`): takes the public
+  ports of the forwards out of its pools and gives back those of
+  removed forwards; ends a mapping of its own that holds the public
+  port of a new forward, with its sessions, even one its host had asked
+  for (`--portmap`): the forward now owns that port; empties the counts
+  of the limits; and starts looking at its sessions again.
+
+Sessions after a change:
+
+- A flow that the rules now refuse is ended, not left to run out: each
+  worker goes through its session tables (NAT, IPv6 firewall, between
+  LAN networks) and asks the rules again for each session, as for its
+  first packet: with the direction it was opened in, without using up
+  a limit, without reporting anything. A session of the NAT or between
+  LAN networks is ended when the answer is `deny`; an IPv6 session
+  opened from outside when it is no longer `allow`.
+- This is paced: a share of the table each millisecond, the whole table
+  within about a second, so a change of the rules does not stop a
+  worker. Until a session has been looked at, its packets pass.
+- An ended session is gone as if it had run out: the next packet of
+  the flow is a first packet, which the rules refuse. Nothing is sent
+  to either end (no reset). Counted in `sessions ended by a change of
+  the rules`.
+- A flow of a forward or of the DMZ host has no session: the new rules
+  judge its next packet.
+- The same review runs when a rule with `time` begins or ends: the main
+  lcore sees that what the rules say has changed with the minute, and
+  asks worker 0 for a review without a new set. A rule that begins ends
+  the flows it refuses; one that ends has nothing to end.
+- What a review does not do: bring anything back (a flow that was
+  refused starts again with its next first packet), or end a flow
+  because of a limit.
+
+Verified:
+
+- Unit tests: each command and each refusal; the socket itself with a
+  client (its mode, a dead socket replaced, a live one refused,
+  something that is not a socket left alone, a path nobody listens
+  on); a set taken by worker 0; pools after a forward comes and goes; a
+  mapping that held the port; sessions ended in the three tables and
+  kept when the rules still allow them; a rule with hours that begins;
+  a note between LAN networks that is late; a TCP connection between
+  LAN networks that the rules ended and its other end goes on sending
+  on.
+- `tests/e2e-lan.sh`, through `natrouter ctl` on a running router with
+  kernel traffic: a rule added and removed (a ping refused, then
+  answered again); a rule inserted before the others that silences a
+  TCP connection in use; rules by network, by uplink, by time, with a
+  limit; a forward and the DMZ host added (a connection from outside
+  arrives) and removed (it no longer does); the refusals and the three
+  exit statuses; `stats`; the socket's mode, its removal at stop, and a
+  start over a dead socket.
+
+Not verified, not built: the service with the socket (the unit has the
+directory, `tests/systemd-test.sh` does not use it); anything on the
+X710; changes to anything but rules, forwards and the DMZ host
+(uplinks, timeouts, shaper rates still need a restart); writing the
+changes back to a file; reading the rules again from the file on a
+signal; a group or a second user for the socket; several commands in
+one change (two `fw add` are two reviews).
 
 ### IPv6: forwarding and firewall
 
@@ -1925,8 +2317,10 @@ gives them (section 3, "Addresses from the provider").
 - A value that is not valid stops the start; in a file the message names
   the file and the line. Numbers are checked strictly (`30s` is refused,
   it used to be read as 30), and so is an argument that is not an option.
-- The file is read at start only. Changing forwards or rules still means
-  a restart (section 8, item 5).
+- The file is read at start only. Forwards, the DMZ host and the rules
+  can be changed afterwards through the control socket (section 4,
+  "Rules and forwards that change while the router runs"); the file is
+  not written by it, and every other setting still means a restart.
 - Two settings size the packet buffers: `lan-mtu` (how long a frame is)
   and `mbufs` (how many buffers); section 3, "Jumbo frames on the LAN".
 
@@ -2096,6 +2490,48 @@ end-to-end test through kernel network namespaces and TAP devices):
   TCP connection opened from outside. Unit tests only, plus the three
   end-to-end tests on TAP devices passing as before; nothing on the X710.
 
+- rules and forwards changed while the router runs, rule conditions,
+  routing between LAN networks and the priority from DSCP, 2026-12-13
+  (amendments 21 and 22; they were items 5, 6 and 8 of the list below):
+  - the control socket and `natrouter ctl` for the rules, the forwards
+    and the DMZ host (section 4, "Rules and forwards that change while
+    the router runs");
+  - rules by LAN network, by uplink and by time, with a limit, with a
+    log of what they decide (section 4, "Firewall rules");
+  - `lan-routing` and the `lan` rules (section 3, "Between LAN
+    networks");
+  - `VLAN:dscp` (section 3, "Priority from DSCP").
+
+  Each of these sections says what was verified and what was not. In
+  short: unit tests (46,650 checks in all, 1,194 more than before) and a
+  new end-to-end test on TAP devices, `tests/e2e-lan.sh` (103 checks).
+  Of the older tests, `tests/e2e-dualwan.sh` (37 checks),
+  `tests/e2e-dhcp.sh` (102) and `tests/systemd-test.sh` pass with it.
+  `tests/e2e-netns.sh` passed whole in 7 runs of 9 on the final build
+  (142 checks); in the two others one section failed whole because the
+  router's TAP device was not there (the telemetry section, then the two
+  with the shaper), which is how the start race described under the
+  idle sleep above shows. Its router log was not kept in those two runs,
+  and the seven runs made to catch it again all passed, so that it was
+  the same race is likely, not shown. No section that failed uses the
+  control socket or `lan-routing`. The new test waits for the router's
+  last line of start before it moves the devices, as that item says
+  `start_router` should, and lost no router in 5 runs.
+  **Nothing of it on the X710**,
+  and routing between LAN networks cannot be tried there before VLAN
+  tags have gone through the router on the card at all. Cost on the
+  packet path, in instructions per packet (`build/bench 3 instr`, before
+  → after): IPv4 out 1265.6 → 1267.6, IPv4 in 1000.2 → 999.2, IPv6 out
+  1271.3 → 1274.3, IPv6 in 1245.3 → 1241.3. The benchmark has no rule
+  and no flow between LAN networks: these numbers say that a router
+  which uses none of this pays nothing for it, not what a rule or such
+  a flow costs, which is not measured. The first build cost 40
+  instructions more per IPv4 packet, and none of them was new work: the
+  compiler had been inlining the test of the look-ahead's guess at the
+  head of `Nat::session`, and stopped when the program grew. That test
+  is now in the header (`Nat::session`, with `Nat::session_lookup`
+  behind it), as `track` and `touch` already were for the same reason.
+
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
 prefixes (two-port live test, item 1 below; no IPv6 from the Internet, see
@@ -2179,16 +2615,14 @@ Not built yet, in the order I would do them:
 4. **Several public addresses**, port parity, per-host session limits.
 5. **WAN address by PPPoE** (by DHCP it is built: section 3, "Addresses
    from the provider"; what that leaves open is listed there, first of
-   all a run on the X710 and against a real provider), a control socket
-   (forwards and rules are fixed at start today).
+   all a run on the X710 and against a real provider). The control
+   socket that was here is built (section 4, "Rules and forwards that
+   change while the router runs"); item 12 has what it leaves open.
 6. A jumbo frame through the X710 itself (section 3: the setting is built
    and the card accepts it, but no long frame has crossed it; it needs the
-   switch and a LAN host set to the same MTU). **Routing between the LAN
-   networks**, which are isolated from each other today: stateless
-   forwarding is easy, but rules that let one network open flows to
-   another and not the reverse need sessions, and the two directions of
-   such a flow arrive on the LAN port on two different workers. Priority
-   taken from DSCP.
+   switch and a LAN host set to the same MTU). Routing between the LAN
+   networks and the priority from DSCP, which were here, are built
+   (section 3, "Between LAN networks" and "Priority from DSCP"; item 12).
 7. **A DMZ host with sessions**, which would remove the limit described in
    section 4. It needs both directions of the DMZ host's traffic on one
    worker, that is `inside(DMZ host, p)` equal to the owner of public port
@@ -2197,7 +2631,8 @@ Not built yet, in the order I would do them:
    bits for the DMZ host's address. Not attempted: it changes keys that
    were verified on the card. Forwards cannot be helped the same way, since
    their two port numbers differ.
-8. Rules by interface or by time, logging of refused packets, rate limits.
+8. Rules by interface or by time, logging, rate limits: built (section 4,
+   "Firewall rules"; item 12).
 9. **Port mappings on request, what remains.** A run on the X710 (add a
    request and an inbound connection to `tests/live-two-port-test.sh`).
    PCP for IPv6, which opens a port in the firewall instead of making a
@@ -2207,7 +2642,7 @@ Not built yet, in the order I would do them:
    nothing else (game consoles, Windows): SSDP and SOAP over HTTP need a
    TCP server, which the router does not have; the way would be
    `miniupnpd` on a kernel interface fed by the router, giving its orders
-   through the control socket of item 5. Its `AddAnyPortMapping` fits a
+   through the control socket (built since). Its `AddAnyPortMapping` fits a
    pinned mapping; `AddPortMapping` names the public port, and would get
    it one time in `workers`, or need a forward added at run time
    (amendment 15).
@@ -2247,6 +2682,25 @@ Not built yet, in the order I would do them:
    the address and undefined-behaviour sanitizers, with the end of every
    buffer poisoned, without a report; that build was a scratch one and is
    not in the tree.
+12. **The control socket, the rules and the LAN networks, what
+   remains** (built 2026-12-13, on TAP devices only). First a run on the
+   X710: `natrouter ctl` in `tests/live-two-port-test.sh` (a forward
+   added and removed, a rule with `log`), then two LAN networks on VLANs
+   with `lan-routing`, which is also the first run of VLAN tags through
+   the router on the card; `rss_mismatch` must stay 0 and `handoff` must
+   not grow with TCP or UDP between the networks. Then, in the order I
+   would take them:
+   the service with the socket in `tests/systemd-test.sh`; a limit that
+   is one count for the router and not one per worker (it needs a count
+   the workers share, or the main lcore dealing out shares); a limit per
+   source address, which is what a limit on a port open to the Internet
+   is usually wanted for; the changes written back to a file, or the
+   file read again on a signal; other settings through the socket
+   (timeouts, the shaper's rates, `portmap`); multicast between LAN
+   networks for discovery (an mDNS and SSDP relay); IPv6 fragments and
+   extension headers between LAN networks; what a rule or a flow
+   between LAN networks costs per packet, which needs them in the
+   benchmark; a group for the socket instead of root alone.
 
 ## 9. Operation
 

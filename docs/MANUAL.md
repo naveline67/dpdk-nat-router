@@ -9,10 +9,12 @@ endpoint-independent mapping, one private NAT table per worker core, ARP,
 ICMP, hairpinning, port forwards and a DMZ host, ports opened at a host's
 request (NAT-PMP, PCP), fragments translated without reassembly. IPv6 is forwarded
 untranslated behind a stateful firewall, with neighbour discovery and
-router advertisements. Firewall rules cover both. An optional FQ-CoDel
+router advertisements. Firewall rules cover both, and can be changed
+while the router runs. An optional FQ-CoDel
 traffic shaper runs on its own core. Each port can be on an 802.1Q VLAN,
 with a priority or two stacked tags, and a LAN port can carry several
-networks, each on its own VLAN with its own subnet.
+networks, each on its own VLAN with its own subnet, routed to each other
+when asked.
 
 It can have several uplinks (dual WAN, up to four): the LAN hosts are
 shared between them by priority and weight, tied to one by rules, and moved
@@ -62,6 +64,8 @@ meson configure build -Db_lto=true -Db_ndebug=true
 sudo tests/e2e-netns.sh         # real traffic through TAP devices and network namespaces
 sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sharing, rules, failover, failback
 sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation, against a made-up provider (3 minutes)
+sudo tests/e2e-lan.sh           # three LAN networks routed to each other, and rules, forwards and the DMZ host
+                                # changed through the control socket (2 minutes)
 
 # the same end-to-end test without root, inside a user namespace
 unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
@@ -577,9 +581,45 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   accepts only frames that carry exactly them; without a VLAN it uses
   untagged frames. Other frames are counted as `wrong_vlan`.
 
-  All LAN networks go out through the same NAT. They are not routed to
-  each other, and a host's address is only accepted on the VLAN of its
-  subnet. At start the router lists its networks and their tags. With
+  `dscp` in the place of the priority (`832:dscp`, `--lan-net
+  20:dscp=192.168.20.1/24`) takes the priority of each frame from its
+  packet: the three high bits of the DSCP field, so DSCP 46 (EF) goes
+  out with priority 5 and an unmarked packet with 0. The router does not
+  change DSCP itself, and the shaper does not look at it. On an uplink
+  this lets every LAN host choose the priority the provider sees.
+
+  A LAN network has a name, which the firewall rules use (`from net
+  guests`): `name=` after the network, as in `--lan-net
+  "20=192.168.20.1/24 name=guests"`. Without one it is `lan` for the
+  network of `--lan-ip`, `vlan20` for one on VLAN 20, `lan2` and so on
+  for an untagged one on another port.
+
+  All LAN networks go out through the same NAT, and a host's address is
+  only accepted on the VLAN of its subnet. They are not routed to each
+  other unless `--lan-routing on` is given:
+
+  ```sh
+      --lan-net "20=192.168.20.1/24 name=iot" \
+      --lan-net "30=192.168.30.1/24 name=guests" \
+      --lan-routing on \
+      --fw "lan deny from net guests" \
+      --fw "lan allow tcp from net iot to 192.168.10.5 port 8883" \
+      --fw "lan deny from net iot to net lan"
+  ```
+
+  The hosts of the LAN networks then reach each other through the
+  router, IPv4 and IPv6, untranslated. `lan` rules say who may open a
+  flow to whom, first match decides, and the answers of a flow always
+  pass: above, the guests reach the Internet only, the main network
+  reaches everything, and the IoT network reaches one port of one host
+  of the main network. Without `lan` rules every host reaches every
+  other. Carried: TCP, UDP, ping and the ICMP errors about them, IPv4
+  fragments. Not carried: other protocols, IPv6 fragments, multicast (so
+  no discovery by name, mDNS or SSDP, across networks). Traffic between
+  LAN networks is never shaped. The statistics get a `between LAN
+  networks:` line: packets forwarded, flows (each counted on the two
+  workers that see it), and the notes the workers sent each other about
+  them (SPEC, section 3, "Between LAN networks"). At start the router lists its networks and their tags. With
   stacked tags on an X710 it puts the port in double-VLAN mode, without
   which the card does not steer such frames (SPEC, section 3; read the
   open point about port 1 in section 8 first).
@@ -648,9 +688,11 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   request:` line: granted, refused, dropped, and how many are held (SPEC,
   section 4, "Port mappings on request").
 
-  A rule is `out|in allow|deny [tcp|udp|icmp|all] [from ADDR[/LEN] [port
-  N[-M]]] [to ADDR[/LEN] [port N[-M]]]`. `out` judges what the LAN sends,
-  `in` what arrives from the WAN; the first matching rule decides, and a
+  A rule is `out|in|lan allow|deny [tcp|udp|icmp|all] [from WHO [port
+  N[-M]]] [to WHO [port N[-M]]]`, then any of the conditions below. `WHO`
+  is `ADDR[/LEN]`, `any` or `net NAME`. `out` judges what the LAN sends,
+  `in` what arrives from the WAN, `lan` what goes from one LAN network to
+  another (with `--lan-routing on`); the first matching rule decides, and a
   rule names the LAN host by its inside address and port. Rules judge what
   starts a flow: the answers of an accepted flow always pass. Without a
   matching rule IPv4 is accepted (from the WAN only a forward, the DMZ
@@ -660,6 +702,57 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   session: every one of their packets is judged, in both directions. The
   statistics get a `rules:` line with packet and drop counts. The details,
   and one limit of the DMZ host, are in the SPEC, section 4.
+
+  What a rule may add after its addresses, in this order or any other:
+
+  ```sh
+      --fw "out deny from net guests to any time mon-fri 22:00-07:00" \
+      --fw "in allow tcp to any port 22 limit 6/m log" \
+      --fw "in deny tcp to any port 22 log" \
+      --fw "out deny udp to any port 53 via lte"
+  ```
+
+  | Condition | Meaning |
+  |---|---|
+  | `net NAME` instead of an address | the hosts of that LAN network: after `from` in an `out` rule, after `to` in an `in` rule, after either in a `lan` rule |
+  | `via UPLINK` | only flows that leave or arrive by that uplink (`wan` when there is one). Not in a `lan` rule |
+  | `time [DAYS] [HH:MM-HH:MM]` | only at these times. Days: `mon` ... `sun`, a range (`mon-fri`), a list (`sat,sun`); none = every day. Hours that pass midnight belong to the day they begin on. The machine's local time |
+  | `limit N/s`, `N/m`, `N/h` `[burst B]` | on `allow` rules: the rule lets that many new flows through, B at once (default N), and does not match beyond, so the rules after it decide. **Counted by each worker for itself**: with four workers up to four times N pass. For a forward and the DMZ host it counts packets |
+  | `log` | each packet the rule decides is a line of the router's output (the journal, as a service): `fw: in deny tcp 203.0.113.9:51234 -> 192.168.10.5:22 (rule 3)`. At most `--fw-log-rate` lines a second from each worker (default 20); the rest is counted as `log lines lost` |
+
+  A rule that names a network or an uplink comes after the line that
+  defines it. When a rule with `time` begins, the flows it refuses are
+  ended, within about a second.
+- Forwards, the DMZ host and the rules changed while the router runs.
+  With `--control-socket PATH` the router listens on a Unix socket, for
+  root only, and `natrouter ctl` talks to it (`-s PATH` when it is not
+  `/run/natrouter/control`, the path the service has a directory for):
+
+  ```sh
+  natrouter ctl fw list                          # the rules, numbered
+  natrouter ctl fw add in deny tcp to any port 23 log
+  natrouter ctl fw insert 1 out deny from 192.168.10.66     # before rule 1
+  natrouter ctl fw del 4
+  natrouter ctl fw flush                         # every rule away
+  natrouter ctl forward list
+  natrouter ctl forward add tcp:8080:192.168.10.5:80        # as the forward setting, @UPLINK included
+  natrouter ctl forward del tcp:8080             # by protocol and public ports
+  natrouter ctl dmz 192.168.10.9                 # or: dmz off, dmz show
+  natrouter ctl stats                            # the statistics, here instead of in the router's output
+  natrouter ctl help
+  ```
+
+  It exits with 0 when the router took the command, 1 when it refused it
+  (with the reason), 2 when no router answers. A command is checked as
+  the configuration is at start, and a refused one changes nothing.
+  **A change lasts until the router stops: the configuration file is not
+  written.** Put there what should stay. After a change the flows that
+  the new rules refuse are ended within about a second (counted as
+  `sessions ended by a change of the rules`); nothing else is disturbed,
+  and no flow is lost as it would be by a restart. A new forward takes
+  its public port from whichever LAN host was using it. Other settings
+  cannot be changed this way (SPEC, section 4, "Rules and forwards that
+  change while the router runs").
 - `build/natrouter -- --help` lists every setting.
 
 **Before binding a NIC to DPDK, check it is not the one the machine is
@@ -700,13 +793,15 @@ above).
 | Metric (OpenTelemetry name) | In Prometheus | Attributes |
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
-| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `tx_drop`, `fw_in`, `no_uplink`, `no_addr`, ...) |
-| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, ...) |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `tx_drop`, `fw_in`, `fw_lan`, `no_uplink`, `no_addr`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
 | `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
 | `natrouter.nat.ports.free`, `.limit` | `natrouter_nat_ports_free`, `..._limit` | `worker`, `protocol` (`tcp`, `udp`, `icmp`), `uplink` (`wan` when there is one). Public ports of the worker's pool that no mapping holds, and the size of the pool: at 0 free the worker refuses new inside endpoints (`no_port`) |
 | `natrouter.ipv6.sessions` | `natrouter_ipv6_sessions` | `worker`; with IPv6 on |
+| `natrouter.lan.sessions` | `natrouter_lan_sessions` | `worker`; with `lan-routing on`. Flows between LAN networks, the direction of each that the worker receives: a flow counts on two workers |
+| `natrouter.sessions.cut` | `natrouter_sessions_cut_total` | `worker`. Sessions ended because the rules changed or a rule with hours began |
 | `natrouter.uplink.up` | `natrouter_uplink_up` | `uplink` (its name). 1 while it is found alive; with several uplinks |
 | `natrouter.uplink.mappings` | `natrouter_uplink_mappings` | `worker`, `uplink`; with several uplinks |
 | `natrouter.port.packets`, `natrouter.port.io` | `natrouter_port_packets_total`, `natrouter_port_io_bytes_total` | `port` (`lan`, `wan`; with more ports `lan2`, ... and the name of the uplink), `direction` |
@@ -779,6 +874,10 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
   systemd makes for it (`StateDirectory=`): the place for the leases of
   uplinks by DHCP (`lease-file /var/lib/natrouter/leases`, section
   "Run").
+- `/run/natrouter` is made for the control socket (`control-socket
+  /run/natrouter/control` in the configuration): `sudo natrouter ctl fw
+  list` then reaches the running service. Lines of rules with `log` go
+  to the journal with the rest of the output.
 
 ## Install on another machine
 
@@ -838,7 +937,10 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/worker6.cpp` | IPv6 packet path: neighbour discovery, router advertisements, firewall, forwarding |
 | `src/nat.cpp` | per-worker mappings, sessions, port pools, expiry, connection tracking |
 | `src/fw6.cpp` | per-worker IPv6 firewall sessions |
-| `src/rules.cpp` | port forwards, DMZ host and firewall rules: parsing and lookup, read-only at run time |
+| `src/rules.cpp` | port forwards, DMZ host and firewall rules: parsing and lookup |
+| `src/policy.cpp` | what a worker does with the rules: networks, uplinks, hours, limits, the log, a new set taken from the control socket, sessions looked at again |
+| `src/lan.cpp` | packets between LAN networks (`lan-routing`): the half of a flow each worker keeps, the notes between workers |
+| `src/control.cpp` | the control socket and `natrouter ctl` |
 | `src/uplink.cpp` | several uplinks: which one a LAN host uses, and the watch that tells the alive ones from the dead |
 | `src/portmap.cpp` | port mappings a LAN host asks for: NAT-PMP and PCP requests, answers, announcements |
 | `src/dhcp.cpp` | addresses from the provider: the DHCP client, the DHCPv6 prefix delegation client, the IPv6 gateway learnt from its advertisement |

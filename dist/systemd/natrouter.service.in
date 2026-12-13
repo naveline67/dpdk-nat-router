@@ -35,8 +35,9 @@ TimeoutStopSec=30
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
 # DPDK keeps its runtime files in /run/dpdk, shared with any other DPDK
-# program of the machine.
-RuntimeDirectory=dpdk
+# program of the machine. /run/natrouter is for the control socket
+# (control-socket /run/natrouter/control, where `natrouter ctl` looks).
+RuntimeDirectory=dpdk natrouter
 RuntimeDirectoryPreserve=yes
 # /var/lib/natrouter, the one place the router may write to: the leases of
 # its uplinks, kept from one run to the next (lease-file).

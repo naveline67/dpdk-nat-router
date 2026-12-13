@@ -133,6 +133,7 @@ struct NatStats {
     uint64_t port_exhausted = 0, sess_full = 0;
     uint64_t in_full = 0;    // sessions refused to packets from outside: their share of the table was full
     uint64_t map_moved = 0;  // mappings orphaned: their endpoint went to another uplink
+    uint64_t sess_cut = 0;   // sessions ended by a review of the rules (Nat::review)
 };
 
 class Nat {
@@ -157,8 +158,17 @@ public:
     // the table (outside_full), so that whoever sends packets to a mapping
     // that is open to the outside, under as many source addresses as it
     // likes, cannot take the room of the flows the LAN hosts open.
+    // The check of the guess is here, in the code of the caller, on purpose:
+    // it is what nearly every packet of a burst ends with, and whether the
+    // compiler would cut it out of a function in nat.cpp by itself changed
+    // with the size of the rest of the program (30 instructions per packet).
     Session* session(Proto p, PubRef pub, rte_be32_t remote_ip, rte_be16_t remote_port,
-                     bool create, uint64_t now, const Session* guess = nullptr, bool from_outside = false);
+                     bool create, uint64_t now, const Session* guess = nullptr, bool from_outside = false) {
+        if (guess && guess->used && guess->remote_ip == remote_ip && guess->remote_port == remote_port &&
+            guess->public_port == ref_port(pub) && guess->proto == p && guess->up == ref_up(pub))
+            return &ses_[guess - ses_.data()];
+        return session_lookup(p, pub, remote_ip, remote_port, create, now, from_outside);
+    }
     bool outside_full() const { return in_used_ >= in_max_; }
     uint32_t sessions_from_outside() const { return in_used_; }
     // Takes a mapping away from its inside endpoint, which is about to get
@@ -190,6 +200,31 @@ public:
     // Expires idle sessions. Scans a slice of the table per millisecond tick;
     // full == true scans everything (tests, shutdown).
     void expire(uint64_t now, bool full = false);
+    // The forwards changed while the router runs (control socket). A public
+    // port that a forward publishes now leaves this worker's pool, and the
+    // mapping that held it ends with its sessions; a port that no forward
+    // publishes any more comes back to the pool. Not on the packet path.
+    void sync_reserved();
+    // The rules changed, or a rule with hours began or ended to apply: every
+    // session is looked at again, a share of the table at each call, and the
+    // ones `denied` says so of are ended (Worker::review). denied gets the
+    // session and its mapping, which names the inside endpoint.
+    void review_start() { review_left_ = static_cast<uint32_t>(ses_.size()); }
+    bool reviewing() const { return review_left_ != 0; }
+    template <class F> void review(uint32_t budget, F&& denied) {
+        const uint32_t n = static_cast<uint32_t>(ses_.size());
+        for (; budget && review_left_; budget--, review_left_--) {
+            const uint32_t idx = review_cur_;
+            review_cur_ = review_cur_ + 1 >= n ? 0 : review_cur_ + 1;
+            const Session& s = ses_[idx];
+            if (!s.used) continue;
+            const Mapping& m = maps_[s.up][s.proto][s.public_port];
+            if (m.used == M_LIVE && denied(s, m)) {  // an orphan is on its way out already
+                remove(idx);
+                st.sess_cut++;
+            }
+        }
+    }
 
     // Pins the mapping of an inside endpoint until until_ms, creating it when
     // there is none: it then stays without sessions, and nat_in accepts new
@@ -237,9 +272,12 @@ private:
         }
     };
     void remove(uint32_t idx);
+    Session* session_lookup(Proto p, PubRef pub, rte_be32_t remote_ip, rte_be16_t remote_port, bool create, uint64_t now,
+                            bool from_outside);
     size_t fill_pool(unsigned up);  // the free ports of an uplink from the table of owners; returns how many are this worker's
     void free_mapping(Proto p, PubRef pub);
     bool take(Proto p, PubRef pub);  // takes one given port out of the pool, if it is there
+    static bool pull(PortFifo& f, uint16_t port);  // takes a port out of a queue of free ports, wherever it is in it
     Mapping& map(Proto p, PubRef pub) { return maps_[ref_up(pub)][p][ref_port(pub)]; }
     void add_mapping(Proto p, PubRef pub, rte_be32_t ip, rte_be16_t port);
     void drop_pin(unsigned i);
@@ -262,6 +300,10 @@ private:
     uint32_t free_head_ = UINT32_MAX;
     uint32_t sess_used_ = 0, maps_used_ = 0;
     uint32_t in_used_ = 0, in_max_ = 0;  // sessions created from outside: how many, and at most
+    // Per uplink, TCP and UDP: one bit per port of this worker's pool that a
+    // forward keeps out of it (sync_reserved compares with the forwards of the moment).
+    std::vector<uint64_t> resv_[MAX_WAN][2];
+    uint32_t review_left_ = 0, review_cur_ = 0;
     Rng rng_;
     uint32_t cursor_ = 0;
     uint64_t last_tick_ = 0;
