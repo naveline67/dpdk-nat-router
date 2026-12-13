@@ -679,7 +679,11 @@ Failover and failback:
   (a metered LTE line) until it ends.
 - A pinned mapping (NAT-PMP, PCP) is orphaned like the others and is no
   longer pinned. The host learns the new public address and port when it
-  renews, and the announcement of the public address is repeated.
+  renews. A NAT-PMP renewal uses the uplink that an address query
+  selects, even with `failback keep`. PCP can keep a live backup because
+  it includes the address in the mapping reply. A move checks the old
+  pin's nonce before releasing it. Both protocols refuse a grant while
+  the chosen uplink is waiting for its DHCP address.
 
 What belongs to one uplink:
 
@@ -893,9 +897,12 @@ reply that takes the prefix back and gives another one is a change.
 a number that does not fit (N of 1 or more in a delegated /64) leaves
 that network without IPv6, and the router says so. The router
 advertisements carry what is left of the lifetimes of the delegation
-(the RFC 4861 defaults for a static prefix, as before). When the prefix
-changes or goes, the hosts are told at once, and for two hours the old
-/64 is advertised with a preferred lifetime of 0, so that they stop
+(the RFC 4861 defaults for a static prefix, as before). A renewal
+triggers an early advertisement if the previous preferred or valid
+lifetime could expire before the next advertisement or the provider
+shortens either deadline. When the prefix changes or goes, the hosts
+are told at once. For two hours the router advertises the old /64
+with a preferred lifetime of 0, so that the hosts stop
 using addresses the provider no longer routes (RFC 9096). A packet from
 outside for a part of the delegated prefix that is on no network is
 dropped, not sent back to the provider, who would send it again.
@@ -2333,7 +2340,9 @@ stats | help
   not written: what should stay goes into the file as well.
 - The protocol is one line in, lines out, the last one `ok` or `error:
   ...`, one command per connection, so `socat` or a few lines of any
-  language do as well as `natrouter ctl`.
+  language do as well as `natrouter ctl`. The newline must arrive within
+  250 ms and fit within 4096 bytes including the command. An incomplete
+  command changes nothing.
 - Who may: the socket is created for its owner only (mode 0600), and the
   router runs as root. There is no other check: whoever can write to
   the socket can open the firewall.
@@ -2360,12 +2369,12 @@ How a change is made (amendment 22):
   router whose workers do not go round answers `error`), then answers
   the caller. The change is printed in the router's output (`control:
   fw add ...`).
-- Each worker, at its next round (`Worker::resync`): takes the public
-  ports of the forwards out of its pools and gives back those of
-  removed forwards; ends a mapping of its own that holds the public
-  port of a new forward, with its sessions, even one its host had asked
-  for (`--portmap`): the forward now owns that port; empties the counts
-  of the limits; and starts looking at its sessions again.
+- At its next round each worker (`Worker::resync`) updates the public
+  port pools when forwards change. It retires mappings, pins and sessions
+  if a forward takes their public port or a forward or the DMZ setting
+  takes their inside endpoint. This keeps replies on the public port the
+  sender used. Each rule change resets rate limits and starts a review
+  of the remaining sessions.
 
 Sessions after a change:
 
@@ -2540,7 +2549,10 @@ Router advertisements (LAN only, `--ra off` disables them):
 
 - Enabled per direction with `--shape-up` / `--shape-down` (Mbit/s).
 - Workers classify and rewrite the packet completely, then enqueue it with a
-  flow hash. The shaper core only queues and transmits.
+  flow hash. All IPv4 fragments use the addresses and protocol alone
+  because only the first fragment contains ports. Fragmented flows with
+  the same addresses and protocol therefore share a queue. The shaper
+  core only queues and transmits.
 - FQ-CoDel: 1024 flow queues, quantum 1514 bytes, target 5 ms, interval
   100 ms, hard limit 10240 packets (the packet is taken from the fattest flow).
 - Token bucket: burst of 4 ms of traffic (minimum 3200 bytes), per-packet
@@ -3096,12 +3108,13 @@ The counters of the statistics are also pushed as OpenTelemetry metrics
   built from counters that already exist. What is given up: the protobuf
   encoding, gRPC, TLS, compression, retries with back-off. A collector on
   the machine provides all of them when they are needed.
-- **On the main lcore only.** The workers do not know telemetry exists.
-  The main lcore reads their counters from outside, exactly as it does to
-  print the statistics (plain 64-bit reads of values one other core
-  writes), builds the document and sends it with a deadline of one second
-  for the whole exchange. A dead endpoint therefore costs the main lcore
-  at most one second per interval, and nothing on the packet path.
+- **Export on the main lcore.** Each worker and the shaper publish a
+  snapshot between rounds every 5 ms. If the main lcore is copying a
+  snapshot, that update can be skipped. A final update at shutdown waits
+  for the reader. Both statistics and telemetry use these snapshots.
+  The main lcore builds the document and sends it with a deadline of one
+  second for the whole exchange. A dead endpoint therefore costs the
+  main lcore at most one second per interval, and nothing on the packet path.
 - **Cumulative sums and gauges.** Every counter is a monotonic sum with
   the start of the process as its start time, which is what Prometheus
   wants; table sizes, link state and the shaper's backlog are gauges.

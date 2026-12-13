@@ -59,7 +59,9 @@ bool nic_says_good(const rte_mbuf* m) {
 // flow that the sender cannot compute (hash.hpp), so that nobody can put
 // packets of its own into the queue of someone else's flow on purpose.
 uint32_t flow_hash(const uint8_t* ip) {
-    const bool ports = ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP;
+    // Only the first fragment contains ports. Use the same key for the whole datagram.
+    const bool ports = !(ld16(ip + IPH_FRAG) & RTE_BE16(0x3fff)) &&
+                       (ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP);
     return keyed_hash(ld<uint64_t>(ip + IPH_SRC), static_cast<uint64_t>(ports ? ld32(ip + (ip[0] & 0xf) * 4) : 0) << 8 | ip[IPH_PROTO]);
 }
 
@@ -96,9 +98,11 @@ Worker::Worker(unsigned id_, Shared& sh, int socket)
             }
     for (unsigned u = 0; u < MAX_WAN; u++) addr_seen_[u] = sh.addr_gen[u];
     rules_seen_ = sh.rules_gen;
+    snat_seen_ = sh.snat_gen;
     review_seen_ = sh.review_gen;
     gen_ = sh.gen.load() - 1;
     resync();
+    publish_stats(true);
 }
 
 // What this worker keeps of the settings that change while the router runs
@@ -138,9 +142,12 @@ void Worker::resync() {
     // Other rules and forwards (Worker::rules_apply): the public ports of the
     // forwards leave this worker's pools and those of the forwards that are
     // gone come back, and the limits count from nothing.
+    if (snat_seen_ != sh_.snat_gen) {
+        snat_seen_ = sh_.snat_gen;
+        nat.sync_reserved();
+    }
     if (rules_seen_ != sh_.rules_gen) {
         rules_seen_ = sh_.rules_gen;
-        nat.sync_reserved();
         for (FwBucket& b : lim_) b = FwBucket{};
     }
     // The rules decide otherwise than they did: every session is looked at again (Worker::review).
@@ -655,12 +662,17 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
     } else {
         PubRef pub = nat.find_out(f.proto, inside_ip, f.key_port, hint_->pp);
         if (unlikely(c.nwan > 1)) {  // the mapping stays on its uplink, moves to another, or the host has none
-            const int to = uplink_of(f.proto, inside_ip, pub);
+            const int to = uplink_of(inside_ip, pub);
             if (to < 0) return drop(m, st.no_uplink);
             up = static_cast<unsigned>(to);
         }
         // An uplink that waits for its address (dhcp.cpp) carries nothing yet.
         if (unlikely(!c.wan[up].nat_ip)) return drop(m, st.no_addr);
+        if (unlikely(pub && ref_up(pub) != up)) {
+            nat.orphan(f.proto, pub);
+            pub = 0;
+            st.failover++;
+        }
         Session* s = pub ? nat.session(f.proto, pub, dst, rport, false, now_, hint_->s) : nullptr;
         if (!s) {  // a new flow: the rules decide, then it gets its state
             if (!fw_pass(FW_OUT, f.proto, inside_ip, f.key_port, dst, rport, up, m->vlan_tci)) return rte_pktmbuf_free(m);
@@ -1313,6 +1325,27 @@ unsigned Worker::poll(uint64_t now) {
     return took;
 }
 
+void Worker::publish_stats(bool final) {
+    WorkerSample s;
+    s.st = st;
+    s.id = id;
+    s.sessions = nat.sessions_in_use();
+    s.mappings = nat.mappings_in_use();
+    s.pins = nat.pins_in_use();
+    s.sessions6 = fw6.sessions_in_use();
+    s.lan_sessions = lan.sessions_in_use();
+    s.cut = nat.st.sess_cut + fw6.cut + lan.cut;
+    s.doubted = nat.st.end_doubted + fw6.end_doubted;
+    for (unsigned u = 0; u < sh_.cfg.nwan; u++) {
+        s.mappings_on[u] = nat.mappings_on(u);
+        for (int p = 0; p < P_COUNT; p++) {
+            s.free_ports[u][p] = nat.free_ports(static_cast<Proto>(p), u);
+            s.pool_ports[u][p] = nat.pool_ports(static_cast<Proto>(p), u);
+        }
+    }
+    stats.publish(s, final);
+}
+
 int Worker::run() {
     const Config& c = sh_.cfg;
     now_ = clock_ms();
@@ -1336,12 +1369,17 @@ int Worker::run() {
     // end, and the timers are looked at once a round, asleep or not.
     Idle idle(c.idle_sleep_us, clock_ns());
     if (idle.on()) idle_thread_setup();
+    uint64_t next_stats = 0;
     while (!sh_.stop.load(std::memory_order_relaxed)) {
         // Worker 0 is about to write a change of the settings (Shared::change).
         if (const uint32_t seq = sh_.pause_seq.load(); unlikely(seq & 1)) wait_out(seq);
         const uint64_t ns = clock_ns(), now = ns / 1000000;
         alive_ms.store(now, std::memory_order_relaxed);
         const unsigned took = poll(now);
+        if (unlikely(now >= next_stats)) {
+            publish_stats();
+            next_stats = now + STATS_INTERVAL_MS;
+        }
         if (const uint64_t nap = idle.after_round(ns, took != 0)) {
             const uint64_t t0 = clock_ns();
             idle_sleep(nap);
@@ -1357,6 +1395,7 @@ int Worker::run() {
         for (unsigned n = 0; n < c.nlan; n++) send_ra(n, 0);
         flush();
     }
+    publish_stats(true);
     return 0;
 }
 

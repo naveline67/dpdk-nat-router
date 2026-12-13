@@ -305,7 +305,7 @@ void Worker::wan4_set(unsigned up, rte_be32_t ip, rte_be32_t mask, rte_be32_t gw
         sh_.addr_gen[up]++;
         // The hosts that asked for port mappings lost them with the address:
         // a new epoch is what tells them (RFC 6886, 3.6).
-        sh_.start_ms = now_;
+        sh_.portmap_epoch_ms = now_;
     });
     sync();
     if (moved && !sh_.cfg.portmap.empty()) {
@@ -747,7 +747,12 @@ void Worker::ra_in(rte_mbuf* m) {
 // (plen 0). A network whose number does not fit in the prefix gets none.
 void Worker::pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s) {
     Config& c = sh_.cfg;
-    bool moved = false;
+    bool moved = false, refresh = false;
+    // RAs give lifetimes in whole seconds. Refresh before the last advertised
+    // deadline can pass between regular advertisements, or on a reduction.
+    auto needs_ra = [&](uint64_t old_end, uint64_t end) {
+        return end < old_end || (end > old_end && old_end <= next_ra_ + 1000 && end > now_);
+    };
     sh_.change(id, [&] {
         for (unsigned i = 0; i < c.nlan; i++) {
             Net& n = c.lan[i];
@@ -765,13 +770,16 @@ void Worker::pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t v
                 moved = true;
             }
             if (len && n.old6_until_ms && in6_match(n.old6, a, 64)) n.old6_until_ms = 0;  // the same prefix is back
-            n.valid6_ms = len ? RTE_MAX(after(now_, valid_s), uint64_t{1}) : 0;
-            n.pref6_ms = len ? RTE_MAX(after(now_, pref_s), uint64_t{1}) : 0;
+            const auto valid = len ? RTE_MAX(after(now_, valid_s), uint64_t{1}) : 0;
+            const auto pref = len ? RTE_MAX(after(now_, pref_s), uint64_t{1}) : 0;
+            if (len && (needs_ra(n.valid6_ms, valid) || needs_ra(n.pref6_ms, pref))) refresh = true;
+            n.valid6_ms = valid;
+            n.pref6_ms = pref;
         }
     });
     sync();
+    if (moved || refresh) next_ra_ = now_;
     if (moved) {  // the hosts are told at once, and twice more
-        next_ra_ = now_;
         ra_sent_ = 0;
         for (unsigned i = 0; i < c.nlan; i++) {
             const Net& n = c.lan[i];

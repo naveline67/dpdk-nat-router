@@ -27,11 +27,9 @@ constexpr unsigned DOWN_AFTER = 3, UP_AFTER = 3;
 // The uplink the mapping of an inside endpoint belongs on now. `pub` is the
 // mapping it has, 0 when it has none. A mapping stays on its uplink while
 // that uplink is alive (or, with --failback move, while it is the one the
-// host would be given today). When it has to move and there is an alive
-// uplink to move to, the mapping is orphaned and `pub` set to 0: the caller
-// makes a new one on the uplink returned. NO_UPLINK: a rule ties the host to
-// one uplink only, and that one is dead.
-int Worker::uplink_of(Proto pr, rte_be32_t host, PubRef& pub) {
+// host would be given today). The caller moves the mapping only once
+// the request is authorized and the target has an address.
+int Worker::uplink_of(rte_be32_t host, PubRef pub) const {
     const Config& c = sh_.cfg;
     const uint32_t alive = sh_.up_mask.load(std::memory_order_relaxed);
     if (!pub) return c.pick(host, alive);
@@ -41,22 +39,20 @@ int Worker::uplink_of(Proto pr, rte_be32_t host, PubRef& pub) {
     const int want = c.pick(host, alive);
     if (want == NO_UPLINK) return cur_alive ? cur : NO_UPLINK;
     // With every uplink dead pick() answers as if all were alive: nothing is gained by moving then.
-    if (want == cur || !(alive >> want & 1)) return cur;
-    nat.orphan(pr, pub);
-    pub = 0;
-    st.failover++;
-    return want;
+    return alive >> want & 1 ? want : cur;
 }
 
 // An echo request from the router's address on an uplink to the address
-// that stands for "the Internet behind it", sent to the gateway of that
-// uplink whatever the address: the question is whether this uplink leads
-// there. Not sent while the gateway itself is unknown.
+// that stands for "the Internet behind it". The watch already asks for the
+// gateway every round. A target on the link needs its own ARP request.
 void Worker::send_probe(unsigned up, uint16_t seq) {
     const Uplink& u = sh_.cfg.wan[up];
     rte_ether_addr mac;
     bool want;
-    if (!sh_.neigh.lookup(link_of(WAN, up), u.next_hop(u.probe), mac, now_, want)) return;
+    const auto hop = u.next_hop(u.probe);
+    const bool resolved = sh_.neigh.lookup(link_of(WAN, up), hop, mac, now_, want);
+    if (want && hop != u.gw) send_arp_req(WAN, up, hop);
+    if (!resolved) return;
     rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
     constexpr unsigned LEN = ETH + 20 + 8 + 24;
     auto* d = m ? reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, LEN)) : nullptr;

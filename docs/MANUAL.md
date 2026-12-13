@@ -372,7 +372,7 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   ```
 
   With four workers and the defaults that is 131,072 sessions and about
-  8,000 ports per protocol on each worker for one host. A LAN of one
+  8,000 ports per protocol and uplink on each worker for one host. A LAN of one
   machine, or of one machine that does nearly all the traffic (a server
   behind the router, a crawler), wants `--host-share 100`. `host_limit`
   growing names no host: look for the one with the most flows.
@@ -763,6 +763,12 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   them for a port. A mapping also counts in its host's share of the
   public ports (`--host-share`).
 
+  A mapping request needs a public address. While DHCP is pending the
+  client gets an error and can retry. NAT-PMP learns the address and port
+  separately, so a renewal follows the same uplink as an address query,
+  even with `--failback keep`. A fixed forward on another uplink can
+  be reported by PCP, which returns both values in one answer.
+
   A rule is `out|in|lan allow|deny [tcp|udp|icmp|all] [from WHO [port
   N[-M]]] [to WHO [port N[-M]]]`, then any of the conditions below. `WHO`
   is `ADDR[/LEN]`, `any` or `net NAME`. `out` judges what the LAN sends,
@@ -823,17 +829,21 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   **A change lasts until the router stops: the configuration file is not
   written.** Put there what should stay. After a change the flows that
   the new rules refuse are ended within about a second (counted as
-  `sessions ended by a change of the rules`); nothing else is disturbed,
-  and no flow is lost as it would be by a restart. A new forward takes
-  its public port from whichever LAN host was using it. Other settings
-  cannot be changed this way (SPEC, section 4, "Rules and forwards that
-  change while the router runs").
+  `sessions ended by a change of the rules`). A new forward also retires
+  any mapping and sessions that used its public port or its inside
+  endpoint. Making a host the DMZ host retires its dynamic mappings.
+  Other settings cannot be changed this way (SPEC, section 4, "Rules
+  and forwards that change while the router runs").
 - `build/natrouter -- --help` lists every setting.
 
 **Before binding a NIC to DPDK, check it is not the one the machine is
 using** (`ip route show default`).
 
 ## Telemetry
+
+Each worker and the shaper publish a copy of their counters every 5 ms
+and once more at shutdown. Printed statistics, `ctl stats` and telemetry
+use these copies. Different cores can report slightly different instants.
 
 The router pushes its counters as OpenTelemetry metrics: OTLP over HTTP with
 a JSON body, to a collector or straight to a Prometheus server. It is off

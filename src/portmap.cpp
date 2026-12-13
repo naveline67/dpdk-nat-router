@@ -37,7 +37,7 @@ constexpr uint16_t LOW_PORT = 1024;
 constexpr unsigned PCP_HDR = 24, PCP_MAP = 60, PCP_MAX = 1100;
 
 // Result codes of the two protocols.
-constexpr uint8_t PMP_REFUSED = 2, PMP_RESOURCES = 4, PMP_OPCODE = 5;
+constexpr uint8_t PMP_REFUSED = 2, PMP_NETWORK_FAILURE = 3, PMP_RESOURCES = 4, PMP_OPCODE = 5;
 constexpr uint8_t PCP_UNSUPP_VERSION = 1, PCP_NOT_AUTHORIZED = 2, PCP_MALFORMED_REQUEST = 3, PCP_UNSUPP_OPCODE = 4,
                   PCP_UNSUPP_OPTION = 5, PCP_MALFORMED_OPTION = 6, PCP_NO_RESOURCES = 8, PCP_UNSUPP_PROTOCOL = 9,
                   PCP_USER_EX_QUOTA = 10, PCP_ADDRESS_MISMATCH = 12;
@@ -193,6 +193,10 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
     uint16_t pub = 0;
     unsigned up = 0;  // the uplink of the mapping: its public address is the one in the answer
     uint32_t granted = 0;
+    // NAT-PMP returns the port and address in separate answers. A renewal
+    // must use the same choice as an address query, even with failback keep.
+    const int selected = pcp ? NO_UPLINK : c.pick(host, sh_.up_mask.load(std::memory_order_relaxed));
+    if (!pcp && !err && op == 0 && (selected < 0 || !c.wan[selected].nat_ip)) err = PMP_NETWORK_FAILURE;
     if (map && !life) {
         if (!all) {
             // (Not OK: the mapping was asked with a nonce, and this request has another, or none.)
@@ -221,20 +225,24 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
         StaticNat::Kind fixed = c.snat.active() ? c.snat.out(proto, host, rte_be_to_cpu_16(iport), pub, up) : StaticNat::NONE;
         if (fixed == StaticNat::CLASH) {
             err = refused;
-        } else if (fixed == StaticNat::NONE) {
-            // Not the endpoint of a forward and not the DMZ host, whose port is
-            // open already under the number just read: a mapping to pin, on
-            // the uplink the host uses now.
-            PubRef has = nat.find_out(proto, host, iport);
-            const int to = c.nwan > 1 ? uplink_of(proto, host, has) : 0;
-            up = to < 0 ? 0 : static_cast<unsigned>(to);
+        } else if (fixed != StaticNat::NONE) {
+            if (!c.wan[up].nat_ip || (!pcp && selected != static_cast<int>(up)))
+                err = pcp ? no_room : PMP_NETWORK_FAILURE;
+        } else {
+            const PubRef has = nat.find_out(proto, host, iport);
+            const int to = pcp ? uplink_of(host, has) : selected;
             if (rte_be_to_cpu_16(iport) < LOW_PORT) err = refused;
-            else if (to < 0) err = no_room;  // tied to an uplink that is dead
-            else switch (nat.pin(proto, host, iport, suggested, nonce, now_ + granted * 1000ull, pub, up)) {
-                case PinResult::OK: break;
-                case PinResult::NONCE: err = refused; break;  // a NAT-PMP request for a mapping PCP holds, too
-                case PinResult::QUOTA: err = pcp ? PCP_USER_EX_QUOTA : PMP_RESOURCES; break;
-                default: err = no_room;
+            else if (to < 0 || !c.wan[to].nat_ip) err = pcp ? no_room : PMP_NETWORK_FAILURE;
+            else {
+                up = static_cast<unsigned>(to);
+                switch (nat.pin(proto, host, iport, suggested, nonce, now_ + granted * 1000ull, pub, up)) {
+                    case PinResult::OK:
+                        if (has && ref_up(has) != up) st.failover++;
+                        break;
+                    case PinResult::NONCE: err = refused; break;
+                    case PinResult::QUOTA: err = pcp ? PCP_USER_EX_QUOTA : PMP_RESOURCES; break;
+                    default: err = no_room;
+                }
             }
         }
         if (err) pub = 0, granted = 0;
@@ -242,7 +250,7 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
     (err ? st.portmap_refused : st.portmap)++;
 
     // The answer, written over the request.
-    const uint32_t epoch = static_cast<uint32_t>((now_ - sh_.start_ms) / 1000);
+    const uint32_t epoch = static_cast<uint32_t>((now_ - sh_.portmap_epoch_ms) / 1000);
     unsigned rlen;
     if (pcp) {
         rlen = err ? RTE_MIN(RTE_MAX((n + 3) & ~3u, PCP_HDR), PCP_MAX) : map ? PCP_MAP : PCP_HDR;
@@ -268,8 +276,7 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
         d[3] = err;
         put32(d + 4, epoch);
         if (op == 0) {  // the public address: the one of the uplink the host uses now
-            const int to = c.pick(host, sh_.up_mask.load(std::memory_order_relaxed));
-            if (!err) put(d + 8, c.wan[to < 0 ? 0 : to].nat_ip);
+            if (!err) put(d + 8, c.wan[selected].nat_ip);
         } else if (rlen == 16) {
             put(d + 8, asked);
             put16(d + 10, pub);
@@ -310,7 +317,7 @@ void Worker::portmap_announce(uint64_t now) {
     now_ = now;
     pm_ann_next_ = now + (250ull << (10 - pm_ann_left_));
     pm_ann_left_--;
-    const uint32_t epoch = static_cast<uint32_t>((now - sh_.start_ms) / 1000);
+    const uint32_t epoch = static_cast<uint32_t>((now - sh_.portmap_epoch_ms) / 1000);
     uint8_t pmp[12] = {0, 128}, pcp[PCP_HDR] = {2, 0x80};
     put32(pmp + 4, epoch);
     put32(pcp + 8, epoch);
@@ -319,7 +326,8 @@ void Worker::portmap_announce(uint64_t now) {
         // The public address its hosts have now; with several uplinks they
         // may not all have the same, and each learns its own when it asks.
         const int to = c.pick(c.lan[i].ip, sh_.up_mask.load(std::memory_order_relaxed));
-        put(pmp + 8, c.wan[to < 0 ? 0 : to].nat_ip);
+        if (to < 0 || !c.wan[to].nat_ip) continue;
+        put(pmp + 8, c.wan[to].nat_ip);
         portmap_notify(i, pmp, sizeof pmp);
         portmap_notify(i, pcp, sizeof pcp);
     }

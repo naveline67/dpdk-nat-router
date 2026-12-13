@@ -151,15 +151,20 @@ struct SesKey { rte_be32_t rip; rte_be16_t rport; uint16_t pport; uint8_t proto;
 static_assert(sizeof(MapKey) == 8 && sizeof(SesKey) == 12);
 
 // What one inside host holds on a worker: the sessions it opened itself, and
-// its mappings in each protocol. No host may hold more than its share
+// its mappings in each uplink and protocol. No host may hold more than its share
 // (Config::host_share) of the worker's session table, nor of a pool of public
 // ports: a host that opens flows without end, by mistake or not, then stops
 // at its share and the other hosts still find room. Counted where a session
 // or a mapping is made or ends, never on the path of a packet that has one.
 struct HostUse {
     uint32_t sessions = 0;
-    uint32_t maps[P_COUNT] = {};
-    bool none() const { return !sessions && !maps[P_TCP] && !maps[P_UDP] && !maps[P_ICMP]; }
+    uint16_t maps[MAX_WAN][P_COUNT] = {};  // at most 65535 ports per pool
+    bool none() const {
+        if (sessions) return false;
+        for (const auto& pool : maps)
+            if (pool[P_TCP] || pool[P_UDP] || pool[P_ICMP]) return false;
+        return true;
+    }
 };
 
 struct NatStats {
@@ -245,8 +250,8 @@ public:
     void expire(uint64_t now, bool full = false);
     // The forwards changed while the router runs (control socket). A public
     // port that a forward publishes now leaves this worker's pool, and the
-    // mapping that held it ends with its sessions; a port that no forward
-    // publishes any more comes back to the pool. Not on the packet path.
+    // mappings whose public or inside endpoint is claimed end with their
+    // sessions. A port no longer published comes back to the pool.
     void sync_reserved();
     // The rules changed, or a rule with hours began or ended to apply: every
     // session is looked at again, a share of the table at each call, and the

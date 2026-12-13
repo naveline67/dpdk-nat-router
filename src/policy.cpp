@@ -78,6 +78,8 @@ void Worker::rules_apply() {
     if (!r && !again) return;
     sh_.change(id, [&] {
         if (r) {
+            const auto& old = sh_.cfg.snat;
+            if (old.dmz != r->snat.dmz || old.dmz_up != r->snat.dmz_up || old.fwd != r->snat.fwd) sh_.snat_gen++;
             std::swap(sh_.cfg.fw, r->fw);
             std::swap(sh_.cfg.snat, r->snat);
             sh_.rules_gen++;

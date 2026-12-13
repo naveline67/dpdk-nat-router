@@ -79,12 +79,12 @@ HostUse Nat::host_use(rte_be32_t ip) const {
 }
 
 // One mapping more for a host, in the pool of public ports of one uplink and
-// protocol: not when its mappings in that protocol are already its share of
-// that pool. (They are counted over all uplinks; a host is on one at a time.)
+// protocol. Mappings left on the previous uplink after a move still count
+// against that pool only.
 bool Nat::host_room(const HostUse* h, Proto p, unsigned up) {
     if (cfg_.host_share >= 100 || !h) return true;
     const size_t most = RTE_MAX(pool_[up][p] * cfg_.host_share / 100, size_t{1});
-    if (h->maps[p] < most) return true;
+    if (h->maps[up][p] < most) return true;
     st.host_full++;
     host_refused_ = true;
     return false;
@@ -150,7 +150,7 @@ bool Nat::add_mapping(Proto p, PubRef pub, rte_be32_t ip, rte_be16_t port) {
         st.port_exhausted++;
         return false;
     }
-    h->maps[p]++;
+    h->maps[ref_up(pub)][p]++;
     map(p, pub) = Mapping{ip, port, M_LIVE, 0, 0};
     maps_used_++;
     maps_on_[ref_up(pub)]++;
@@ -182,7 +182,7 @@ void Nat::free_mapping(Proto p, PubRef pub) {
         orphans_--;  // its inside endpoint has another mapping by now, or none
     }
     if (HostUse* h = host(m.inside_ip)) {
-        h->maps[p]--;
+        h->maps[ref_up(pub)][p]--;
         host_done(m.inside_ip, h);
     }
     m = Mapping{};
@@ -417,17 +417,17 @@ void Nat::sync_reserved() {
     auto now_resv = [this](unsigned up, unsigned pr, unsigned p) { return cfg_.snat.reserved(up, static_cast<Proto>(pr), static_cast<uint16_t>(p)); };
     auto was_resv = [this](unsigned up, unsigned pr, unsigned p) { return (resv_[up][pr][p >> 6] >> (p & 63) & 1) != 0; };
     auto mine = [this](unsigned up, unsigned p) { return steer_.pub[up][p] == id_; };
-    // The ports that leave the pool: whatever holds one of them ends first.
-    // One pass over the sessions, and only when a mapping is in the way.
-    bool held = false;
-    for (unsigned up = 0; up < cfg_.nwan && !held; up++)
-        for (unsigned pr = 0; pr < 2 && !held; pr++)
-            for (unsigned p = cfg_.nat_port_first; p <= cfg_.nat_port_last && !held; p++)
-                held = mine(up, p) && now_resv(up, pr, p) && !was_resv(up, pr, p) && maps_[up][pr][p].used;
-    if (held) {
-        auto leaves = [&](unsigned up, unsigned pr, unsigned p) {
-            return pr < 2 && p >= cfg_.nat_port_first && p <= cfg_.nat_port_last && mine(up, p) && now_resv(up, pr, p) &&
-                   !was_resv(up, pr, p);
+    // A forward can take either end of a mapping. The old public port
+    // may still be free for other hosts, even on another uplink, but
+    // replies from the inside endpoint now use the fixed translation.
+    if (maps_used_ && cfg_.snat.active()) {
+        auto leaves = [&](unsigned up, unsigned pr, uint16_t p) {
+            if (now_resv(up, pr, p)) return true;
+            const Mapping& m = maps_[up][pr][p];
+            uint16_t pub;
+            unsigned out;
+            return m.used == M_LIVE && cfg_.snat.out(static_cast<Proto>(pr), m.inside_ip,
+                       rte_be_to_cpu_16(m.inside_port), pub, out) != StaticNat::NONE;
         };
         for (unsigned i = npins_; i-- > 0;)
             if (leaves(pins_[i].up, pins_[i].proto, pins_[i].pub)) drop_pin(i);
@@ -452,6 +452,7 @@ void Nat::sync_reserved() {
 PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, const uint8_t* nonce, uint64_t until_ms,
                    uint16_t& public_port, unsigned up) {
     PubRef pub = find_out(p, ip, port);
+    const bool moving = pub && ref_up(pub) != up;
     unsigned of_host = 0;
     for (unsigned i = 0; i < npins_; i++) {
         Pin& q = pins_[i];
@@ -460,6 +461,7 @@ PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, 
             // with another nonce, or with none (NAT-PMP has none), is anyone
             // who writes the address of that host on a packet.
             if (q.has_nonce && (!nonce || std::memcmp(q.nonce, nonce, sizeof q.nonce) != 0)) return PinResult::NONCE;
+            if (moving) continue;  // replaces this pin, after checking the nonce and the new pool
             if (nonce && !q.has_nonce) {
                 q.has_nonce = true;
                 std::memcpy(q.nonce, nonce, sizeof q.nonce);
@@ -470,9 +472,9 @@ PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, 
         }
         of_host += q.host == ip;
     }
-    if (npins_ == PIN_SLOTS) return PinResult::FULL;
+    if (npins_ == PIN_SLOTS && !(moving && map(p, pub).pinned)) return PinResult::FULL;
     if (of_host >= PIN_PER_HOST) return PinResult::QUOTA;
-    if (!pub) {
+    if (!pub || moving) {
         const Proto other = p == P_TCP ? P_UDP : P_TCP;
         PortFifo& f = free_[up][p];
         uint16_t pp;
@@ -482,6 +484,7 @@ PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, 
         else if (PubRef twin = find_out(other, ip, port); twin && ref_up(twin) == up && take(p, twin)) pp = ref_port(twin);
         else if (f.count) pp = f.pop_random(rng_);
         else { st.port_exhausted++; return PinResult::NO_PORT; }
+        if (moving) orphan(p, pub);
         pub = pub_ref(up, pp);
         if (!add_mapping(p, pub, ip, port)) {
             f.push(pp);

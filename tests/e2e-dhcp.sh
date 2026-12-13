@@ -148,8 +148,10 @@ lan6() {  # PREFIX [FLAG to require, e.g. deprecated]
     ip -n nd-lan -6 -o addr show dev ndtap-lan scope global -tentative | grep "${2:-}" |
         sed -n "s/.*inet6 \($1[0-9a-f:]*\)\/64.*/\1/p" | head -1
 }
-wait_lan6() {  # PREFIX SECONDS
-    for _ in $(seq $(($2 * 5))); do [ -n "$(lan6 "$1")" ] && return 0; sleep 0.2; done
+# The host can report preferred_lft 0 before it sets the deprecated flag
+# and stops selecting that address for new connections.
+wait_lan6() {  # PREFIX SECONDS [FLAG]
+    for _ in $(seq $(($2 * 5))); do [ -n "$(lan6 "$1" "${3:-}")" ] && return 0; sleep 0.2; done
     return 1
 }
 # The source address the "internet" host sees for a connection of the LAN host.
@@ -288,8 +290,7 @@ if wait_log 15 "^uplink wan: IPv6 prefix 2001:db8:bb00::/56 delegated by DHCPv6"
 else fail "the router takes the new prefix"; sed 's/^/        /' "$TMP/router.log" | tail -6; fi
 if wait_lan6 2001:db8:bb00:7: 10; then ok "the LAN host has an address in the new prefix"
 else fail "the LAN host has an address in the new prefix"; ip -n nd-lan -6 addr show dev ndtap-lan; fi
-sleep 1
-[ -n "$(lan6 2001:db8:aa00:7: deprecated)" ] && ok "its address in the old prefix is deprecated" || { fail "its address in the old prefix is deprecated"; ip -n nd-lan -6 addr show dev ndtap-lan; }
+wait_lan6 2001:db8:aa00:7: 15 deprecated && ok "its address in the old prefix is deprecated" || { fail "its address in the old prefix is deprecated"; ip -n nd-lan -6 addr show dev ndtap-lan; }
 case "$(whoami6)" in 2001:db8:bb00:7:*) ok "IPv6 leaves from the address in the new prefix";; *) fail "IPv6 source after the change: $(whoami6)";; esac
 
 echo "== the provider goes silent, then comes back =="
@@ -375,11 +376,10 @@ if wait_log 20 "^uplink wan: the prefix 2001:db8:bb00::/56 of the last run is go
 else fail "the prefix of the last run is gone"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
 check "the router takes the new prefix" grep -q "^uplink wan: IPv6 prefix 2001:db8:aa00::/56 delegated by DHCPv6, valid 240 s, preferred 120 s" "$TMP/router.log"
 if wait_lan6 2001:db8:aa00:7: 10; then ok "the LAN host has an address in the new prefix"; else fail "the LAN host has an address in the new prefix"; fi
-sleep 1
 # A host that still had an address of the old prefix would see it deprecated. This one
 # is new to the link (its device came with the router): it is told of the old prefix
 # with a preferred lifetime of 0, and makes of it an address it does not use.
-[ -n "$(lan6 2001:db8:bb00:7: deprecated)" ] && ok "the LAN host is told the old prefix is not to be used (preferred lifetime 0)" ||
+wait_lan6 2001:db8:bb00:7: 15 deprecated && ok "the LAN host is told the old prefix is not to be used (preferred lifetime 0)" ||
     { fail "the LAN host is told the old prefix is not to be used"; ip -n nd-lan -6 addr show dev ndtap-lan; }
 case "$(whoami6)" in 2001:db8:aa00:7:*) ok "IPv6 leaves from the address in the new prefix";; *) fail "IPv6 source after the restart: $(whoami6)";; esac
 [ "$(whoami4)" = 100.64.3.7 ] && ok "TCP leaves from the new address" || fail "TCP after the restart: $(whoami4)"

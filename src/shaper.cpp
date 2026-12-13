@@ -194,7 +194,12 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
     // that waits for tokens is work, and is sent the moment they are there.
     Idle idle(sh.cfg.idle_sleep_us, clock_ns());
     if (idle.on()) idle_thread_setup();
-    uint64_t slept = 0;
+    auto publish = [&](bool final) {
+        for (unsigned u = 0; u < nwan; u++)
+            for (auto* s : shapers[u])
+                if (s) s->publish_stats(final);
+    };
+    uint64_t slept = 0, next_stats = 0;
     while (!sh.stop.load(std::memory_order_relaxed)) {
         uint64_t now = clock_ns();
         sh.shaper_alive_ms.store(now / 1000000, std::memory_order_relaxed);
@@ -222,6 +227,10 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
                 }
             }
         }
+        if (unlikely(now >= next_stats)) {
+            publish(false);
+            next_stats = now + STATS_INTERVAL_MS * 1000000;
+        }
         if (const uint64_t nap = idle.after_round(now, work != 0)) {
             const uint64_t t0 = clock_ns();
             idle_sleep(nap);
@@ -229,6 +238,7 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
             sh.shaper_sleep_ns.store(slept, std::memory_order_relaxed);
         }
     }
+    publish(true);
 }
 
 }  // namespace nr

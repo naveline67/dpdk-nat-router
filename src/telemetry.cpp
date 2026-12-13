@@ -12,8 +12,7 @@
 #include <cstring>
 #include <ctime>
 
-#include "shaper.hpp"
-#include "worker.hpp"
+#include "config.hpp"
 
 #ifndef NR_VERSION
 #define NR_VERSION "0"
@@ -318,9 +317,9 @@ std::string otlp_metrics_json(const MetricsInput& in) {
     OtlpMetrics m(in.resource, NR_VERSION, in.start_ns, in.now_ns);
     const size_t nw = in.workers.size();
     std::vector<std::string> wid(nw);
-    for (size_t w = 0; w < nw; w++) wid[w] = std::to_string(in.workers[w]->id);
+    for (size_t w = 0; w < nw; w++) wid[w] = std::to_string(in.workers[w].id);
     auto per_worker = [&](uint64_t WorkerStats::* f) {
-        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->st.*f, {{"worker", wid[w]}});
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w].st.*f, {{"worker", wid[w]}});
     };
 
     m.sum("natrouter.packets.received", "{packet}", "Frames a worker took from a port");
@@ -329,16 +328,16 @@ std::string otlp_metrics_json(const MetricsInput& in) {
     per_worker(&WorkerStats::tx);
     m.sum("natrouter.packets.dropped", "{packet}", "Packets not forwarded, by reason");
     for (const Named& d : DROPS)
-        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->st.*d.field, {{"worker", wid[w]}, {"reason", d.name}});
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w].st.*d.field, {{"worker", wid[w]}, {"reason", d.name}});
     m.sum("natrouter.packets.handled", "{packet}", "Packets that took a particular path, by kind");
     for (const Named& h : HANDLED)
-        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->st.*h.field, {{"worker", wid[w]}, {"kind", h.name}});
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w].st.*h.field, {{"worker", wid[w]}, {"kind", h.name}});
     m.sum("natrouter.rss.mismatches", "{packet}",
           "TCP and UDP packets the NIC put on another queue than the steering model computes; must stay 0");
     per_worker(&WorkerStats::rss_mismatch);
     m.sum("natrouter.handoff.packets", "{packet}", "Packets passed to the worker that owns their state, by receiving port");
     for (size_t w = 0; w < nw; w++) {
-        const WorkerStats& s = in.workers[w]->st;
+        const WorkerStats& s = in.workers[w].st;
         // Two counters written by another core and read at different moments.
         uint64_t wan = s.handoff_wan, all = s.handoff;
         m.point(all > wan ? all - wan : 0, {{"worker", wid[w]}, {"port", "lan"}});
@@ -348,15 +347,15 @@ std::string otlp_metrics_json(const MetricsInput& in) {
     if (in.cfg->idle_sleep_us) {
         m.sum("natrouter.worker.sleep.time", "us",
               "Time the worker's loop slept because no packet came (idle-sleep); its rate is the share of time the lcore is idle");
-        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->st.sleep_ns / 1000, {{"worker", wid[w]}});
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w].st.sleep_ns / 1000, {{"worker", wid[w]}});
     }
 
     m.gauge("natrouter.nat.sessions", "{session}", "IPv4 NAT sessions in the worker's table");
-    for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->nat.sessions_in_use(), {{"worker", wid[w]}});
+    for (size_t w = 0; w < nw; w++) m.point(in.workers[w].sessions, {{"worker", wid[w]}});
     m.gauge("natrouter.nat.mappings", "{mapping}", "IPv4 NAT mappings (inside endpoints with a public port)");
-    for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->nat.mappings_in_use(), {{"worker", wid[w]}});
+    for (size_t w = 0; w < nw; w++) m.point(in.workers[w].mappings, {{"worker", wid[w]}});
     m.gauge("natrouter.nat.mappings.pinned", "{mapping}", "IPv4 NAT mappings kept because their host asked (NAT-PMP, PCP)");
-    for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->nat.pins_in_use(), {{"worker", wid[w]}});
+    for (size_t w = 0; w < nw; w++) m.point(in.workers[w].pins, {{"worker", wid[w]}});
     m.gauge("natrouter.nat.sessions.limit", "{session}", "Size of each worker's session table (max-sessions)");
     m.point(in.cfg->max_sessions);
     // A worker gives out the ports the NIC delivers to it and no others, so
@@ -366,29 +365,29 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         for (unsigned u = 0; u < in.cfg->nwan; u++)
             for (size_t w = 0; w < nw; w++)
                 for (int p = 0; p < P_COUNT; p++)
-                    m.point(f(in.workers[w]->nat, static_cast<Proto>(p), u),
+                    m.point((in.workers[w].*f)[u][p],
                             {{"worker", wid[w]}, {"protocol", proto[p]}, {"uplink", in.cfg->wan[u].name}});
     };
     m.gauge("natrouter.nat.ports.free", "{port}",
             "Public ports of the worker's pool that no mapping holds; at 0 a new inside endpoint is refused (no_port)");
-    per_pool([](const Nat& n, Proto p, unsigned u) { return n.free_ports(p, u); });
+    per_pool(&WorkerSample::free_ports);
     m.gauge("natrouter.nat.ports.limit", "{port}", "Public ports in the worker's pool");
-    per_pool([](const Nat& n, Proto p, unsigned u) { return n.pool_ports(p, u); });
+    per_pool(&WorkerSample::pool_ports);
     if (in.cfg->v6) {
         m.gauge("natrouter.ipv6.sessions", "{session}", "IPv6 firewall sessions in the worker's table");
-        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->fw6.sessions_in_use(), {{"worker", wid[w]}});
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w].sessions6, {{"worker", wid[w]}});
     }
     if (in.cfg->lan_routing) {
         m.gauge("natrouter.lan.sessions", "{session}",
                 "Flows between LAN networks in the worker's table: the direction of each that the worker receives");
-        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->lan.sessions_in_use(), {{"worker", wid[w]}});
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w].lan_sessions, {{"worker", wid[w]}});
     }
     m.sum("natrouter.sessions.cut", "{session}", "Sessions ended because the firewall rules changed or a rule with hours began to apply");
     for (size_t w = 0; w < nw; w++)
-        m.point(in.workers[w]->nat.st.sess_cut + in.workers[w]->fw6.cut + in.workers[w]->lan.cut, {{"worker", wid[w]}});
+        m.point(in.workers[w].cut, {{"worker", wid[w]}});
     m.sum("natrouter.tcp.ends.doubted", "{packet}",
           "TCP resets and FINs from outside that were forwarded but not believed: their sequence number was not one the inside host waits for");
-    for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->nat.st.end_doubted + in.workers[w]->fw6.end_doubted, {{"worker", wid[w]}});
+    for (size_t w = 0; w < nw; w++) m.point(in.workers[w].doubted, {{"worker", wid[w]}});
 
     const unsigned nwan = in.cfg->nwan;
     if (nwan > 1) {
@@ -397,7 +396,7 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         m.gauge("natrouter.uplink.mappings", "{mapping}", "IPv4 NAT mappings on each uplink");
         for (unsigned u = 0; u < nwan; u++)
             for (size_t w = 0; w < nw; w++)
-                m.point(in.workers[w]->nat.mappings_on(u), {{"worker", wid[w]}, {"uplink", in.cfg->wan[u].name}});
+                m.point(in.workers[w].mappings_on[u], {{"worker", wid[w]}, {"uplink", in.cfg->wan[u].name}});
     }
 
     std::vector<std::string> pname(in.nports);
@@ -441,24 +440,24 @@ std::string otlp_metrics_json(const MetricsInput& in) {
                     if (in.shaper[u][s]) f(*in.shaper[u][s], in.cfg->wan[u], dir[s], s);
         };
         m.sum("natrouter.shaper.packets", "{packet}", "Packets the shaper released");
-        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
+        each([&](const ShaperSample& sh, const Uplink& up, const char* d, int) {
             m.point(sh.sent_pkts, {{"direction", d}, {"uplink", up.name}});
         });
         m.sum("natrouter.shaper.io", "By", "Bytes the shaper released");
-        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
+        each([&](const ShaperSample& sh, const Uplink& up, const char* d, int) {
             m.point(sh.sent_bytes, {{"direction", d}, {"uplink", up.name}});
         });
         m.sum("natrouter.shaper.dropped", "{packet}", "Packets the shaper's queue dropped, by reason");
-        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
-            m.point(sh.q.drops_codel, {{"direction", d}, {"uplink", up.name}, {"reason", "codel"}});
-            m.point(sh.q.drops_overflow, {{"direction", d}, {"uplink", up.name}, {"reason", "overflow"}});
+        each([&](const ShaperSample& sh, const Uplink& up, const char* d, int) {
+            m.point(sh.drops_codel, {{"direction", d}, {"uplink", up.name}, {"reason", "codel"}});
+            m.point(sh.drops_overflow, {{"direction", d}, {"uplink", up.name}, {"reason", "overflow"}});
         });
         m.gauge("natrouter.shaper.backlog", "{packet}", "Packets waiting in the shaper's queue");
-        each([&](const Shaper& sh, const Uplink& up, const char* d, int) {
-            m.point(sh.q.backlog_pkts, {{"direction", d}, {"uplink", up.name}});
+        each([&](const ShaperSample& sh, const Uplink& up, const char* d, int) {
+            m.point(sh.backlog_pkts, {{"direction", d}, {"uplink", up.name}});
         });
         m.gauge("natrouter.shaper.rate", "bit/s", "Rate the shaper is set to");
-        each([&](const Shaper&, const Uplink& up, const char* d, int s) {
+        each([&](const ShaperSample&, const Uplink& up, const char* d, int s) {
             m.point(up.shape_bps[s], {{"direction", d}, {"uplink", up.name}});
         });
         if (in.cfg->idle_sleep_us) {

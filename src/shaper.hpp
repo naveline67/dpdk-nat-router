@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "net.hpp"
+#include "stats.hpp"
 
 namespace nr {
 
@@ -64,6 +65,10 @@ public:
 
     FqCodel q;
     uint64_t sent_pkts = 0, sent_bytes = 0;
+    Snapshot<ShaperSample> stats;
+    void publish_stats(bool final = false) {
+        stats.publish({sent_pkts, sent_bytes, q.backlog_pkts, q.drops_codel, q.drops_overflow}, final);
+    }
 
 private:
     uint64_t rate_Bps_;

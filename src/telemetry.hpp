@@ -5,13 +5,13 @@
 //
 // No OpenTelemetry SDK is linked: the request is one JSON document built from
 // counters that already exist, and one HTTP POST. Everything here runs on the
-// main lcore, the one that prints the statistics. The workers are not
-// involved: their counters are read from outside, as the statistics do.
+// main lcore, using the same snapshots as the printed statistics.
 #pragma once
 #include <sys/socket.h>
 
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,13 +19,11 @@
 
 #include <rte_ethdev.h>
 
-#include "net.hpp"
+#include "stats.hpp"
 
 namespace nr {
 
 struct Config;
-class Worker;
-class Shaper;
 
 // Where the metrics go: http://HOST[:PORT][/PATH], HOST an IPv4 address, an
 // IPv6 address in brackets, or "localhost". No name resolution (the packaged
@@ -78,8 +76,8 @@ struct PortSample {
 
 struct MetricsInput {
     const Config* cfg = nullptr;
-    std::vector<const Worker*> workers;
-    const Shaper* shaper[MAX_WAN][2] = {};         // [uplink][egress Side], as Uplink::shape_bps
+    std::vector<WorkerSample> workers;
+    std::optional<ShaperSample> shaper[MAX_WAN][2];         // [uplink][egress Side], as Uplink::shape_bps
     PortSample port[MAX_PORTS];                    // as Config::ports: the LAN port, the first uplink's, then the others
     unsigned nports = 2;
     uint32_t up_mask = ~0u;                        // with several uplinks: the ones found alive (Shared::up_mask)

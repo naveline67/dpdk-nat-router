@@ -28,6 +28,7 @@ struct Forward {
     uint16_t pub_first, pub_last, in_first;  // host order
     rte_be32_t host;
     uint8_t up = 0;  // the uplink it is published on
+    bool operator==(const Forward&) const = default;
 };
 
 class StaticNat {

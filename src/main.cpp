@@ -257,12 +257,15 @@ static const char* why_down(unsigned up) {
 // out: where to; the share of the time the lcores slept is said to the standard output only, which it is counted for.
 static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[][2], FILE* out = stdout) {
     const Config& c = g_sh.cfg;
+    std::vector<WorkerSample> samples;
+    samples.reserve(ws.size());
+    for (const auto& w : ws) samples.push_back(w->stats.read());
     WorkerStats t;
     uint64_t sessions = 0, mappings = 0, sessions6 = 0, pinned = 0, on_up[MAX_WAN] = {};
     uint64_t lan_flows = 0, cut = 0, doubted = 0;
     std::fprintf(out, "workers rx:");
-    for (auto& w : ws) {
-        const WorkerStats& s = w->st;
+    for (const auto& w : samples) {
+        const WorkerStats& s = w.st;
         std::fprintf(out, " %lu", s.rx);
         t.rx += s.rx; t.tx += s.tx; t.tx_drop += s.tx_drop; t.handoff += s.handoff;
         t.rss_mismatch += s.rss_mismatch; t.handoff_wan += s.handoff_wan; t.handoff_drop += s.handoff_drop; t.shaped += s.shaped; t.shape_drop += s.shape_drop;
@@ -274,19 +277,19 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.no_mapping += s.no_mapping; t.filtered += s.filtered; t.no_port += s.no_port;
         t.no_session += s.no_session; t.in_limit += s.in_limit; t.host_limit += s.host_limit; t.frag_note += s.frag_note; t.ttl += s.ttl; t.local_echo += s.local_echo; t.icmp_err += s.icmp_err;
         t.too_big += s.too_big; t.frag_out += s.frag_out; t.frag_fwd += s.frag_fwd; t.frag_wait += s.frag_wait;
-        sessions += w->nat.sessions_in_use(); mappings += w->nat.mappings_in_use();
-        sessions6 += w->fw6.sessions_in_use();
+        sessions += w.sessions; mappings += w.mappings;
+        sessions6 += w.sessions6;
         t.v6_fwd += s.v6_fwd; t.nd_rx += s.nd_rx; t.ns_tx += s.ns_tx; t.ra_tx += s.ra_tx;
         t.fwd += s.fwd; t.dmz += s.dmz; t.fw_out += s.fw_out; t.fw_in += s.fw_in;
         t.fw_lan += s.fw_lan; t.lan_fwd += s.lan_fwd; t.lan_note += s.lan_note; t.fw_log_lost += s.fw_log_lost;
-        lan_flows += w->lan.sessions_in_use();
-        cut += w->nat.st.sess_cut + w->fw6.cut + w->lan.cut;
-        doubted += w->nat.st.end_doubted + w->fw6.end_doubted;
+        lan_flows += w.lan_sessions;
+        cut += w.cut;
+        doubted += w.doubted;
         t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
         t.no_uplink += s.no_uplink; t.failover += s.failover; t.probe_tx += s.probe_tx;
         t.no_addr += s.no_addr; t.dhcp_tx += s.dhcp_tx; t.dhcp_rx += s.dhcp_rx; t.dhcp_stray += s.dhcp_stray;
-        pinned += w->nat.pins_in_use();
-        for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w->nat.mappings_on(u);
+        pinned += w.pins;
+        for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w.mappings_on[u];
     }
     std::fprintf(out, "\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
                 t.rx, t.tx, t.tx_drop, t.handoff, t.handoff_wan, t.handoff_drop, t.rss_mismatch, t.hairpin, sessions, mappings);
@@ -305,11 +308,11 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         unsigned at = 0, on = 0;
         bool any = false;
         for (unsigned u = 0; u < c.nwan; u++)
-            for (auto& w : ws) {
-                const size_t f = w->nat.free_ports(static_cast<Proto>(p), u), n = w->nat.pool_ports(static_cast<Proto>(p), u);
+            for (const auto& w : samples) {
+                const size_t f = w.free_ports[u][p], n = w.pool_ports[u][p];
                 // Fuller: a smaller share free (f / n below low / of), and a pool without any port before all.
                 if (any && !(n == 0 ? of != 0 : f * of < low * n)) continue;
-                low = f; of = n; at = w->id; on = u; any = true;
+                low = f; of = n; at = w.id; on = u; any = true;
             }
         std::fprintf(out, " %s %zu of %zu (worker %u%s%s)%s", proto[p], low, of, at, c.nwan > 1 ? ", " : "",
                     c.nwan > 1 ? c.wan[on].name.c_str() : "", p + 1 < P_COUNT ? "," : "\n");
@@ -377,10 +380,11 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         for (int sd = 0; sd < 2; sd++) {
             const Shaper* sp = shapers[u][sd];
             if (!sp) continue;
+            const auto stats = sp->stats.read();
             // With one uplink the line reads as it always did.
             std::fprintf(out, "  shaper %s%s%s: sent %lu pkts %lu bytes, backlog %u pkts, drops codel %lu overflow %lu\n",
-                        c.nwan > 1 ? c.wan[u].name.c_str() : "", c.nwan > 1 ? " " : "", dir[sd], sp->sent_pkts,
-                        sp->sent_bytes, sp->q.backlog_pkts, sp->q.drops_codel, sp->q.drops_overflow);
+                        c.nwan > 1 ? c.wan[u].name.c_str() : "", c.nwan > 1 ? " " : "", dir[sd], stats.sent_pkts,
+                        stats.sent_bytes, stats.backlog_pkts, stats.drops_codel, stats.drops_overflow);
         }
     // How idle each lcore was since the statistics before these: the share
     // of that time its loop slept. A worker near 0 is busy, or gets packets
@@ -395,7 +399,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
             return static_cast<unsigned>(RTE_MIN(100ull, d * 100 / span));
         };
         std::fprintf(out, "  asleep, of the time since the last statistics: workers");
-        for (auto& w : ws) std::fprintf(out, " %u", share(w->id, w->st.sleep_ns));
+        for (const auto& w : samples) std::fprintf(out, " %u", share(w.id, w.st.sleep_ns));
         std::fprintf(out, " %%");
         if (g_sh.shape[0][LAN] || g_sh.shape[0][WAN])
             std::fprintf(out, ", shaper %u %%", share(MAX_WORKERS, g_sh.shaper_sleep_ns.load(std::memory_order_relaxed)));
@@ -450,9 +454,11 @@ struct Exporter {
         const Config& c = g_sh.cfg;
         MetricsInput in;
         in.cfg = &c;
-        for (auto& w : ws) in.workers.push_back(w.get());
+        in.workers.reserve(ws.size());
+        for (const auto& w : ws) in.workers.push_back(w->stats.read());
         for (unsigned u = 0; u < c.nwan; u++)
-            for (int s = 0; s < 2; s++) in.shaper[u][s] = shapers[u][s];
+            for (int s = 0; s < 2; s++)
+                if (shapers[u][s]) in.shaper[u][s] = shapers[u][s]->stats.read();
         in.nports = c.nports;
         for (unsigned p = 0; p < c.nports; p++) {
             in.port[p].valid = rte_eth_stats_get(c.ports[p].id, &in.port[p].st) == 0;
@@ -769,7 +775,7 @@ int main(int argc, char** argv) {
         for (unsigned w = 0; w < nw; w++) g_sh.shape[w][s] = make_ring(s == LAN ? "sd" : "su", w, 0, 1024);
     }
 
-    g_sh.start_ms = clock_ms();
+    g_sh.portmap_epoch_ms = g_sh.start_ms = clock_ms();
     std::vector<std::unique_ptr<Worker>> workers;
     try {
         for (unsigned w = 0; w < nw; w++)

@@ -3842,8 +3842,12 @@ static void test_telemetry() {
         up.sent_pkts = 77; up.sent_bytes = 7700; up.q.drops_codel = 3;
         MetricsInput in;
         in.cfg = &h.sh.cfg;
-        for (auto& w : h.w) in.workers.push_back(w.get());
-        in.shaper[0][WAN] = &up;
+        for (auto& w : h.w) {
+            w->publish_stats();
+            in.workers.push_back(w->stats.read());
+        }
+        up.publish_stats();
+        in.shaper[0][WAN] = up.stats.read();
         in.port[LAN].valid = true; in.port[LAN].link_up = true; in.port[LAN].speed_mbps = 10000;
         in.port[LAN].st.ipackets = 350; in.port[LAN].st.ibytes = 35000; in.port[LAN].st.imissed = 1;
         in.port[WAN].valid = false;  // statistics that could not be read: the port is left out
@@ -3910,7 +3914,7 @@ static void test_telemetry() {
         CHECK(has("natrouter.mbufs.in_use", "", "64") && has("natrouter.mbufs.limit", "", "16383"));
         // Without IPv6 and without a shaper their metrics are not sent at all.
         h.sh.cfg.v6 = false;
-        in.shaper[0][WAN] = nullptr;
+        in.shaper[0][WAN].reset();
         j = otlp_metrics_json(in);
         CHECK(json_ok(j) && j.find("natrouter.ipv6.sessions") == std::string::npos && j.find("natrouter.shaper") == std::string::npos);
     }
@@ -4547,7 +4551,7 @@ static void test_portmap() {
                 const unsigned n = rte_be_to_cpu_16(ld16(l4h(o) + 4)) - 8u;
                 if (i == 0) CHECK(n == 12 && pl[0] == 0 && pl[1] == 128 && ld32(pl + 8) == WAN_IP);
                 else CHECK(n == 24 && pl[0] == 2 && pl[1] == 0x80 && pl[3] == 0);
-                CHECK(rte_be_to_cpu_32(ld32(pl + (i ? 8 : 4))) == (g.now - g.sh.start_ms) / 1000);
+                CHECK(rte_be_to_cpu_32(ld32(pl + (i ? 8 : 4))) == (g.now - g.sh.portmap_epoch_ms) / 1000);
             }
             frames += static_cast<unsigned>(g.out.size());
             if (rounds) { CHECK(ms - last >= gap * 2 && ms - last >= 250); gap = ms - last; }
@@ -5594,7 +5598,10 @@ static void test_dual_wan() {
         h.w[1]->st.no_addr = 5; h.w[0]->st.dhcp_tx = 9; h.w[0]->st.dhcp_rx = 4;  // an uplink by DHCP (dhcp.cpp)
         MetricsInput in;
         in.cfg = &h.sh.cfg;
-        for (auto& w : h.w) in.workers.push_back(w.get());
+        for (auto& w : h.w) {
+            w->publish_stats();
+            in.workers.push_back(w->stats.read());
+        }
         in.nports = 3;
         const char* names[] = {"lan", "fibre", "lte"};
         for (unsigned p = 0; p < 3; p++) { in.port[p].valid = true; in.port[p].name = names[p]; in.port[p].link_up = p != 2; }
@@ -5640,7 +5647,10 @@ static void test_dual_wan() {
         Harness s(1);
         MetricsInput one;
         one.cfg = &s.sh.cfg;
-        for (auto& w : s.w) one.workers.push_back(w.get());
+        for (auto& w : s.w) {
+            w->publish_stats();
+            one.workers.push_back(w->stats.read());
+        }
         const std::string k = otlp_metrics_json(one);
         CHECK(json_ok(k) && k.find("natrouter.uplink.") == std::string::npos);
     }
@@ -7700,7 +7710,11 @@ static void test_port_choice() {
             other += x == c.below(n);  // another key: others
             high += x >= n / 2;
         }
-        CHECK(in_range && same == 1000 && other < 20 && high > 400 && high < 600);
+        CHECK(in_range);
+        CHECK(same == 1000);
+        // Fixed keys and bounds give reproducible counts.
+        CHECK(other == 1);
+        CHECK(high == 518);
         CHECK(a.below(1) == 0);
     }
     {   // Four workers: each port is one of its worker's pool, none is given twice,
@@ -9076,8 +9090,12 @@ static void test_control_socket() {
     auto ask = [&](const std::string& line) {
         std::string reply, e;
         bool sent = false;
-        std::thread client([&] { sent = control_request(path, line, reply, e); });
-        for (int i = 0; i < 100 && reply.empty(); i++) c.serve(h.sh, hooks, 20);
+        std::atomic<bool> done{false};
+        std::thread client([&] {
+            sent = control_request(path, line, reply, e);
+            done.store(true);
+        });
+        for (int i = 0; i < 100 && !done.load(); i++) c.serve(h.sh, hooks, 20);
         client.join();
         return sent ? reply : "no answer: " + e;
     };
@@ -9637,11 +9655,11 @@ static void test_host_share() {
         CHECK(nat.pool_ports(P_UDP) == 10 && nat.hosts_in_use() == 0);
         for (uint16_t p = 0; p < 7; p++) h.in(0, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 53));
         CHECK(h.out.size() == 5 && h.total().host_limit == 2 && h.total().no_port == 0 && h.mappings() == 5);
-        CHECK(nat.host_use(A).maps[P_UDP] == 5 && nat.host_use(A).sessions == 5 && nat.hosts_in_use() == 1 && nat.free_ports(P_UDP) == 5);
+        CHECK(nat.host_use(A).maps[0][P_UDP] == 5 && nat.host_use(A).sessions == 5 && nat.hosts_in_use() == 1 && nat.free_ports(P_UDP) == 5);
         // Each pool is counted by itself, and a flow more on a mapping it has costs no port.
         h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R1, 443, TCP_SYN));
         h.in(0, mk_udp(h, LAN, 0x25, A, 6000, R2, 53));
-        CHECK(h.out.size() == 7 && h.total().host_limit == 2 && nat.host_use(A).maps[P_TCP] == 1);
+        CHECK(h.out.size() == 7 && h.total().host_limit == 2 && nat.host_use(A).maps[0][P_TCP] == 1);
         // A mapping asked by NAT-PMP or PCP is a port like another.
         uint16_t pub = 0;
         CHECK(nat.pin(P_UDP, A, RTE_BE16(6100), 0, nullptr, h.now + 600000, pub, 0) == PinResult::QUOTA && nat.pins_in_use() == 0);
@@ -9667,7 +9685,7 @@ static void test_host_share() {
         Nat& nat = h.w[0]->nat;
         for (uint8_t i = 0; i < 40; i++) h.in(0, mk_udp(h, LAN, 0x25, A, 5000, IP4(9, 9, 9, static_cast<uint8_t>(i + 1)), 4000));
         CHECK(h.out.size() == 32 && h.total().host_limit == 8 && h.total().no_session == 0 && h.sessions() == 32 && h.mappings() == 1);
-        CHECK(nat.host_use(A).sessions == 32 && nat.host_use(A).maps[P_UDP] == 1);
+        CHECK(nat.host_use(A).sessions == 32 && nat.host_use(A).maps[0][P_UDP] == 1);
         if (h.out.size() != 32) return;
         const uint16_t pub = sport(h.out[0].m);
         h.clear();
@@ -9675,7 +9693,7 @@ static void test_host_share() {
         CHECK(h.out.size() == 1 && h.total().host_limit == 8);
         // Refused from a port it has no mapping for yet: the mapping made for it is not left behind.
         h.in(0, mk_udp(h, LAN, 0x25, A, 5001, R1, 4000));
-        CHECK(h.out.size() == 1 && h.total().host_limit == 9 && h.mappings() == 1 && nat.host_use(A).maps[P_UDP] == 1);
+        CHECK(h.out.size() == 1 && h.total().host_limit == 9 && h.mappings() == 1 && nat.host_use(A).maps[0][P_UDP] == 1);
         h.clear();
         h.in(0, mk_udp(h, WAN, 0x99, R2, 4000, WAN_IP, pub));
         CHECK(h.out.size() == 1 && h.sessions() == 33 && nat.host_use(A).sessions == 32 && nat.sessions_from_outside() == 1);
@@ -9896,6 +9914,258 @@ static void test_secret_options() {
     unlink(path.c_str());
 }
 
+// Regression cases for interactions between features. Each uses the
+// existing harness and manual clock. No live ports are involved.
+static void test_failover_port_share() {
+    Harness h(1, false, 1024, 65535, true, [](Config& c) {
+        must(conf(c, dual_args({"--workers", "1", "--nat-ports", "2000-2009", "--host-share", "50"})), "small pools");
+    });
+    const auto host = host_on(h, 0);
+    auto send = [&](uint16_t port) { h.in(0, mk_udp(h, LAN, last(host), host, port, R1, 443)); };
+    for (uint16_t port = 5000; port < 5005; ++port) send(port);
+    CHECK(h.out.size() == 5 && on_uplink(h, 0) == 5);
+    h.clear();
+    h.sh.up_mask.store(2);
+    CHECK(h.w[0]->nat.free_ports(P_UDP, 1) == 10);
+    send(6000);  // new endpoint
+    send(5000);  // existing endpoint migrating from the failed uplink
+    CHECK(h.out.size() == 2 && on_uplink(h, 1) == 2 && h.total().host_limit == 0);
+}
+
+static void test_on_link_probe() {
+    Harness h(1, false, 1024, 65535, true, [](Config& c) {
+        must(conf(c, dual_args({"--workers", "1", "--uplink", "fibre probe=203.0.113.8"})), "local probe");
+    });
+    const auto& up = h.sh.cfg.wan[0];
+    h.step();
+    bool asked = false;
+    for (auto& o : h.out)
+        if (o.port == up.dev && etype(o.m) == RTE_ETHER_TYPE_ARP &&
+            ld32(&arph(o.m)->arp_data.arp_tip) == up.probe) asked = true;
+    CHECK(asked);
+    h.clear();
+    auto* reply = mk_arp(up.probe, up.ip, 0x88);
+    arph(reply)->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
+    arph(reply)->arp_data.arp_tha = h.sh.mac[up.port];
+    h.in(0, by(h, 0, reply));
+    h.now += 1000;
+    h.step();
+    bool echo = false;
+    for (auto& o : h.out)
+        if (o.port == up.dev && etype(o.m) == RTE_ETHER_TYPE_IPV4 && dst(o.m) == up.probe &&
+            same_mac(edst(o.m), MAC(0x88)) && csums_ok(o.m)) echo = true;
+    CHECK(echo && h.total().probe_tx == 1);
+}
+
+static void test_mapping_before_dhcp() {
+    Harness h(1, false, 1024, 65535, true, [](Config& c) {
+        dhcp_wan(c);
+        portmap_lan(c);
+    });
+    CHECK(!h.sh.cfg.wan[0].nat_ip);
+    auto ask = [&](const Bytes& q) {
+        h.in(0, mk_pm(h, 0x25, A, 4000, q));
+        return pm_answer(h, A, 4000, 0x25);
+    };
+    const auto r = ask(pcp_map(A, 5, IPPROTO_UDP, 6881, 0, 3600));
+    CHECK(r.size() >= 24 && r[3] == 8);
+    const auto pmp = ask(pmp_map(1, 6881, 0, 3600));
+    CHECK(pmp.size() == 16 && r16(pmp, 2) == 3 && !r16(pmp, 10) && !r32(pmp, 12));
+    const auto address = ask({0, 0});
+    CHECK(address.size() == 12 && r16(address, 2) == 3);
+    CHECK(pins(h) == 0 && h.mappings() == 0);
+    h.step();
+    for (const auto& o : h.out) CHECK(o.port != h.sh.cfg.ports[LAN].id);
+}
+
+static void test_pmp_failback_address() {
+    Harness h(1, false, 1024, 65535, true, [](Config& c) {
+        must(conf(c, dual_args({"--portmap", "on", "--workers", "1", "--failback", "keep"})), "pmp failback");
+    });
+    const auto host = host_on(h, 0);
+    auto ask = [&](const Bytes& q) {
+        h.in(0, mk_pm(h, last(host), host, 4000, q));
+        return pm_answer(h, host, 4000, last(host));
+    };
+    h.sh.up_mask.store(2);
+    const auto initial = ask(pmp_map(1, 6881, 6881, 3600));
+    CHECK(initial.size() == 16 && r16(initial, 2) == 0 && on_uplink(h, 1) == 1);
+    h.sh.up_mask.store(3);
+    const auto renewed = ask(pmp_map(1, 6881, 6881, 3600));
+    const auto address = ask({0, 0});
+    const auto ref = h.w[0]->nat.find_out(P_UDP, host, RTE_BE16(6881));
+    CHECK(renewed.size() == 16 && r16(renewed, 2) == 0 && ref && ref_port(ref) == r16(renewed, 10));
+    CHECK(address.size() == 12 && r16(address, 2) == 0 && ld32(address.data() + 8) == h.sh.cfg.wan[ref_up(ref)].nat_ip);
+
+    // A move must check the old PCP nonce before retiring the pin.
+    auto pcp = ask(pcp_map(host, 5, IPPROTO_TCP, 6882, 0, 3600));
+    CHECK(pcp.size() == 60 && !pcp[3]);
+    const auto before = h.w[0]->nat.find_out(P_TCP, host, RTE_BE16(6882));
+    h.sh.up_mask.store(2);
+    const auto refused = ask(pmp_map(2, 6882, 0, 3600));
+    CHECK(refused.size() == 16 && r16(refused, 2) == 2);
+    pcp = ask(pcp_map(host, 6, IPPROTO_TCP, 6882, 0, 3600));
+    CHECK(pcp.size() >= 24 && pcp[3] == 2 && before && before == h.w[0]->nat.find_out(P_TCP, host, RTE_BE16(6882)));
+    pcp = ask(pcp_map(host, 5, IPPROTO_TCP, 6882, 0, 3600));
+    CHECK(pcp.size() == 60 && !pcp[3] && ld32(pcp.data() + 56) == h.sh.cfg.wan[1].nat_ip && pins(h) == 2);
+}
+
+static void test_forward_over_pin() {
+    Harness h(1, false, 1024, 65535, true, portmap_lan);
+    h.in(0, mk_pm(h, 0x25, A, 4000, pmp_map(1, 6881, 8000, 3600)));
+    const auto r = pm_answer(h, A, 4000, 0x25);
+    CHECK(r.size() == 16 && r16(r, 10) == 8000);
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 5010, WAN_IP, 8000));
+    CHECK(h.out.size() == 1 && h.sessions() == 1);
+    h.clear();
+    CHECK(h.ctl("forward add udp:9000:192.168.10.25:6881") == "ok\n");
+    h.review();
+    CHECK(pins(h) == 0 && !h.mappings() && !h.sessions());
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 5010, WAN_IP, 8000));
+    CHECK(h.out.empty());
+    h.in(0, mk_udp(h, WAN, 0x99, R1, 5010, WAN_IP, 9000));
+    CHECK(h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 6881);
+    h.clear();
+    h.in(0, mk_udp(h, LAN, 0x25, A, 6881, R1, 5010));
+    CHECK(h.out.size() == 1 && sport(h.out[0].m) == 9000);
+
+    // A DMZ change takes every remaining dynamic endpoint of this host.
+    h.clear();
+    h.in(0, mk_udp(h, LAN, 0x25, A, 7000, R1, 5010));
+    h.in(0, mk_udp(h, LAN, 0x26, B, 7000, R1, 5010));
+    CHECK(h.sessions() == 2 && h.mappings() == 2);
+    CHECK(h.ctl("dmz 192.168.10.25") == "ok\n");
+    h.review();
+    CHECK(h.sessions() == 1 && h.mappings() == 1 && h.w[0]->nat.find_out(P_UDP, B, RTE_BE16(7000)));
+}
+
+static void test_shaped_fragments() {
+    Harness h(1);
+    h.sh.cfg.wan[0].shape_bps[WAN] = 90000000;
+    h.sh.cfg.lan_mtu = 9000;
+    auto* ring = rte_ring_create("t_shaped_frags", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+    CHECK(ring != nullptr);
+    if (!ring) return;
+    h.sh.shape[0][WAN] = ring;
+    h.in(0, mk_big(h, 0x25, A, 5000, R1, 443, 9000, false));
+    std::set<uint32_t> hashes;
+    unsigned fragments = 0;
+    void* ptr;
+    while (rte_ring_sc_dequeue(ring, &ptr) == 0) {
+        auto* m = static_cast<rte_mbuf*>(ptr);
+        hashes.insert(m->hash.usr);
+        ++fragments;
+        rte_pktmbuf_free(m);
+    }
+    h.sh.shape[0][WAN] = nullptr;
+    rte_ring_free(ring);
+    CHECK(fragments == 7 && hashes.size() == 1);
+}
+
+static void test_short_pd_renewals() {
+    Harness h(1, false, 1024, 65535, true, pd_static);
+    const Bytes duid = cat({0, 2, 0, 0, 0x0d, 0xe9}, {'b', 'o', 'x'});
+    const Bytes offer = ia_pd(30, 48, ia_prefix(P56, 56, 60, 120));
+    jump(h, 100);
+    auto sol = sent6(h, SOLICIT);
+    CHECK(sol.size() == 1);
+    if (sol.size() != 1) return;
+    h.clear();
+    h.in(0, mk_dhcp6(h, ADVERTISE, sol[0].xid, duid, offer));
+    h.step();
+    auto req = sent6(h, REQUEST6);
+    CHECK(req.size() == 1);
+    if (req.size() != 1) return;
+    h.clear();
+    h.in(0, mk_dhcp6(h, REPLY, req[0].xid, duid, offer));
+    h.step();
+
+    // Renew every 30 s. The last lifetime advertised to an idle LAN
+    // host must not run out while the delegation is continuously valid.
+    unsigned advertised_until = 0, preferred_until = 0;
+    bool continuous = true;
+    for (unsigned second = 0; second <= 180; ++second) {
+        if (second) run_for(h, 1000);
+        const auto rn = sent6(h, RENEW);
+        if (!rn.empty()) {
+            h.in(0, mk_dhcp6(h, REPLY, rn[0].xid, duid, offer));
+            h.step();
+            CHECK(h.w[0]->dhcp6().state == Dhcp6::BOUND);
+        }
+        for (const auto& ra : sent_ra(h))
+            if (ra.tci < 0 && !ra.prefixes.empty()) {
+                advertised_until = second + g32(ra.prefixes[0] + 4);
+                preferred_until = second + g32(ra.prefixes[0] + 8);
+            }
+        if (advertised_until <= second || preferred_until <= second) continuous = false;
+        h.clear();
+    }
+    CHECK(h.w[0]->dhcp6().valid_end > h.now && continuous);
+}
+
+static void test_published_stats() {
+    Harness h(1);
+    Worker& w = *h.w[0];
+    Shaper shaper(50000000, 24);
+    std::atomic<bool> done{false};
+    constexpr unsigned count = 10000;
+    std::thread owner([&] {
+        for (unsigned i = 1; i <= count; i++) {
+            w.st.rx = i;
+            w.st.sleep_ns = 10ull * i;
+            w.publish_stats(i == count);
+            shaper.sent_pkts = i;
+            shaper.q.drops_overflow = 2ull * i;
+            shaper.publish_stats(i == count);
+        }
+        done.store(true);
+    });
+    bool consistent = true;
+    do {
+        const auto worker = w.stats.read();
+        const auto shape = shaper.stats.read();
+        consistent &= worker.st.sleep_ns == 10 * worker.st.rx && shape.drops_overflow == 2 * shape.sent_pkts;
+    } while (!done.load());
+    owner.join();
+    CHECK(consistent && w.stats.read().st.rx == count && shaper.stats.read().sent_pkts == count);
+}
+
+static void test_incomplete_control_line() {
+    Harness h(1);
+    char dir[] = "/tmp/nr-ctl-line-XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false); return; }
+    const std::string path = std::string(dir) + "/control";
+    ControlHooks hooks;
+    hooks.apply = [&h](RuleSet& next) { return h.take(next); };
+    Control control;
+    std::string err;
+    if (!control.open(path, err)) {
+        CHECK(false);
+        rmdir(dir);
+        return;
+    }
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::memcpy(a.sun_path, path.c_str(), path.size());
+    auto incomplete = [&](const std::string& part, bool eof) {
+        const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+        CHECK(send(fd, part.data(), part.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(part.size()));
+        if (eof) shutdown(fd, SHUT_WR);
+        control.serve(h.sh, hooks, 20);
+        CHECK(h.sh.cfg.fw.empty() && h.sh.rules_gen == 0);
+        char response[128];
+        CHECK(read(fd, response, sizeof response) >= 6 && !std::memcmp(response, "error:", 6));
+        close(fd);
+    };
+    const std::string part = "fw add out deny tcp";
+    incomplete(part, false);  // still waiting for " to any port 25" and the newline
+    incomplete(part, true);
+    incomplete(part + std::string(4096 - part.size(), ' ') + "\n", true);
+    control.close();
+    rmdir(dir);
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -9911,6 +10181,15 @@ int main() {
         return 2;
     }
     unsigned before = rte_mempool_avail_count(g_pool);
+    test_failover_port_share();
+    test_on_link_probe();
+    test_mapping_before_dhcp();
+    test_pmp_failback_address();
+    test_forward_over_pin();
+    test_shaped_fragments();
+    test_short_pd_renewals();
+    test_incomplete_control_line();
+    test_published_stats();
     test_csum();
     test_arp();
     test_unresolved_gateway();

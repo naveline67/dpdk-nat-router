@@ -237,16 +237,22 @@ void Control::serve(Shared& sh, const ControlHooks& hooks, int wait_ms) {
         // The command: one line, within a quarter of a second. The main loop has other things to do.
         std::string line;
         char buf[1024];
-        for (int waited = 0; line.find('\n') == std::string::npos && line.size() < 4096 && waited < 5; waited++) {
+        const uint64_t deadline = clock_ms() + 250;
+        while (line.find('\n') == std::string::npos && line.size() < 4096) {
+            const auto now = clock_ms();
+            if (now >= deadline) break;
             pollfd cp{cl, POLLIN, 0};
-            if (poll(&cp, 1, 50) <= 0) continue;
+            if (poll(&cp, 1, static_cast<int>(deadline - now)) <= 0) break;
             const ssize_t n = read(cl, buf, sizeof buf);
             if (n <= 0) break;
             line.append(buf, static_cast<size_t>(n));
         }
-        if (const auto nl = line.find('\n'); nl != std::string::npos) line.resize(nl);
+        const auto nl = line.find('\n');
+        const bool complete = nl < 4096;  // includes the newline, rejects npos
+        if (complete) line.resize(nl);
         bool changed = false;
-        const std::string reply = line.empty() ? fail("no command came") : control_exec(sh, line, hooks, &changed);
+        const std::string reply = !complete ? fail("expected one line of at most 4096 bytes") :
+                                  line.empty() ? fail("no command came") : control_exec(sh, line, hooks, &changed);
         if (changed) std::printf("control: %s\n", line.c_str());
         for (size_t off = 0, tries = 0; off < reply.size() && tries < 20;) {
             const ssize_t n = send(cl, reply.data() + off, reply.size() - off, MSG_NOSIGNAL);
