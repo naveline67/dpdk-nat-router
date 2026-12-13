@@ -138,6 +138,23 @@ static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
     }
     if (qinq && rte_eth_dev_set_vlan_ether_type(port, RTE_ETH_VLAN_TYPE_OUTER, g_sh.cfg.outer_tpid) != 0)
         die("the NIC refused the type of the outer VLAN tag");
+    // The MAC address an uplink asks its port to take (--wan-mac): before the
+    // port starts, so that its first frame already carries it.
+    for (unsigned u = 0; u < g_sh.cfg.nwan; u++) {
+        const Uplink& up = g_sh.cfg.wan[u];
+        if (side != WAN || up.port != pi || !up.mac_set) continue;
+        rte_ether_addr own{}, want = up.mac;
+        char a[RTE_ETHER_ADDR_FMT_SIZE], b[RTE_ETHER_ADDR_FMT_SIZE];
+        rte_eth_macaddr_get(port, &own);
+        rte_ether_format_addr(a, sizeof a, &want);
+        rte_ether_format_addr(b, sizeof b, &own);
+        if (rte_eth_dev_default_mac_addr_set(port, &want) != 0) {
+            std::fprintf(stderr, "%s port %u: the NIC did not take the MAC address %s\n", g_port_name[pi].c_str(), port, a);
+            die("the MAC address of the port could not be set");
+        }
+        std::printf("%s port %u: MAC address %s (set; the card's own is %s)\n", g_port_name[pi].c_str(), port, a, b);
+        break;
+    }
     uint16_t nrxd = 1024, ntxd = 1024;
     if (rte_eth_dev_adjust_nb_rx_tx_desc(port, &nrxd, &ntxd) != 0) die("adjust descriptors");
     int socket = rte_eth_dev_socket_id(port);
@@ -229,6 +246,7 @@ static const char* why_down(unsigned up) {
     case UP_NO_LINK: return "no link";
     case UP_NO_GATEWAY: return "the gateway does not answer";
     case UP_NO_PROBE: return "the probe address does not answer";
+    case UP_NO_ADDR: return "it has no address (DHCP)";
     default: return "not answering";
     }
 }
@@ -257,6 +275,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.fwd += s.fwd; t.dmz += s.dmz; t.fw_out += s.fw_out; t.fw_in += s.fw_in;
         t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
         t.no_uplink += s.no_uplink; t.failover += s.failover; t.probe_tx += s.probe_tx;
+        t.no_addr += s.no_addr; t.dhcp_tx += s.dhcp_tx; t.dhcp_rx += s.dhcp_rx;
         pinned += w->nat.pins_in_use();
         for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w->nat.mappings_on(u);
     }
@@ -304,6 +323,17 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
                         u + 1 < c.nwan ? "," : "");
         std::printf(" | failover %lu no_uplink %lu probe_tx %lu\n", t.failover, t.no_uplink, t.probe_tx);
     }
+    if (c.dyn) {
+        // What worker 0 last wrote about the addresses the provider gives.
+        rte_spinlock_lock(&g_sh.status_lock);
+        std::string line;
+        for (unsigned u = 0; u < c.nwan; u++)
+            if (g_sh.status4[u][0]) line += std::string(line.empty() ? "" : ", ") + g_sh.status4[u];
+        if (g_sh.status6[0]) line += std::string(line.empty() ? "" : ", ") + g_sh.status6;
+        rte_spinlock_unlock(&g_sh.status_lock);
+        std::printf("  from the provider: %s | dhcp tx %lu rx %lu, no_addr %lu\n", line.empty() ? "nothing yet" : line.c_str(),
+                    t.dhcp_tx, t.dhcp_rx, t.no_addr);
+    }
     for (unsigned p = 0; p < c.nports; p++) {
         const uint16_t dev = c.ports[p].id;
         rte_eth_stats es{};
@@ -334,6 +364,26 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
                         c.nwan > 1 ? c.wan[u].name.c_str() : "", c.nwan > 1 ? " " : "", dir[sd], sp->sent_pkts,
                         sp->sent_bytes, sp->q.backlog_pkts, sp->q.drops_codel, sp->q.drops_overflow);
         }
+    // How idle each lcore was since the statistics before these: the share
+    // of that time its loop slept. A worker near 0 is busy, or gets packets
+    // too close together to sleep between them. Not said at the end: the
+    // lcores have stopped by then, and the share would be of a time they were gone for.
+    if (c.idle_sleep_us && !g_sh.stop.load(std::memory_order_relaxed)) {
+        static uint64_t prev[MAX_WORKERS + 1], prev_at = g_sh.start_ms * 1000000;
+        const uint64_t at = clock_ns(), span = at > prev_at ? at - prev_at : 1;
+        auto share = [&](unsigned i, uint64_t slept) {
+            const uint64_t d = slept - prev[i];
+            prev[i] = slept;
+            return static_cast<unsigned>(RTE_MIN(100ull, d * 100 / span));
+        };
+        std::printf("  asleep, of the time since the last statistics: workers");
+        for (auto& w : ws) std::printf(" %u", share(w->id, w->st.sleep_ns));
+        std::printf(" %%");
+        if (g_sh.shape[0][LAN] || g_sh.shape[0][WAN])
+            std::printf(", shaper %u %%", share(MAX_WORKERS, g_sh.shaper_sleep_ns.load(std::memory_order_relaxed)));
+        std::printf("\n");
+        prev_at = at;
+    }
     std::fflush(stdout);
 }
 
@@ -364,6 +414,7 @@ struct Exporter {
         in.up_mask = g_sh.up_mask.load(std::memory_order_relaxed);
         in.mbufs_in_use = rte_mempool_in_use_count(g_sh.pool);
         in.mbufs_total = g_sh.pool->size;
+        in.shaper_sleep_ns = g_sh.shaper_sleep_ns.load(std::memory_order_relaxed);
         in.resource = resource;
         in.start_ns = start_ns;
         in.now_ns = unix_ns();
@@ -395,6 +446,13 @@ static void notify_status(unsigned nw, const int* link_up, const uint32_t* link_
         const uint32_t alive = g_sh.up_mask.load(std::memory_order_relaxed);
         for (unsigned u = 0; u < c.nwan; u++)
             if (!(alive >> u & 1)) b += ", uplink " + c.wan[u].name + " down";
+    }
+    if (c.dyn) {
+        rte_spinlock_lock(&g_sh.status_lock);
+        for (unsigned u = 0; u < c.nwan; u++)
+            if (g_sh.status4[u][0]) b += std::string(", ") + g_sh.status4[u];
+        if (g_sh.status6[0]) b += std::string(", ") + g_sh.status6;
+        rte_spinlock_unlock(&g_sh.status_lock);
     }
     sd_notify(b.c_str());
 }
@@ -511,13 +569,32 @@ int main(int argc, char** argv) {
             const Net& n = cfg.net(sd, i);
             char a[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &n.ip, a, sizeof a);
-            std::printf("%s network %s/%d", sd == LAN ? "LAN" : "WAN", a, __builtin_popcount(n.mask));
+            if (sd == WAN && cfg.wan[i].dhcp) std::printf("WAN network, address by DHCP");
+            else std::printf("%s network %s/%d", sd == LAN ? "LAN" : "WAN", a, __builtin_popcount(n.mask));
             if (cfg.nports > 2) std::printf(" on the %s port", g_port_name[n.port].c_str());
             std::printf(": ");
             if (!n.tag.vid) std::printf("untagged frames\n");
             else if (!n.tag.outer) std::printf("VLAN %u, priority %u\n", n.tag.vid, n.tag.prio);
             else std::printf("VLAN %u inside VLAN %u (outer tag type 0x%04x), priority %u\n", n.tag.vid, n.tag.outer,
                              cfg.outer_tpid, n.tag.prio);
+            if (sd != WAN) continue;
+            const Uplink& up = cfg.wan[i];
+            if (up.tag.vid && (up.dhcp_prio >= 0 || up.nd_prio >= 0)) {
+                std::printf("uplink %s: the router's own frames carry", up.name.c_str());
+                if (up.dhcp_prio >= 0) std::printf(" priority %d (DHCP, DHCPv6)", up.dhcp_prio);
+                if (up.nd_prio >= 0) std::printf("%s priority %d (ARP, neighbour discovery)", up.dhcp_prio >= 0 ? "," : "", up.nd_prio);
+                std::printf("\n");
+            } else if (up.dhcp_prio >= 0 || up.nd_prio >= 0) {
+                std::printf("uplink %s: warning, a priority is asked for its DHCP or neighbour discovery frames, but its "
+                            "frames are untagged and carry none\n", up.name.c_str());
+            }
+            if (up.dhcp)
+                std::printf("uplink %s: DHCP client, %zu option(s) of the configuration sent\n", up.name.c_str(), up.dhcp_opts.size());
+            if (up.dhcp6)
+                std::printf("uplink %s: DHCPv6 client for a delegated prefix%s, %zu option(s) of the configuration sent\n",
+                            up.name.c_str(), up.pd_hint ? (", a /" + std::to_string(up.pd_hint) + " wished for").c_str() : "",
+                            up.dhcp6_opts.size());
+            if (up.gw6_auto) std::printf("uplink %s: IPv6 gateway learnt from the router advertisements\n", up.name.c_str());
         }
     if (cfg.nwan > 1) {
         for (unsigned u = 0; u < cfg.nwan; u++) {
@@ -525,8 +602,12 @@ int main(int argc, char** argv) {
             char g[INET_ADDRSTRLEN], pa[INET_ADDRSTRLEN], pr[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &up.gw, g, sizeof g);
             inet_ntop(AF_INET, &up.nat_ip, pa, sizeof pa);
-            std::printf("uplink %s: public address %s, gateway %s, priority %u, weight %u, alive while the link is up, "
-                        "the gateway answers", up.name.c_str(), pa, g, up.priority, up.weight);
+            if (up.dhcp)
+                std::printf("uplink %s: address and gateway by DHCP, priority %u, weight %u, alive while the link is up, "
+                            "it has its address, the gateway answers", up.name.c_str(), up.priority, up.weight);
+            else
+                std::printf("uplink %s: public address %s, gateway %s, priority %u, weight %u, alive while the link is up, "
+                            "the gateway answers", up.name.c_str(), pa, g, up.priority, up.weight);
             if (up.probe) std::printf(" and %s answers a ping", inet_ntop(AF_INET, &up.probe, pr, sizeof pr));
             std::printf("\n");
         }
@@ -553,7 +634,9 @@ int main(int argc, char** argv) {
             std::printf("%s port IPv6: %s", g_port_name[p].c_str(), a);
             for (unsigned i = 0; i < cfg.nets(sd); i++) {
                 const Net& n = cfg.net(sd, i);
-                if (!n.plen6 || n.port != p) continue;
+                if (n.port != p) continue;
+                if (n.pd) std::printf(" and the /64 number %x of the delegated prefix", n.pd_id);
+                if (!n.plen6) continue;
                 inet_ntop(AF_INET6, n.ip6.b, b, sizeof b);
                 std::printf(" and %s/%u", b, n.plen6);
             }
@@ -592,6 +675,8 @@ int main(int argc, char** argv) {
     for (unsigned a = 0; a < nw; a++)
         for (unsigned b = 0; b < nw; b++)
             if (a != b) g_sh.handoff[a][b] = make_ring("ho", a, b, 2048);
+    // What the provider answers the router itself, from any worker to worker 0 (dhcp.cpp).
+    if (cfg.dyn && !(g_sh.ctl = rte_ring_create("nr_ctl", 256, rte_socket_id(), RING_F_SC_DEQ))) die("rte_ring_create");
     Shaper* shapers[MAX_WAN][2] = {};
     for (int s = 0; s < 2; s++) {
         if (!cfg.shaped(static_cast<Side>(s))) continue;
@@ -633,6 +718,8 @@ int main(int argc, char** argv) {
 
     std::printf("dpdk-nat-router: %u worker(s)%s, %u port(s), %u uplink(s), filtering %s\n", nw, shaping ? " + shaper" : "",
                 cfg.nports, cfg.nwan, cfg.eif ? "endpoint-independent" : "address-and-port-dependent");
+    if (cfg.idle_sleep_us) std::printf("idle sleep: an lcore without packets sleeps up to %u us between two rounds\n", cfg.idle_sleep_us);
+    else std::printf("idle sleep off: every lcore polls all the time\n");
     std::fflush(stdout);
     // Under a service manager (Type=notify): the ports are set up and the
     // workers run. With WatchdogSec= it also expects a sign of life, which it
@@ -662,6 +749,7 @@ int main(int argc, char** argv) {
             // taken for down before it has been seen up once: some devices
             // report no link for a while after the start.
             g_sh.link_down[p].store(!link.link_status && link_changed_once[p], std::memory_order_relaxed);
+            g_sh.link_state[p].store(link.link_status ? 1 : link_changed_once[p] ? 2 : 0, std::memory_order_relaxed);
             link_changed_once[p] = link_changed_once[p] || link.link_status;
             link_changed = true;
             if (link.link_status) std::printf("%s port link up, %u Mbit/s\n", g_port_name[p].c_str(), link.link_speed);
@@ -678,6 +766,11 @@ int main(int argc, char** argv) {
             if (!now_alive) std::printf("no uplink is alive: traffic goes on as if all were\n");
             std::fflush(stdout);
             alive = now_alive;
+            link_changed = true;
+        }
+        // What worker 0 has to say about the addresses the provider gives.
+        for (char line[EventLog::LEN]; g_sh.events.take(line);) {
+            std::printf("%s\n", line);
             link_changed = true;
         }
         if (link_changed) notify_status(nw, link_up, link_mbps);

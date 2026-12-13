@@ -6,7 +6,7 @@
     "dpdk"
   ],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "editable": true,
   "graphTooltip": 1,
   "refresh": "10s",
@@ -1349,6 +1349,77 @@
             "spanNulls": false
           },
           "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Lcores: share of time busy",
+      "description": "Share of the time each worker and the shaper spent out of the idle sleep: polling or forwarding. Near 0 on a quiet line; at 1 the lcore never sleeps, because it is loaded or because its packets come less than the idle-sleep setting apart. No data with idle-sleep 0, where every lcore polls all the time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 52,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "1 - rate(natrouter_worker_sleep_time_microseconds_total{job=\"natrouter\",instance=~\"$instance\"}[$__rate_interval]) / 1e6",
+          "legendFormat": "worker {{worker}}",
+          "refId": "A",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "1 - rate(natrouter_shaper_sleep_time_microseconds_total{job=\"natrouter\",instance=~\"$instance\"}[$__rate_interval]) / 1e6",
+          "legendFormat": "shaper",
+          "refId": "B",
+          "editorMode": "code",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0,
+          "max": 1
         },
         "overrides": []
       },

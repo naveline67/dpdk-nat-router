@@ -88,6 +88,7 @@ void Worker::send_probe(unsigned up, uint16_t seq) {
 // Worker 0, once per WATCH_MS: reads the answers to the questions of the
 // last round, decides, and asks again. An uplink is alive while
 //   - the link of its port is up (the main lcore reports it),
+//   - it has its address, when that comes by DHCP (dhcp.cpp),
 //   - its gateway answers ARP, and
 //   - when it has a probe address, that address answers the echo request.
 // The answers arrive on whichever worker the NIC gives them to: ARP updates
@@ -103,22 +104,31 @@ void Worker::watch_uplinks(uint64_t now) {
         const Uplink& u = c.wan[i];
         Watch& w = watch_[i];
         const bool link = !sh_.link_down[u.port].load(std::memory_order_relaxed);
+        if (!u.ip && w.up) {  // without an address there is nothing to wait for: dead at once
+            w.up = false;
+            w.oks = 0;
+            sh_.up_why[i].store(UP_NO_ADDR, std::memory_order_relaxed);
+        }
         if (w.sent) {  // the first round only asks
             // The clocks of two workers are read at different moments: 2 ms of slack.
             const bool gw = sh_.neigh.confirmed(link_of(WAN, i), u.gw) + 2 >= w.sent;
             const bool probe = !w.probed || sh_.probe_rx[i].load(std::memory_order_relaxed) == w.seq + 1u;
-            const UpWhy why = !link ? UP_NO_LINK : !gw ? UP_NO_GATEWAY : !probe ? UP_NO_PROBE : UP_OK;
+            const UpWhy why = !link ? UP_NO_LINK : !u.ip ? UP_NO_ADDR : !gw ? UP_NO_GATEWAY : !probe ? UP_NO_PROBE : UP_OK;
             if (why == UP_OK) {
                 w.fails = 0;
                 if (!w.up && ++w.oks >= UP_AFTER) w.up = true;
             } else {
                 w.oks = 0;
-                if (w.up && (!link || ++w.fails >= DOWN_AFTER)) w.up = false;
+                if (w.up && (!link || !u.ip || ++w.fails >= DOWN_AFTER)) w.up = false;
             }
             if (!w.up && why != UP_OK) sh_.up_why[i].store(why, std::memory_order_relaxed);
         }
         if (w.up) mask |= 1u << i;
         w.sent = now;
+        if (!u.ip) {  // an address by DHCP that has not come yet, or is gone: nothing to ask, and nobody to ask as
+            w.probed = false;
+            continue;
+        }
         send_arp_req(WAN, i, u.gw);
         w.probed = u.probe != 0;
         if (w.probed) send_probe(i, ++w.seq);

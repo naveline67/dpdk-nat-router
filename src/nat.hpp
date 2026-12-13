@@ -132,6 +132,11 @@ public:
     void touch(Session& s, bool outbound, uint8_t tcp_flags, uint64_t now);
     // Frees a mapping that ended up with no session (session table full).
     void drop_if_idle(Proto p, PubRef pub);
+    // The public address of an uplink changed (a new lease: dhcp.cpp), and
+    // with it the ports its port delivers to this worker. Everything on that
+    // uplink ends here, sessions, mappings and pins, and its pools are made
+    // again from the table of owners. Not on the packet path.
+    void rehome(unsigned up);
     // Expires idle sessions. Scans a slice of the table per millisecond tick;
     // full == true scans everything (tests, shutdown).
     void expire(uint64_t now, bool full = false);
@@ -169,6 +174,7 @@ private:
         uint16_t pop() { uint16_t p = v[head]; head = (head + 1) % v.size(); count--; return p; }
     };
     void remove(uint32_t idx);
+    size_t fill_pool(unsigned up);  // the free ports of an uplink from the table of owners; returns how many are this worker's
     void free_mapping(Proto p, PubRef pub);
     bool take(Proto p, PubRef pub);  // takes one given port out of the pool, if it is there
     Mapping& map(Proto p, PubRef pub) { return maps_[ref_up(pub)][p][ref_port(pub)]; }

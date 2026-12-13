@@ -31,23 +31,11 @@ rte_hash* make_hash(const char* kind, unsigned id, uint32_t entries, uint32_t ke
 Nat::Nat(unsigned id, const Config& cfg, const Steering& steer, int socket) : cfg_(cfg), steer_(steer), id_(id) {
     size_t ports = 0;
     for (unsigned up = 0; up < cfg.nwan; up++) {
-        // This worker's ports on the public address of that uplink: those its port delivers here.
-        std::vector<uint16_t> mine;
-        for (unsigned p = cfg.nat_port_first; p <= cfg.nat_port_last; p++)
-            if (steer.pub[up][p] == id) mine.push_back(static_cast<uint16_t>(p));
-        ports += mine.size();
-        for (int pr = 0; pr < P_COUNT; pr++) {
-            maps_[up][pr].assign(65536, Mapping{});
-            free_[up][pr].v.assign(mine.size() ? mine.size() : 1, 0);
-            for (uint16_t p : mine) {
-                // A port published by a forward is never handed out, nor the
-                // identifier of the echo requests that watch the uplinks.
-                if (cfg.snat.reserved(up, static_cast<Proto>(pr), p)) continue;
-                if (pr == P_ICMP && p == PROBE_ID && cfg.nwan > 1) continue;
-                free_[up][pr].push(p);
-            }
-            pool_[up][pr] = free_[up][pr].count;
-        }
+        for (int pr = 0; pr < P_COUNT; pr++) maps_[up][pr].assign(65536, Mapping{});
+        ports += fill_pool(up);
+        // With an address by DHCP the share of this worker is not known yet,
+        // and moves a little with the address: room for the largest.
+        if (cfg.wan[up].dhcp) ports += 2048;
     }
     ses_.assign(cfg.max_sessions, Session{});
     for (uint32_t i = 0; i < cfg.max_sessions; i++) {
@@ -56,6 +44,35 @@ Nat::Nat(unsigned id, const Config& cfg, const Steering& steer, int socket) : cf
     }
     map_h_ = make_hash("map", id, static_cast<uint32_t>(ports) * P_COUNT, sizeof(MapKey), socket);
     ses_h_ = make_hash("ses", id, cfg.max_sessions, sizeof(SesKey), socket);
+}
+
+// This worker's ports on the public address of an uplink: those its port delivers here.
+size_t Nat::fill_pool(unsigned up) {
+    std::vector<uint16_t> mine;
+    for (unsigned p = cfg_.nat_port_first; p <= cfg_.nat_port_last; p++)
+        if (steer_.pub[up][p] == id_) mine.push_back(static_cast<uint16_t>(p));
+    for (int pr = 0; pr < P_COUNT; pr++) {
+        PortFifo& f = free_[up][pr];
+        f.v.assign(mine.size() ? mine.size() : 1, 0);
+        f.head = f.count = 0;
+        for (uint16_t p : mine) {
+            // A port published by a forward is never handed out, nor the
+            // identifier of the echo requests that watch the uplinks.
+            if (cfg_.snat.reserved(up, static_cast<Proto>(pr), p)) continue;
+            if (pr == P_ICMP && p == PROBE_ID && cfg_.nwan > 1) continue;
+            f.push(p);
+        }
+        pool_[up][pr] = f.count;
+    }
+    return mine.size();
+}
+
+void Nat::rehome(unsigned up) {
+    for (uint32_t i = 0; i < ses_.size(); i++)
+        if (ses_[i].used && ses_[i].up == up) remove(i);
+    for (unsigned i = npins_; i-- > 0;)
+        if (pins_[i].up == up) drop_pin(i);
+    fill_pool(up);
 }
 
 Nat::~Nat() {

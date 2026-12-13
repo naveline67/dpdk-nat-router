@@ -3,8 +3,13 @@
 // are passed to it over a single-producer/single-consumer ring.
 #pragma once
 #include <atomic>
+#include <memory>
+
+#include <rte_pause.h>
+#include <rte_spinlock.h>
 
 #include "config.hpp"
+#include "dhcp.hpp"
 #include "frag.hpp"
 #include "fw6.hpp"
 #include "nat.hpp"
@@ -28,7 +33,24 @@ constexpr uint16_t PORTMAP_PORT = 5351;
 using TxFn = uint16_t (*)(void* ctx, uint16_t port, uint16_t queue, rte_mbuf** pkts, uint16_t n);
 
 // Why an uplink was found dead (Shared::up_why).
-enum UpWhy : uint8_t { UP_OK = 0, UP_NO_LINK, UP_NO_GATEWAY, UP_NO_PROBE };
+enum UpWhy : uint8_t { UP_OK = 0, UP_NO_LINK, UP_NO_GATEWAY, UP_NO_PROBE, UP_NO_ADDR };
+
+// A frame the router sends for itself may carry another priority in its tags
+// than the one of its network (Uplink::dhcp_prio, nd_prio): the priority plus
+// one, in these bits of m->vlan_tci, above the index of the network. Only on
+// frames that go straight to Worker::tx.
+constexpr unsigned OWN_PRIO_SHIFT = 12;
+
+// What worker 0 has to say when an address comes, changes or goes: lines for
+// the main lcore to print, since a worker never writes to a file itself.
+struct EventLog {
+    static constexpr unsigned N = 64, LEN = 224;
+    void say(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+    bool take(char* out);  // LEN bytes; false when there is nothing
+private:
+    char text_[N][LEN];
+    std::atomic<uint32_t> head_{0}, tail_{0};
+};
 
 struct Shared {
     Config cfg;
@@ -55,6 +77,45 @@ struct Shared {
     std::atomic<uint8_t> up_why[MAX_WAN]{};              // why an uplink is not (UpWhy)
     std::atomic<bool> link_down[MAX_PORTS]{};            // per port, written by the main lcore
     std::atomic<uint32_t> probe_rx[MAX_WAN]{};           // sequence number of the last answer to a probe, plus one
+    // Per port, written by the main lcore: 0 = not known yet, 1 = up, 2 = down.
+    // The DHCP clients ask again when a link comes back (dhcp.cpp).
+    std::atomic<uint8_t> link_state[MAX_PORTS]{};
+
+    // ---- settings that change while the router runs ----------------------
+    //
+    // The address, subnet and gateway of an uplink that takes them by DHCP,
+    // the IPv6 gateway learnt from a router advertisement and the LAN
+    // prefixes cut from a delegated prefix are fields of `cfg`, and the
+    // table of who owns which public port (Steering::pub) follows the public
+    // address. Worker 0 runs the clients and is the only one to write these.
+    // It does so through change(): every other worker is first made to wait
+    // at the top of its loop, between two rounds, so no packet is ever
+    // processed with half of a change, and the packet path reads plain
+    // fields as before. Each worker then brings what it keeps for itself in
+    // line (Worker::sync): its pools of public ports and its mappings on an
+    // uplink whose address changed.
+    std::atomic<uint32_t> gen{0};                 // moves with every change
+    std::atomic<uint32_t> pause_seq{0};           // odd while a change is being written
+    std::atomic<uint32_t> pause_ack[MAX_WORKERS]{};  // the pause_seq each worker is waiting out
+    std::atomic<bool> in_run[MAX_WORKERS]{};      // the worker is in run(): it has to be waited for
+    uint32_t addr_gen[MAX_WAN] = {};              // moves when the public address of an uplink changes (written inside change)
+    template <class F> void change(unsigned self, F&& write) {
+        const uint32_t seq = pause_seq.fetch_add(1) + 1;
+        for (unsigned w = 0; w < nworkers; w++)
+            while (w != self && in_run[w].load() && pause_ack[w].load() != seq) rte_pause();
+        write();
+        gen.fetch_add(1);
+        pause_seq.fetch_add(1);
+    }
+    // Packets for the router itself that worker 0 deals with, whichever
+    // worker the NIC gave them to: the answers of the DHCP and DHCPv6 servers
+    // and the router advertisements of the provider. Null = none are expected.
+    rte_ring* ctl = nullptr;
+    EventLog events;
+    // One line per uplink for the statistics: its addresses as they are now.
+    rte_spinlock_t status_lock = RTE_SPINLOCK_INITIALIZER;
+    char status4[MAX_WAN][96] = {};
+    char status6[160] = {};
     TxFn tx = nullptr;
     void* tx_ctx = nullptr;
     std::atomic<bool> stop{false};
@@ -62,6 +123,8 @@ struct Shared {
     // When the shaper lcore last went round its loop (clock_ms), for the
     // watchdog of the main lcore.
     std::atomic<uint64_t> shaper_alive_ms{0};
+    // The time the shaper lcore slept because it had nothing to send (idle.hpp), in nanoseconds.
+    std::atomic<uint64_t> shaper_sleep_ns{0};
 
     // Writes the tag (or the two tags) of its network on each finished frame:
     // the network of that side that m->vlan_tci names (see Worker::untag). A frame that cannot take its tag is freed. Returns how
@@ -94,6 +157,10 @@ struct WorkerStats {
     // probe_tx: echo requests sent to watch the uplinks.
     uint64_t no_uplink = 0, failover = 0, probe_tx = 0;
     uint64_t local_echo = 0, icmp_err = 0;
+    // Addresses from the provider (dhcp.cpp). no_addr: packets dropped
+    // because their uplink has no address yet, or IPv6 no gateway. dhcp_tx,
+    // dhcp_rx: DHCP and DHCPv6 messages sent, and received for the clients.
+    uint64_t no_addr = 0, dhcp_tx = 0, dhcp_rx = 0;
     // Jumbo frames on the LAN (--lan-mtu): packets from the LAN that the WAN
     // link cannot take. too_big: not forwarded, and answered with an ICMP
     // error when their kind allows one. frag_out: sent as fragments.
@@ -104,6 +171,8 @@ struct WorkerStats {
     // with a refusal, and not answered (malformed, or more than the limit).
     uint64_t portmap = 0, portmap_refused = 0, portmap_drop = 0;
     uint64_t v6_fwd = 0, nd_rx = 0, ns_tx = 0, ra_tx = 0;  // IPv6: forwarded, neighbour discovery received, solicitations and advertisements sent
+    // Not a packet count: the time run() slept because no packet came (idle.hpp), in nanoseconds.
+    uint64_t sleep_ns = 0;
 };
 
 class Worker {
@@ -115,12 +184,16 @@ public:
 
     void ingress(rte_mbuf* m, uint64_t now_ms);  // a frame received from a port (m->port set)
     void burst(rte_mbuf** pk, unsigned n, uint64_t now_ms);  // the frames of one RX burst
-    void drain_handoff(uint64_t now_ms);         // packets other workers passed to us
+    unsigned drain_handoff(uint64_t now_ms);     // packets other workers passed to us; returns how many
     void flush();                                // push out everything buffered
     void tick(uint64_t now_ms);                  // periodic work of worker 0: router advertisements, port mapping announcements, the watch on the uplinks
     void retry_waiting(uint64_t now_ms);         // packets held for an unresolved neighbour: send, keep or give up
     void frag_expire(uint64_t now_ms);           // fragments held for a first fragment that did not come: give up
-    void poll(uint64_t now_ms);                  // one iteration of the main loop
+    unsigned poll(uint64_t now_ms);              // one iteration of the main loop; returns how many packets it took in
+    // Brings this worker in line with a change of the settings (Shared::change). One comparison when there was none.
+    void sync() { if (unlikely(gen_ != sh_.gen.load(std::memory_order_acquire))) resync(); }
+    const Dhcp4& dhcp4(unsigned up) const { return dyn_->v4[up]; }  // worker 0 of a router with Config::dyn
+    const Dhcp6& dhcp6() const { return dyn_->v6; }
     int run();                                   // lcore entry: loops until Shared::stop
 
     Nat nat;
@@ -195,6 +268,34 @@ private:
     bool flow_of(const Pkt& p, Side side, unsigned net, Flow& f) const;
     void arp_in(rte_mbuf* m, Side side);
     void send_arp_req(Side side, unsigned net, rte_be32_t target);
+    void resync();
+    void wait_out(uint32_t seq);  // a change is being written: wait at the top of the loop
+    // Gives a frame the router sends for itself on an uplink the priority asked for (-1 = none of its own).
+    static void own_prio(rte_mbuf* m, int8_t prio) {
+        if (prio >= 0) m->vlan_tci = static_cast<uint16_t>(m->vlan_tci | (prio + 1) << OWN_PRIO_SHIFT);
+    }
+    void nd_prio(rte_mbuf* m, Side side) { if (side == WAN) own_prio(m, sh_.cfg.wan[m->vlan_tci].nd_prio); }
+
+    // Addresses from the provider (dhcp.cpp)
+    void ctl_pass(rte_mbuf* m);          // a packet for the clients: to worker 0
+    bool dhcp4_for_us(rte_mbuf* m, Side side);  // an IPv4 frame not addressed to the router: a DHCP answer all the same?
+    void dyn_tick(uint64_t now_ms);      // worker 0: the packets passed to it, then the timers
+    void ctl_in(rte_mbuf* m);
+    void dhcp4_in(rte_mbuf* m);
+    void dhcp4_run(unsigned up);
+    bool dhcp4_send(unsigned up, uint8_t type);
+    void dhcp4_start(unsigned up, uint64_t delay_ms);
+    void wan4_set(unsigned up, rte_be32_t ip, rte_be32_t mask, rte_be32_t gw);
+    void dhcp6_in(rte_mbuf* m);
+    void dhcp6_run();
+    void dhcp6_send(uint8_t type);
+    void dhcp6_start(uint64_t delay_ms);
+    void pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s);
+    void ra_in(rte_mbuf* m);
+    void send_rs(unsigned up);
+    void gw6_set(const In6& gw);
+    void status_update();
+    uint32_t rnd();
     void ip4_in(rte_mbuf* m, Side side, bool from_nic = false);
     void route4(rte_mbuf* m, const Pkt& p, Side side, bool from_nic);
     void frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic);
@@ -261,6 +362,7 @@ private:
     bool parse6(rte_mbuf* m, Pkt6& p) const;
     bool flow6_of(const Pkt6& p, Side side, Flow6& f) const;
     void ip6_in(rte_mbuf* m, Side side, bool from_nic = false);
+    [[gnu::cold, gnu::noinline]] void own6_other(rte_mbuf* m, const Pkt6& p, Side side);
     void forward6(rte_mbuf* m, const Pkt6& p, Side from);
     void nd_in(rte_mbuf* m, const Pkt6& p, Side side);
     void echo6(rte_mbuf* m, const Pkt6& p, Side side);
@@ -299,6 +401,9 @@ private:
     unsigned pm_ann_left_ = 0;  // announcements still to send after the start (worker 0)
     uint64_t pm_ann_next_ = 0;
     Watch watch_[MAX_WAN];
+    uint32_t gen_ = 0;                   // Shared::gen this worker is in line with
+    uint32_t addr_seen_[MAX_WAN] = {};   // Shared::addr_gen its port pools were built for
+    std::unique_ptr<Dyn> dyn_;           // worker 0 of a router with Config::dyn: the clients
     struct OnPort { rte_ether_addr mac; uint8_t port; uint8_t pad; };
     OnPort on_[2][MAX_LAN] = {};  // [side][network]: built once, by the constructor
     uint64_t own_ = 0;            // maybe_own(): one bit per address of the router      // worker 0

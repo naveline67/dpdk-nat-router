@@ -24,6 +24,27 @@ lan-ip 192.168.10.1/24
 wan-ip 203.0.113.2/24
 wan-gw 203.0.113.1
 
+# Address and gateway from the provider by DHCP, instead of the two lines
+# above; the IPv6 prefix of the LAN by DHCPv6 prefix delegation, each LAN
+# network taking a /64 of it (pd, or pd:N for the /64 number N); the IPv6
+# gateway from the provider's router advertisement.
+#wan-ip dhcp
+#wan-dhcp6 on
+#lan-ip6 pd
+# For a provider that answers only to its own box: the MAC address of the
+# box, the options it sends (CODE=VALUE, the value made of str:TEXT and
+# hex:BYTES pieces joined by commas), and an 802.1p priority for the DHCP
+# and DHCPv6 messages while the traffic keeps the priority of the VLAN.
+# The README has an example. An authentication option is a credential:
+# keep this file readable by root only.
+#wan-vlan 832
+#wan-mac AA:BB:CC:DD:EE:FF
+#wan-dhcp-prio 6
+#wan-nd-prio 6                  # the same for ARP and neighbour discovery
+#wan-dhcp-option 60=str:sagem
+#wan-dhcp6-option 16=hex:0000040E0005736167656D
+#wan-pd-hint 56                 # the prefix length asked for
+
 # More networks on the LAN port, each on its own VLAN: VLAN=ADDRESS/LEN[,IPV6/LEN]
 #lan-net 20=192.168.20.1/24
 #wan-vlan 832:6
@@ -91,3 +112,10 @@ fw in deny tcp to any port 22
 
 # Statistics printed every so many seconds; 0 = only on SIGUSR1 and at the end.
 #stats-interval 0
+
+# A worker or the shaper that gets no packets sleeps between two looks at
+# its queues, this many microseconds at most (0 to 1000), so an idle router
+# does not keep its cores at 100 %. The first packet after a quiet moment
+# waits for the end of one sleep at most. 0 = never sleep: every lcore
+# polls all the time. On a 10 Gbit/s link use 50 or less, or 0.
+#idle-sleep 100

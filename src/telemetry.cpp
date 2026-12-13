@@ -295,6 +295,7 @@ const Named DROPS[] = {
     {&WorkerStats::neigh_miss, "neigh_miss"}, {&WorkerStats::wrong_vlan, "wrong_vlan"},
     {&WorkerStats::too_big, "too_big"}, {&WorkerStats::fw_out, "fw_out"}, {&WorkerStats::fw_in, "fw_in"},
     {&WorkerStats::portmap_drop, "portmap_drop"}, {&WorkerStats::no_uplink, "no_uplink"},
+    {&WorkerStats::no_addr, "no_addr"},
 };
 const Named HANDLED[] = {
     {&WorkerStats::hairpin, "hairpin"}, {&WorkerStats::arp_rx, "arp_rx"}, {&WorkerStats::arp_req_tx, "arp_req_tx"},
@@ -305,7 +306,7 @@ const Named HANDLED[] = {
     {&WorkerStats::v6_fwd, "v6_fwd"}, {&WorkerStats::nd_rx, "nd_rx"}, {&WorkerStats::ns_tx, "ns_tx"},
     {&WorkerStats::ra_tx, "ra_tx"}, {&WorkerStats::portmap, "portmap"},
     {&WorkerStats::portmap_refused, "portmap_refused"}, {&WorkerStats::failover, "failover"},
-    {&WorkerStats::probe_tx, "probe_tx"},
+    {&WorkerStats::probe_tx, "probe_tx"}, {&WorkerStats::dhcp_tx, "dhcp_tx"}, {&WorkerStats::dhcp_rx, "dhcp_rx"},
 };
 }  // namespace
 
@@ -338,6 +339,12 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         uint64_t wan = s.handoff_wan, all = s.handoff;
         m.point(all > wan ? all - wan : 0, {{"worker", wid[w]}, {"port", "lan"}});
         m.point(wan, {{"worker", wid[w]}, {"port", "wan"}});
+    }
+
+    if (in.cfg->idle_sleep_us) {
+        m.sum("natrouter.worker.sleep.time", "us",
+              "Time the worker's loop slept because no packet came (idle-sleep); its rate is the share of time the lcore is idle");
+        for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->st.sleep_ns / 1000, {{"worker", wid[w]}});
     }
 
     m.gauge("natrouter.nat.sessions", "{session}", "IPv4 NAT sessions in the worker's table");
@@ -439,6 +446,10 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         each([&](const Shaper&, const Uplink& up, const char* d, int s) {
             m.point(up.shape_bps[s], {{"direction", d}, {"uplink", up.name}});
         });
+        if (in.cfg->idle_sleep_us) {
+            m.sum("natrouter.shaper.sleep.time", "us", "Time the shaper's loop slept because it had nothing to send (idle-sleep)");
+            m.point(in.shaper_sleep_ns / 1000);
+        }
     }
 
     m.gauge("natrouter.mbufs.in_use", "{buffer}", "Packet buffers out of the pool");

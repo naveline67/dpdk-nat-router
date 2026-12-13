@@ -106,15 +106,26 @@ struct Steering {
                 t6[off] = static_cast<uint8_t>(v);
                 v6_tab_[off][v] = static_cast<uint16_t>(toeplitz(key[LAN], KEY_LEN, t6, 36) & mask(LAN));
             }
-        for (unsigned u = 0; u < nwan && u < MAX_WAN; u++) {
-            std::memset(t, 0, sizeof t);
-            std::memcpy(t + 4, &nat_ip[u], 4);        // WAN: dst ip = bytes 4..7, dst port = bytes 10..11
-            for (unsigned p = 0; p < 65536; p++) {
-                t[10] = static_cast<uint8_t>(p >> 8);
-                t[11] = static_cast<uint8_t>(p);
-                pub[u][p] = static_cast<uint8_t>(reta[WAN][toeplitz(key[WAN], KEY_LEN, t, 12) & mask(WAN)]);
+        for (unsigned u = 0; u < nwan && u < MAX_WAN; u++) calc_pub(nat_ip[u], pub[u]);
+    }
+    // Fills out[65536] with the owner of each public port of one public
+    // address (see pub). The hash is linear, so it is put together from the
+    // part of the address and the parts of the two bytes of the port: an
+    // uplink whose address changes while the router runs (dhcp.cpp) gets its
+    // table in microseconds.
+    void calc_pub(rte_be32_t nat_ip, uint8_t* out) const {
+        uint8_t t[12] = {};
+        std::memcpy(t + 4, &nat_ip, 4);               // WAN: dst ip = bytes 4..7, dst port = bytes 10..11
+        const uint32_t base = toeplitz(key[WAN], KEY_LEN, t, 12);
+        uint32_t part[2][256];
+        for (unsigned b = 0; b < 2; b++)
+            for (unsigned v = 0; v < 256; v++) {
+                std::memset(t, 0, sizeof t);
+                t[10 + b] = static_cast<uint8_t>(v);
+                part[b][v] = toeplitz(key[WAN], KEY_LEN, t, 12);
             }
-        }
+        for (unsigned p = 0; p < 65536; p++)
+            out[p] = static_cast<uint8_t>(reta[WAN][(base ^ part[0][p >> 8] ^ part[1][p & 0xff]) & mask(WAN)]);
     }
     void init(unsigned workers, unsigned lan_bits, unsigned wan_bits, rte_be32_t nat_ip) {
         init(workers, lan_bits, wan_bits, &nat_ip, 1);

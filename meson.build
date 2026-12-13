@@ -15,7 +15,7 @@ add_project_arguments('-DNR_VERSION="' + meson.project_version() + '"', language
 dpdk = dependency('libdpdk', static : true)
 
 lib = static_library('natrouter',
-  files('src/config.cpp', 'src/fw6.cpp', 'src/nat.cpp', 'src/portmap.cpp', 'src/rules.cpp', 'src/shaper.cpp', 'src/telemetry.cpp',
+  files('src/config.cpp', 'src/dhcp.cpp', 'src/fw6.cpp', 'src/nat.cpp', 'src/portmap.cpp', 'src/rules.cpp', 'src/shaper.cpp', 'src/telemetry.cpp',
         'src/uplink.cpp', 'src/worker.cpp', 'src/worker6.cpp'),
   dependencies : dpdk)
 

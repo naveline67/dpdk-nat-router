@@ -53,6 +53,8 @@ service, and the build for another machine.
 | 15 | A port opened at the request of a LAN host (UPnP and the like) not covered; the natural way is a forward added while the router runs. | The host's own mapping, pinned on the worker that owns its inside endpoint, with a public port of that worker's pool (section 4, "Port mappings on request"). NAT-PMP and PCP, not UPnP IGD. | A forward added at run time means a rule table that changes under the workers, and a public port taken from the pool of another worker that may be using it. A pinned mapping is ordinary NAT state on one worker: both directions of its traffic arrive there by the NIC's hash, it has sessions, and nothing shared changes. The price is that the router chooses the public port. NAT-PMP and PCP leave that choice to the router; UPnP IGD's usual request names the port, and needs an HTTP server besides. |
 | 16 | One LAN port and one WAN port. Several uplinks not covered; the usual way to share them is per connection, by a hash of the flow. | Up to 8 ports, each carrying LAN networks or uplinks, and up to 4 uplinks. The uplink is chosen per LAN host, from priorities, weights and rules, among the uplinks a watch finds alive (section 3, "Several uplinks, and networks on any port"). | A mapping is endpoint-independent on one public address: connections of one inside endpoint spread over two addresses would break what the mapping promises, and applications that open several connections (and the sites they log in to) expect one address. Per host, each mapping still lives on one worker and both its directions reach that worker by the NIC's hash, with one key per side as before. |
 | 17 | One idle timeout for every UDP flow. | Two kinds of UDP flow are forgotten sooner: one seen in one direction only (30 s) and one to port 53 (10 s). Every other UDP flow keeps the 120 s (section 4). | A UDP flow holds a session and, through its mapping, one public port of one worker's pool for its whole idle time, and a pool cannot borrow from another worker's. Most short UDP flows are DNS queries, each from a new port: at 120 s a worker with 16 000 ports is out of them at 134 new ports per second. RFC 4787 allows a shorter timer for a well-known destination port (REQ-5a); for unanswered flows it does not (REQ-5 asks for two minutes), and the router follows what Linux does there (30 s until the first reply). Both are settings and can be turned off. |
+| 18 | Every lcore polls all the time, as a DPDK program does: each worker and the shaper keep a core at 100 % with or without traffic. | A worker or the shaper that has had nothing to do for a while sleeps between two rounds of its loop, up to `idle-sleep` microseconds at a time (100 by default; 0 = never). Under traffic it polls as before (section 3, "Idle sleep"). | On a home line the router is idle most of the day, and five busy cores are heat and noise for nothing: on TAP devices each lcore went from 100 % to 2.4 % of a core. The price is a wait of one sleep at most for the first packet after a quiet moment. A plain timed sleep, not receive interrupts: a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers. |
+| 19 | The addresses of an uplink are settings: the WAN address, its gateway and the LAN's IPv6 prefix are fixed at start, and everything computed from them (who owns which public port, each worker's pools) is computed once. The MAC address is the card's. | An uplink may take its IPv4 address by DHCP, the LAN's IPv6 prefix by DHCPv6 prefix delegation and its IPv6 gateway from the provider's router advertisement, with clients built into the router; the MAC address of its port, the options these clients send and the 802.1p priority of their messages are settings (section 3, "Addresses from the provider"). | Without it the router cannot replace the box of a provider that gives addresses by DHCP, and some providers answer only to what looks like their box (its MAC address, its options, a priority on DHCP). A client outside the router is not possible: a port taken by DPDK has no kernel interface for `dhclient` to use. The price is settings that change while the workers run. They are written by one worker while the others wait between two rounds of their loop, so the packet path still reads them as plain fields; a changed public address ends every mapping on that uplink, as it does on any NAT. |
 
 ## 3. Threads and ownership
 
@@ -76,6 +78,8 @@ never derived from the lcore list, so enabling the shaper cannot change it.
 The main lcore prints statistics, the next N lcores are the workers, and
 the one after them is the shaper when shaping is enabled. The router
 refuses to start with fewer lcores than that; further lcores stay idle.
+A worker or the shaper without packets sleeps most of the time ("Idle
+sleep" below); the main lcore sleeps between two looks at the links.
 
 ### Steering by the NIC
 
@@ -547,6 +551,184 @@ What is verified:
   card with four ports would show first: that its ports really have the
   same table size, and `rss_mismatch` 0 with a LAN key on two of them.
 
+### Addresses from the provider
+
+An uplink can get from the provider what the sections above take from
+the settings (`src/dhcp.cpp`, amendment 19):
+
+| What | How | Setting |
+|---|---|---|
+| IPv4 address, subnet, gateway | DHCP (RFC 2131) | `wan-ip dhcp`, `ip=dhcp` |
+| the IPv6 prefix of the LAN networks | DHCPv6 prefix delegation (RFC 8415, IA_PD only) | `wan-dhcp6 on`, and `lan-ip6 pd[:N]` on each network that takes a /64 of it |
+| the IPv6 gateway | the first router of the uplink that advertises itself as a default router | `wan-gw6 auto` (the default with `wan-dhcp6`) |
+
+and can be made to look like the provider's own box:
+
+| What | Setting |
+|---|---|
+| the MAC address of the port | `wan-mac` (`rte_eth_dev_default_mac_addr_set`, before the port starts) |
+| options sent as given, in DHCP and DHCPv6 | `wan-dhcp-option CODE=VALUE`, `wan-dhcp6-option CODE=VALUE` |
+| the 802.1p priority of the router's own DHCP and DHCPv6 messages | `wan-dhcp-prio` |
+| the same for its ARP and neighbour discovery on the uplink | `wan-nd-prio` |
+
+**Who does it.** Worker 0, in its periodic work between two bursts
+(`Worker::tick`, every 100 ms for the timers). The clients are state
+machines over frames it builds and reads itself; there is no socket and
+no thread. Their answers arrive on whichever worker the NIC gives them
+to: a DHCP answer to the address being offered or to everyone, one to
+UDP port 68 of the address in use (a renewal), a DHCPv6 answer to the
+link-local address, a router advertisement. Each is recognised on a path
+that was already a slow one (a frame not for the router's MAC address, a
+destination that is not the public address, public port 68 with no
+mapping, the router's own IPv6 address, neighbour discovery) and passed
+to worker 0 over one ring (`Shared::ctl`, many producers, one consumer).
+This is a new exception to the rule that only ICMP, hairpins and
+fragments cross cores; it concerns a few frames per lease, never the
+traffic, and they are counted in `handoff` like the others. UDP port 68
+of a DHCP uplink is the client's: it must be outside `nat-ports` and no
+forward may name it, and with a DMZ host it still goes to the client.
+
+**How a setting changes under running workers.** The packet path reads
+the address, mask and gateway of an uplink, its public address, the
+table of who owns which public port (`steer.pub`), the IPv6 gateway and
+the LAN prefixes as plain fields. Worker 0 is their only writer, through
+`Shared::change`: it raises a counter (`pause_seq`, odd while writing),
+waits until every other worker has acknowledged it at the top of its
+loop, writes, and lowers it. A worker therefore never reads a half
+written value, and pays for it with one comparison per round of its loop
+(`Worker::sync`). Nothing is added per packet except one test of the
+public address in `nat_out`. After a change each worker makes again what
+it had derived from the old values (`Worker::resync`): the bits of its
+own addresses, and, when a public address changed, its pools of public
+ports for that uplink, which follow from the new table of owners
+(`Steering::calc_pub`, computed by worker 0 before anyone waits). Every
+mapping and session of that uplink ends (`Nat::rehome`): they were of
+the address that is gone. Hosts that asked for port mappings are told by
+a new epoch (section 4). The wait is as long as the longest burst in
+progress, some microseconds; it happens when a lease or a prefix comes,
+changes or goes, not at each renewal.
+
+While an uplink has no address it carries nothing: the packets of its
+hosts are dropped before any state is made (`no_addr`), nothing is
+answered by ARP for 0.0.0.0, and with several uplinks it is dead from
+the start ("no address yet"), so its hosts use the others; it becomes
+alive when it has its address and its gateway answers (the watch above).
+
+**DHCP.** DISCOVER, the first OFFER that can be used, REQUEST, ACK; no
+broadcast flag (the answer to the offered address at the port's MAC
+address is accepted, and so is one to everyone). Asked again after 4, 8,
+16, 32 and then 64 s, a second more or less. The lease is renewed at T1
+with the server itself, through the gateway if it is not on the link,
+and at T2 with anyone; T1 and T2 are the server's, or a half and seven
+eighths of the lease. At the end of the lease the address is taken away
+and the client starts again. A NAK takes it away at once and the client
+starts again after 10 s. A lease that names no gateway, or whose subnet
+overlaps a LAN network, is said and not used, and asked again a minute
+later. When the link of the port comes back the client starts again
+from DISCOVER, naming the address it has, which stays in use meanwhile
+until its lease ends: given again, nothing changes for the traffic. The
+client sends its message type, the client identifier (01 and the MAC
+address) and a parameter list (1, 3, 6, 15, 28, 51, 58, 59) by itself;
+an option given in the settings with one of these codes replaces it, any
+other is added, and 50, 51, 53 and 54 are refused, being the exchange's.
+Its messages have DSCP CS6. The DNS servers of the lease are not used:
+the router has no resolver and no DHCP server for the LAN.
+
+**DHCPv6.** Only a prefix is asked for (one IA_PD, IAID 1; no address
+for the uplink, which uses its link-local one). SOLICIT to ff02::1:2
+with hop limit 1, the first ADVERTISE that has a usable prefix, REQUEST,
+REPLY; RENEW at T1 to the server that delegated, REBIND at T2 to any;
+retransmissions as RFC 8415 section 15 says (1 s doubling to 120 s for
+SOLICIT, 10 s doubling to 600 s for RENEW and REBIND). The client
+identifier is DUID-LL of the port's MAC address unless option 1 is
+given; the option request (23, 24) likewise for option 6; the length
+wished for is `wan-pd-hint` (56). When the uplink takes its IPv4 address
+by DHCP, DHCPv6 starts only once that address is there. A reply without
+a usable prefix (a status, or a valid lifetime of 0) starts the client
+again from SOLICIT 10 s later; the prefix it has stays until its valid
+lifetime ends, except when the server took back that very prefix. A
+reply that takes the prefix back and gives another one is a change.
+
+**The LAN prefixes.** A network with `lan-ip6 pd:N` gets the /64 number N
+(hexadecimal, 0 by default) of the delegated prefix, the router at `::1`;
+a number that does not fit (N of 1 or more in a delegated /64) leaves
+that network without IPv6, and the router says so. The router
+advertisements carry what is left of the lifetimes of the delegation
+(the RFC 4861 defaults for a static prefix, as before). When the prefix
+changes or goes, the hosts are told at once, and for two hours the old
+/64 is advertised with a preferred lifetime of 0, so that they stop
+using addresses the provider no longer routes (RFC 9096). A packet from
+outside for a part of the delegated prefix that is on no network is
+dropped, not sent back to the provider, who would send it again.
+
+**The IPv6 gateway.** With `wan-gw6 auto` the router solicits the routers
+of the uplink (three times at 4 s, then every 30 s while it knows none)
+and takes the first one whose advertisement has a router lifetime above
+0 and a link-local source, with the link-layer address it gives. It is
+forgotten when it advertises a lifetime of 0, or has not advertised
+itself for the lifetime it gave; another router is not taken while one
+is in use. Nothing else of the advertisement is used: no address is
+configured from its prefixes. While the router has no IPv6 gateway, or a
+network has no prefix, it advertises itself to the LAN with a router
+lifetime of 0, so the hosts do not send it what it would drop.
+
+**A priority per frame.** A worker hands a frame to its port with the
+number of its network in `vlan_tci`; `Shared::tag` writes the tags. The
+four high bits of that field now carry a priority of the frame's own,
+plus one, for the frames the router sends for itself; 0 means the
+priority of the network, as before. Only frames that go straight to the
+port use it, never one that passes through the shaper. A priority needs
+a VLAN on the uplink and is refused without one.
+
+**What it says.** Worker 0 writes one line per event into a small ring
+that the main lcore prints (`uplink wan: address 100.64.3.7/22, gateway
+100.64.0.1, by DHCP from 100.64.0.1, lease 3600 s`), and the statistics
+get a line `from the provider:` with the address, the prefix and the
+gateway of the moment, and the counters `dhcp tx`, `dhcp rx`, `no_addr`.
+
+Verified, and not:
+
+- Unit tests (`test_dhcp4`, `test_dhcp6_pd`, `test_provider_box`,
+  `test_dhcp_config`): the whole life of a lease and of a delegation on
+  the real worker code with a manual clock, every message checked field
+  by field; four workers and the simulated NIC before and after each
+  change of address, with `rss_mismatch` 0, no hand-off for the traffic,
+  and the table of owners equal to one built from scratch for the new
+  address; the hand-off of the answers; priorities per frame, stacked
+  tags included; the settings and what is refused.
+- `tests/e2e-dhcp.sh`: the router itself on TAP devices against
+  `tests/fake-provider.py`, which answers only a client with the MAC
+  address, the options and the priority 6 of the box it knows. First
+  without `wan-dhcp-prio`: ignored, no address. Then with it: address,
+  prefix, gateway; IPv4 and IPv6 traffic of a LAN host that configured
+  itself from the router's advertisement; priority 6 on DHCP, DHCPv6,
+  ARP and neighbour discovery and 0 on the traffic, read from the tags
+  on the provider's side; renewals, with a TCP connection that stays
+  open across two of them; an address and a prefix changed by the
+  provider; a provider that goes silent until both run out, and comes
+  back. Leases of 20 and 40 s.
+- Not verified: anything on the X710. The MAC address has been set
+  through the TAP driver only; the i40e driver has the operation
+  (`i40e_set_default_mac_addr`) but it has not run here. Nothing has
+  been tried against a real provider. The settings in the README's
+  example for Orange (VLAN 832, the options 60, 61, 77 and 90, DHCPv6
+  11, 15 and 16, priority 6) come from the user's notes and public
+  guides, not from a capture of a box: the encoding of each option is to
+  be compared with what the box sends before trusting it. DHCP and
+  DHCPv6 servers other than the test's (relays, several servers
+  answering, a server that changes T1 and T2 at each renewal) have not
+  been tried.
+- Not built: PPPoE; an IPv6 address for the uplink itself (IA_NA or
+  autoconfiguration: the router's own traffic to the Internet has none,
+  which matters only for a ping to its WAN side); the release of a lease
+  at stop (DHCPRELEASE, DHCPv6 RELEASE: the provider keeps the binding
+  until it runs out); the detection of an address already in use (an ARP
+  probe before taking a lease); Reconfigure (DHCPv6) and FORCERENEW;
+  rapid commit; the DNS servers of the lease, since the router gives the
+  LAN none by itself; a saved lease that survives a restart (the client
+  asks from the start each time, and a provider that gives the same
+  address and prefix to the same box changes nothing for the hosts).
+
 ### The packet path of a burst
 
 A worker takes up to 32 frames from a port at a time and goes over them
@@ -652,6 +834,116 @@ cache when the worker reaches them, about where a NIC leaves them. Not
 verified on the X710: that it marks the buffers as its driver's source says
 (`csum_sw` will tell), the bulk freeing, and any gain in packets per second
 (section 8, item 1).
+
+### Idle sleep
+
+A DPDK loop never blocks: it asks the card for packets again and again, so
+each worker and the shaper kept a core at 100 % whether packets came or
+not. Since 2026-12-12 a loop that has had nothing to do sleeps
+(`src/idle.hpp`; setting `idle-sleep`, microseconds, default 100, 0 to
+1000, 0 = never sleep, which is the behaviour before).
+
+The rule, the same for a worker and for the shaper, with S the setting:
+
+- a round that had work is followed by the next round at once. Work, for a
+  worker, is a packet taken from a port or from a hand-off ring; for the
+  shaper, a packet taken from a worker's ring, a packet sent, or a packet
+  still in a queue (it waits for tokens and must leave the moment they are
+  there: the shaper never sleeps on a backlog);
+- a loop without work for less than S goes on polling. Traffic with gaps
+  shorter than S never meets a sleep;
+- after that it sleeps between two rounds: a quarter of the time it has
+  been idle, so S/4 first, and S once it has been idle for 4 S;
+- the first round with work puts it back to polling.
+
+What a sleeping loop still does, once per round: everything a round does.
+A round sends all it buffered before it ends (`flush`), so nothing waits
+in a buffer over a sleep. The timers (expiry of the tables, router
+advertisements, the watch on the uplinks, held packets) are looked at once
+a round; they count in milliseconds, and the expiry goes one step forward
+per millisecond seen, which is why S cannot be above 1000: at 1000 a round
+comes about every 1.007 ms and the expiry round takes a few per cent
+longer than its 8 s. The sign of life for the watchdog is stored every
+round as before.
+
+What it costs:
+
+- **The first packet after a quiet moment waits for the end of a sleep**:
+  S at most, plus the time the core takes to wake. A packet that crosses
+  two sleeping lcores (a hand-off, or a worker then the shaper) can wait
+  twice.
+- **A core that sleeps is clocked down by the processor.** Here the
+  sleeping lcores sit near 900 MHz and climb to 3 to 4.6 GHz within some
+  tens of milliseconds of traffic (governor `powersave` of `intel_pstate`
+  with hardware P-states). The first packets of a burst are processed at
+  the low clock.
+- **The receive ring must hold what arrives during a sleep.** It has 1024
+  descriptors per queue. The longest sleep seen for S = 100 was 281 us; at
+  1 Gbit/s, minimum-size frames all on one queue are 1.488 million per
+  second, 418 in that time: it fits. On a 10 Gbit/s link the same burst is
+  1488 frames in 100 us and would be lost in part (`rx missed`): there,
+  set `idle-sleep` to 50 or less, or to 0.
+
+The steering is not concerned: which worker owns a packet does not change,
+only when the worker looks.
+
+Two things the sleep itself needs. The kernel wakes a thread up to 50 us
+late to group timers; each sleeping thread asks for none of that
+(`PR_SET_TIMERSLACK`), or a sleep of 20 us takes 75. And the time asleep is
+counted, per worker and for the shaper: the statistics print the share of
+the time since the statistics before (`asleep, of the time since the last
+statistics: workers 99 99 99 99 %, shaper 99 %`), and the metrics
+`natrouter.worker.sleep.time` and `natrouter.shaper.sleep.time` carry it
+(section 9). A worker near 0 % asleep is busy, or receives packets less
+than S apart.
+
+Measured on the w7-2595X, 2026-12-12:
+
+| Sleep asked | Real sleep, median | Worst of 2 s | Wake-ups per second |
+|---|---|---|---|
+| 50 us | 54 us | 179 us | 18 000 |
+| 100 us | 106 us | 281 us | 9 400 |
+| 250 us | 257 us | 586 us | 3 900 |
+| 1000 us | 1007 us | 1215 us | 990 |
+
+The router itself, on two TAP devices without traffic (4 workers and the
+shaper, processor time of each thread over 5 s):
+
+| `idle-sleep` | Each worker and the shaper |
+|---|---|
+| 0 | 100.4 % |
+| 100 | 2.4 % |
+| 1000 | 0.4 % |
+
+A TAP device costs a system call per look; a look at a queue of the X710
+is a read of memory, so the 2.4 % should be lower there. Not measured.
+
+The delay, as a LAN host on a TAP device sees it pinging the router:
+
+| `idle-sleep` | One ping every 10 ms, mean round trip | Flood ping, mean round trip |
+|---|---|---|
+| 0 | 0.147 ms | 3 us |
+| 100 | 0.212 ms | 3 us (5 to 6 us in the first flood after a quiet moment: the clock of the core) |
+| 1000 | 0.771 ms | 3 us |
+
+Sparse packets each find the worker asleep and wait 65 us on average at
+S = 100; packets that follow each other closely meet no sleep at all.
+`build/bench` does not see any of this: it calls the packet path, not the
+loop.
+
+Considered and not taken:
+
+- the wait instructions of the processor (`UMWAIT`, `TPAUSE`, through
+  `rte_power`): the thread never leaves user mode, so the core still shows
+  100 % and saves little;
+- receive interrupts (`rte_eth_dev_rx_intr_enable` and `rte_epoll_wait`):
+  a core then sleeps until a packet comes, nearer to 0 %, with a wake-up
+  that is not shorter (290 us from the deepest sleep state of this
+  processor). The reason against is in amendment 18.
+
+Not verified: the X710 with the sleep on. No hardware test has run since
+it was added; the two-port live test (TCP at the speed of the link,
+`rx missed` 0) is the one to repeat first (section 8).
 
 ### Jumbo frames on the LAN
 
@@ -1264,7 +1556,9 @@ Router advertisements (LAN only, `--ra off` disables them):
 
 See `natrouter -- --help` or the README for the settings. Required:
 `lan-ip`, and either `wan-ip` (both with prefix length) and `wan-gw`, or
-at least one `uplink` line with `port=`, `ip=` and `gw=`.
+at least one `uplink` line with `port=`, `ip=` and `gw=`. `wan-ip dhcp`
+(`ip=dhcp`) stands for the address and the gateway when the provider
+gives them (section 3, "Addresses from the provider").
 
 - The router is configured from a file, `natrouter -- --config FILE`: one
   setting per line, a name and its value up to the end of the line, `#`
@@ -1382,6 +1676,25 @@ end-to-end test through kernel network namespaces and TAP devices):
   ports runs through the same code now; the two-port live test on the
   X710 has not been repeated since that change.
 
+- the addresses of an uplink from the provider, 2026-12-13: IPv4 by
+  DHCP, the LAN prefix by DHCPv6 prefix delegation, the IPv6 gateway from
+  its advertisement, with the MAC address of the port, the options sent
+  and the priority of the router's own messages as settings (section 3,
+  "Addresses from the provider", with what was verified and what was
+  not; amendment 19). Unit tests and `tests/e2e-dhcp.sh`, on TAP devices.
+  Never on the X710, and never against a real provider. Cost on the
+  packet path, in instructions per packet (`build/bench 3 instr`, before
+  → after): IPv4 out 1421.7 → 1422.7, IPv4 in 1106.2 → 1108.2, IPv6 out
+  1326.3 → 1333.3, IPv6 in 1299.3 → 1301.3; the nanoseconds did not move
+  out of their noise (1,000 flows: 59.2, 49.0, 59.9, 63.5). IPv4 out is
+  the test of the public address before a mapping is made. Where the 7
+  instructions of IPv6 out come from was not found: not from the one
+  statement added on that path (the count is the same without it), and
+  not from the size of the uplink structure (padded to 256 bytes it was
+  worse); taking the DHCPv6 test out of `ip6_in` into a function of its
+  own brought it from +9 to +7, which suggests how the compiler lays the
+  function out rather than work added.
+
 - shorter UDP timeouts for unanswered flows and for DNS, and the free
   public ports in the statistics and the metrics (section 4, amendment
   17; section 9, "Telemetry"), 2026-12-12. Unit tests: the rule for every
@@ -1403,6 +1716,37 @@ end-to-end test through kernel network namespaces and TAP devices):
   on the X710, no run with the DNS traffic of a real LAN, and the
   defaults (30 s, 10 s) are chosen from what other routers do, not
   measured here.
+
+- the idle sleep of the workers and the shaper (section 3, "Idle sleep",
+  amendment 18), 2026-12-12, on by default at 100 us. Unit tests: the
+  rule (no sleep before the idle time reaches the setting, then a quarter
+  of the idle time, never above the setting, never with the setting at
+  0), a loop on a manual clock (polling for 100 us, at the longest sleep
+  within half a millisecond, back to polling at the first packet), the
+  real sleep of 50 us (within 49 to 90), what a worker reports as taken
+  from the hand-off rings, the setting and its limits, the two metrics.
+  On TAP devices: the processor time of each lcore (100.4 % to 2.4 %),
+  the ping delays of section 3, the line of the statistics, and
+  `tests/e2e-dualwan.sh`, all 37 checks with the sleep on. The benchmark
+  counts the same instructions per IPv4 packet (1421.7 out, 1106.2 in);
+  per IPv6 packet it counts 4 more than just before (1326.3 out, 1299.3
+  in), which are the 4 of the item above coming back with a field added
+  to the settings: the loop the sleep is in is not in the benchmark.
+  **Not settled: `tests/e2e-netns.sh`.** Two whole runs with the sleep on:
+  122 and 133 checks passed, and in each run one section failed whole, a
+  different one each time (the three LAN networks, then the shaper;
+  every section passed in at least one run). In the one whose router log
+  was kept, the router had died at start (`fatal: rx queue setup`, after
+  the TAP driver was refused `TUNSETCARRIER`): the test moves a TAP
+  device to its namespace as soon as it exists, and the router was still
+  setting up its queues. That is before any worker runs, so before any
+  sleep, and the two sections pass when started alone; but whether the
+  test failed this way before the change was not checked (no run of the
+  test with `idle-sleep 0` or with the build before it). To do: that
+  comparison, and make `start_router` wait for the router's line
+  `dpdk-nat-router: ...` before it moves the devices. Not done either:
+  anything on the X710, `tests/systemd-test.sh`, and a measurement of
+  power.
 
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
@@ -1479,13 +1823,16 @@ Not built yet, in the order I would do them:
    identification so that two LAN hosts cannot collide at a remote.
 3. **IPv6, what remains.** A live IPv6 test needs a prefix routed to
    the router, which the home network does not provide without prefix
-   delegation. Then: the prefix by DHCPv6 prefix delegation and the WAN
-   address by autoconfiguration (today both are static); extension headers,
-   fragments and other protocols (ESP) through the firewall; echo requests
-   from outside.
+   delegation. The prefix by DHCPv6 prefix delegation is built (section
+   3, "Addresses from the provider"), on TAP devices only. Then: an
+   address for the uplink itself, by DHCPv6 or autoconfiguration;
+   extension headers, fragments and other protocols (ESP) through the
+   firewall; echo requests from outside.
 4. **Several public addresses**, port parity, per-host session limits.
-5. **WAN address by DHCP or PPPoE**, a control socket (forwards and rules
-   are fixed at start today).
+5. **WAN address by PPPoE** (by DHCP it is built: section 3, "Addresses
+   from the provider"; what that leaves open is listed there, first of
+   all a run on the X710 and against a real provider), a control socket
+   (forwards and rules are fixed at start today).
 6. A jumbo frame through the X710 itself (section 3: the setting is built
    and the card accepts it, but no long frame has crossed it; it needs the
    switch and a LAN host set to the same MTU). **Routing between the LAN
@@ -1527,7 +1874,8 @@ Not built yet, in the order I would do them:
    forwards and pinned mappings that follow a failover by themselves;
    more than one probe address per uplink, so that one address going
    silent does not condemn a line; rules by destination or by port
-   besides by host; an uplink configured by DHCP or PPPoE (item 5);
+   besides by host; an uplink configured by PPPoE (item 5; one by DHCP
+   beside a static one is in the unit tests only);
    sides whose ports have different table sizes (the owner of an
    endpoint is read from the high bits of the table index, which are
    not the same hash bits for two sizes: it needs more than a common key).
@@ -1618,6 +1966,20 @@ flows take two ports, one comes back), `promtool check rules` for the
 alert file. Not done: this version of the dashboard is not in the
 installed Grafana, the alert file is not in the installed Prometheus
 (both need access I do not have), and no alert has been seen firing.
+
+The idle sleep (section 3) added two sums, `natrouter.worker.sleep.time`
+per worker and `natrouter.shaper.sleep.time`, in microseconds: the time
+the loop slept. Their rate is the share of time an lcore is idle, the
+nearest thing the router has to a load figure, and the dashboard file has
+one more panel for it (one minus that rate, per worker and for the
+shaper). They are not sent with `idle-sleep 0`. A worker adds to its
+counter after each sleep, outside the packet path; the main lcore reads
+it as it reads the others. Verified: the unit test of the document (the
+values, and their absence with the sleep off) and the line of the printed
+statistics in a run on TAP devices. Not done: this version of the
+dashboard is not in the installed Grafana either, and the two series have
+not been through the installed Prometheus (`tests/telemetry-check.sh`
+accepts their queries empty).
 
 ### The service
 

@@ -85,6 +85,16 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f) const {
     }
 }
 
+// A packet to an address of the router that is not ICMPv6: the answer of a
+// DHCPv6 server to the client (dhcp.cpp), or nothing the router listens to.
+// Kept out of ip6_in, which every forwarded packet goes through.
+void Worker::own6_other(rte_mbuf* m, const Pkt6& p, Side side) {
+    if (side == WAN && sh_.cfg.wan[sh_.cfg.up6].dhcp6 && p.nh == IPPROTO_UDP && p.l4_len >= 8 &&
+        ld16(p.l4 + 2) == RTE_BE16(DHCP6_CLIENT_PORT))
+        return ctl_pass(m);
+    drop(m, st.not_for_us);
+}
+
 void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
     const Config& c = sh_.cfg;
     Pkt6 p;
@@ -105,7 +115,7 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         if (!unicast) return drop(m, st.not_for_us);
         // An address of the router: on the LAN any of them, whichever network the frame came from.
         if (dst == sh_.ll6[net_of(m, side).port] || (side == LAN && c.lan_ip6(dst)) || (u6.plen6 && dst == u6.ip6)) {
-            if (p.nh != IPPROTO_ICMPV6 || p.l4_len < 8) return drop(m, st.not_for_us);
+            if (p.nh != IPPROTO_ICMPV6 || p.l4_len < 8) return own6_other(m, p, side);
             if (p.l4[ICMP_TYPE] == I6_ECHO_REQ) {  // a ping to the router: from outside, the rules may refuse it
                 if (side == WAN && c.fw.judge6(FW_IN, P_ICMP, src, 0, dst, 0) == V_DENY) return drop(m, st.fw_in);
                 return echo6(m, p, side);
@@ -189,9 +199,11 @@ void Worker::forward6(rte_mbuf* m, const Pkt6& p, Side from) {
     emit6(m, WAN, u6.has6(dst) ? dst : u6.gw6);
 }
 
-// Neighbour discovery (RFC 4861) as far as a router with static addresses
-// needs it: answer solicitations for our addresses, learn from solicitations
-// and advertisements, answer router solicitations on the LAN.
+// Neighbour discovery (RFC 4861) as far as this router needs it: answer
+// solicitations for our addresses, learn from solicitations and
+// advertisements, answer router solicitations on the LAN, and hand the
+// provider's router advertisements to worker 0 when the gateway is to be
+// learnt from them.
 void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
     const Config& c = sh_.cfg;
     if (p.l4_len < 8) return drop(m, st.bad_ip);
@@ -218,7 +230,8 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
     // Learn only addresses that can be neighbours on this port, never our own.
     const unsigned link = link_of(side, ni);
     auto neighbour = [&](const In6& a) {
-        return !a.multicast() && !mine6(net, a) && (a.link_local() || net.has6(a) || (side == WAN && a == c.wan[ni].gw6));
+        return !a.multicast() && !a.zero() && !mine6(net, a) &&
+               (a.link_local() || net.has6(a) || (side == WAN && a == c.wan[ni].gw6));
     };
     if (type == I6_NS && p.l4_len >= 24) {
         In6 target = ld6(p.l4 + 8);
@@ -240,8 +253,11 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
         // At most one solicited advertisement per second and per network, whichever worker receives the solicitations.
         uint64_t last = sh_.last_ra_ms[ni].load(std::memory_order_relaxed);
         if (now_ - last >= 1000 && sh_.last_ra_ms[ni].compare_exchange_strong(last, now_)) send_ra(ni, RA_LIFETIME_S);
+    } else if (type == I6_RA && side == WAN && c.wan[ni].gw6_auto && p.l4_len >= 16) {
+        // The provider's router says it is there: the gateway, when it is to be learnt (dhcp.cpp).
+        return ctl_pass(m);
     }
-    // Advertisements of other routers are ignored: the routes are static.
+    // Any other advertisement of another router is ignored: the routes are static.
     rte_pktmbuf_free(m);
 }
 
@@ -328,6 +344,7 @@ void Worker::send_ns(Side side, unsigned net, const In6& target) {
     std::memcpy(ic + 26, sh_.mac[port].addr_bytes, RTE_ETHER_ADDR_LEN);
     icmp6_seal(ic, 32);
     st.ns_tx++;
+    nd_prio(m, side);
     tx(side, m);
 }
 
@@ -343,18 +360,31 @@ void Worker::send_na(Side side, unsigned net, const In6& target, const In6& dst,
     ic[25] = 1;
     std::memcpy(ic + 26, mac_of(m, side).addr_bytes, RTE_ETHER_ADDR_LEN);
     icmp6_seal(ic, 32);
+    nd_prio(m, side);
     tx(side, m);
 }
 
 // Router advertisement on one LAN network: this router is the default route,
 // the prefix of that network is on-link and (when it is a /64) usable for
 // address autoconfiguration. A network without a prefix gets none.
+//
+// A prefix cut from a delegated one (dhcp.cpp) is advertised for no longer
+// than its lease says. When it changes or is lost, the one the hosts had is
+// advertised as not to be used any more, for two hours: the time a host keeps
+// an address whatever a router says (RFC 4862, 5.5.3). A network left with
+// such a prefix only is told at the same time that this router is no default
+// route.
 void Worker::send_ra(unsigned ni, uint16_t lifetime) {
     const Config& c = sh_.cfg;
     const Net& net = c.lan[ni];
-    if (!net.plen6) return;
-    bool dns = !c.ra_dns.zero();
-    unsigned len = 16 + 8 + 8 + 32 + (dns ? 24 : 0);
+    const bool old = net.old6_until_ms > now_;
+    if (!net.plen6 && !old) return;
+    const uint16_t dns_life = lifetime;
+    // Not a default router for the hosts while it has no prefix for them, or
+    // no router of its own to send their packets to (a gateway still to be learnt).
+    if (!net.plen6 || c.wan[c.up6].gw6.zero()) lifetime = 0;
+    bool dns = !c.ra_dns.zero() && net.plen6;
+    unsigned len = 16 + 8 + 8 + (net.plen6 ? 32 : 0) + (old ? 32 : 0) + (dns ? 24 : 0);
     rte_mbuf* m;
     uint8_t* ic = icmp6_new(m, LAN, ni, sh_.ll6[net.port], ALL_NODES, ALL_NODES_MAC, len);
     if (!ic) return;
@@ -370,21 +400,33 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
     o[1] = 1;
     put<uint32_t>(o + 4, rte_cpu_to_be_32(c.lan_mtu));
     o += 8;
-    o[0] = 3;  // prefix information
-    o[1] = 4;
-    o[2] = net.plen6;
-    o[3] = static_cast<uint8_t>(0x80 | (net.plen6 == 64 ? 0x40 : 0));  // on-link, autonomous
-    put<uint32_t>(o + 4, rte_cpu_to_be_32(2592000));  // valid 30 days, preferred 7 days (RFC 4861 defaults)
-    put<uint32_t>(o + 8, rte_cpu_to_be_32(604800));
-    for (unsigned i = 0; i < 16; i++) {
-        unsigned keep = net.plen6 >= 8 * (i + 1) ? 8 : net.plen6 > 8 * i ? net.plen6 - 8 * i : 0;
-        o[16 + i] = static_cast<uint8_t>(net.ip6.b[i] & (0xff00 >> keep));
+    auto prefix = [&o](const In6& addr, unsigned plen, uint32_t valid, uint32_t preferred) {
+        o[0] = 3;  // prefix information
+        o[1] = 4;
+        o[2] = static_cast<uint8_t>(plen);
+        o[3] = static_cast<uint8_t>(0x80 | (plen == 64 ? 0x40 : 0));  // on-link, autonomous
+        put<uint32_t>(o + 4, rte_cpu_to_be_32(valid));
+        put<uint32_t>(o + 8, rte_cpu_to_be_32(preferred));
+        for (unsigned i = 0; i < 16; i++) {
+            unsigned keep = plen >= 8 * (i + 1) ? 8 : plen > 8 * i ? plen - 8 * i : 0;
+            o[16 + i] = static_cast<uint8_t>(addr.b[i] & (0xff00 >> keep));
+        }
+        o += 32;
+    };
+    // What is left of a time that ends at `until`, in seconds, and no more than `most`.
+    auto left = [this](uint64_t until, uint32_t most) {
+        return until <= now_ ? 0u : static_cast<uint32_t>(RTE_MIN(static_cast<uint64_t>(most), (until - now_) / 1000));
+    };
+    if (net.plen6) {
+        // Valid 30 days, preferred 7 days (RFC 4861 defaults), or what the lease leaves.
+        if (!net.valid6_ms) prefix(net.ip6, net.plen6, 2592000, 604800);
+        else prefix(net.ip6, net.plen6, left(net.valid6_ms, 2592000), left(net.pref6_ms, 604800));
     }
-    o += 32;
+    if (old) prefix(net.old6, net.old_plen6, left(net.old6_until_ms, 7200), 0);
     if (dns) {
         o[0] = 25;  // recursive DNS server (RFC 8106)
         o[1] = 3;
-        put<uint32_t>(o + 4, rte_cpu_to_be_32(lifetime));
+        put<uint32_t>(o + 4, rte_cpu_to_be_32(dns_life));
         put(o + 8, c.ra_dns);
     }
     icmp6_seal(ic, len);
@@ -409,8 +451,13 @@ void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop) {
     rte_ether_addr mac;
     bool want_req;
     bool ok = sh_.neigh6.lookup(link_of(side, m->vlan_tci), next_hop, mac, now_, want_req);
-    if (want_req) send_ns(side, m->vlan_tci, next_hop);
-    if (!ok) return hold(m, side, next_hop, true, shape, c.up6);
+    if (unlikely(!ok)) {
+        // No next hop at all: the gateway is to be learnt and no router has advertised itself yet (dhcp.cpp).
+        if (next_hop.zero()) return drop(m, st.no_addr);
+        if (want_req) send_ns(side, m->vlan_tci, next_hop);
+        return hold(m, side, next_hop, true, shape, c.up6);
+    }
+    if (unlikely(want_req)) send_ns(side, m->vlan_tci, next_hop);
     if (nwait_ && sh_.neigh_version() != wait_seen_) release_waiting();  // those that waited for it go first
     finish(m, side, mac, true, shape, c.up6);
 }
@@ -422,6 +469,7 @@ void Worker::tick(uint64_t now) {
     if (id != 0) return;
     if (unlikely(pm_ann_left_) && now >= pm_ann_next_) portmap_announce(now);
     if (unlikely(c.nwan > 1) && now >= watch_next_) watch_uplinks(now);
+    if (unlikely(c.dyn)) dyn_tick(now);
     if (!c.v6 || !c.ra || now < next_ra_) return;
     now_ = now;
     next_ra_ = now + (++ra_sent_ < 3 ? 16000ull : c.ra_interval_s * 1000ull);

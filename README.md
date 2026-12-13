@@ -47,6 +47,7 @@ installed here). For another machine, see "Install on another machine".
 ./build/bench [LCORE] [instr]   # cost of the packet path per packet, no NIC; instr: in instructions (SPEC, section 3)
 sudo tests/e2e-netns.sh         # real traffic through TAP devices and network namespaces
 sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sharing, rules, failover, failback
+sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation, against a made-up provider (3 minutes)
 
 # the same end-to-end test without root, inside a user namespace
 unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
@@ -229,6 +230,18 @@ DMZ host), commented out, and `build/natrouter -- --help` lists them all.
   `--shape-down` is given: 5 lcores without shaping, 6 with it, as in the
   example above. With too few lcores the router refuses to start; lcores
   beyond what is needed stay idle.
+- A worker or the shaper that gets no packets sleeps between two looks at
+  its queues, up to `--idle-sleep` microseconds at a time (default 100,
+  at most 1000): its core is then at 2 % or so instead of 100 %. Under
+  traffic it polls without pause, as a DPDK program does. The first packet
+  after a quiet moment waits for the end of one sleep at most (65 us on
+  average with the default, measured on a TAP device), and a sleeping core
+  is clocked down by the processor until traffic has run for some
+  milliseconds. `--idle-sleep 0` turns it off: every lcore polls all the
+  time and shows 100 %. On a 10 Gbit/s link use 50 or less, or 0: the
+  receive ring (1024 frames per queue) must hold what comes during a
+  sleep. The statistics say how much of the time each lcore slept
+  (`asleep, ...: workers 99 99 99 99 %`); SPEC section 3, "Idle sleep".
 - Each port needs one RX queue per worker and one TX queue per worker, plus
   one TX queue for the shaper.
 - At start the router prints, for each port, whether its RSS key was
@@ -339,6 +352,85 @@ DMZ host), commented out, and `build/natrouter -- --help` lists them all.
   - The statistics get an `uplinks:` line: each uplink `up` or `DOWN` with
     its mappings, then `failover` (mappings moved), `no_uplink` and
     `probe_tx`. `rss_mismatch` stays 0 with any number of ports.
+- Addresses from the provider, in place of `--wan-ip ADDR` and `--wan-gw`:
+  the router has its own DHCP client, DHCPv6 client (prefix delegation)
+  and reads the provider's router advertisement. A port taken by DPDK has
+  no kernel interface, so `dhclient` and the like cannot do it for it.
+
+  | Setting (`uplink` key) | |
+  |---|---|
+  | `--wan-ip dhcp` (`ip=dhcp`) | IPv4 address, subnet and gateway by DHCP. `--wan-gw` and `--nat-ip` are then not given |
+  | `--wan-dhcp6 on` (`dhcp6=on`) | ask for an IPv6 prefix by DHCPv6 prefix delegation |
+  | `--lan-ip6 pd[:N]`, `--lan-net 20=192.168.20.1/24,pd:N` | this LAN network takes the /64 number N (hexadecimal, default 0) of the delegated prefix, the router at `::1`. Each network its own number |
+  | `--wan-pd-hint LEN` (`pd-hint=`) | the length asked for, 48 to 64, or 0 to name none (default 56) |
+  | `--wan-gw6 auto` (`gw6=auto`) | the IPv6 gateway is the router of the uplink that advertises itself. The default with `--wan-dhcp6`; a `--wan-gw6 ADDR` is used as given |
+  | `--wan-mac AA:BB:CC:DD:EE:FF` (`mac=`) | the MAC address of the uplink's port, instead of the card's own |
+  | `--wan-dhcp-option CODE=VALUE` (`opt=`) | an option the DHCP client sends as given; several times for several options |
+  | `--wan-dhcp6-option CODE=VALUE` (`opt6=`) | the same for DHCPv6 |
+  | `--wan-dhcp-prio N` (`dhcp-prio=`) | 802.1p priority (0 to 7) of the DHCP and DHCPv6 messages the router sends, when it is not the priority of the VLAN |
+  | `--wan-nd-prio N` (`nd-prio=`) | the same for its ARP and neighbour discovery on the uplink |
+
+  - A VALUE is made of pieces joined by commas, each `str:TEXT` or
+    `hex:BYTES` (colons allowed between bytes): `60=str:sagem`,
+    `77=hex:2b,str:some-class` (a length byte, then text). The client
+    adds the option's code and length, nothing else. An option given
+    twice is the last one.
+  - By itself the DHCP client sends the client identifier (option 61: 01,
+    then the MAC address) and a parameter list (option 55: 1, 3, 6, 15,
+    28, 51, 58, 59); the DHCPv6 client sends its identifier (option 1:
+    DUID-LL of the MAC address, `00:03:00:01:` then the address) and an
+    option request (option 6: 23, 24). Giving one of these options
+    replaces what the client would send. The options of the exchange
+    itself (DHCP 50, 51, 53, 54; DHCPv6 2, 3, 8, 25, 26) cannot be given.
+  - A priority needs a VLAN on the uplink (`--wan-vlan 832`), and the
+    traffic keeps the priority of the VLAN (`832` is 0, `832:1` is 1).
+  - UDP port 68 of the public address is the DHCP client's: keep it out
+    of `--nat-ports` (the default range starts at 1024) and `--forward`.
+  - The router says what it gets and loses (`uplink wan: address
+    100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease
+    3600 s`, `... IPv6 prefix 2001:db8:aa00::/56 delegated by DHCPv6,
+    ...`, `LAN network 0: IPv6 address 2001:db8:aa00::1/64, ...`), and
+    the statistics have a line `from the provider:` with the address,
+    the prefix and the gateway of the moment, `dhcp tx` and `dhcp rx`.
+  - Until the address is there, and again if the lease runs out, nothing
+    is forwarded by that uplink (`no_addr` among the drops); with several
+    uplinks its hosts use the others meanwhile. When the provider gives
+    another address, every connection through the old one is lost, as
+    behind any NAT. A renewal of the same address changes nothing.
+  - When the delegated prefix changes, the LAN hosts are told at once and
+    the old one is advertised as not to be used for two hours.
+  - Not built: PPPoE, an IPv6 address for the uplink itself, the release
+    of the lease at stop (SPEC, section 3, "Addresses from the provider").
+
+  In place of the box of a provider that hands out addresses only to
+  what looks like its box, the settings are of this kind (here what
+  public guides give for Orange in France on fibre; **none of it has
+  been tried on that network, or on any real one**, only against the
+  made-up provider of `tests/e2e-dhcp.sh`):
+
+  ```
+  wan-vlan 832                      # the traffic: priority 0
+  wan-mac AA:BB:CC:DD:EE:FF         # the MAC address of the box
+  wan-ip dhcp
+  wan-dhcp-prio 6                   # DHCP and DHCPv6 with priority 6
+  wan-dhcp-option 60=str:sagem
+  wan-dhcp-option 77=hex:2b,str:FSVDSL_livebox.Internet.softathome.Livebox7
+  wan-dhcp-option 90=hex:...        # the authentication string of the line, kept secret
+  wan-dhcp6 on
+  wan-dhcp6-option 11=hex:...       # the same bytes as option 90
+  wan-dhcp6-option 15=hex:002b,str:FSVDSL_livebox.Internet.softathome.Livebox7
+  wan-dhcp6-option 16=hex:0000040E0005736167656D
+  lan-ip6 pd
+  ```
+
+  Options 61 and 1 need no line: what the client sends by itself is the
+  `01:` and `00:03:00:01:` followed by the MAC address that such guides
+  ask for. Compare every option with a capture of what the box really
+  sends before relying on it (the length byte in front of the class
+  names, `2b` and `002b`, is one of the things guides write in several
+  ways), and keep the file readable by root only: option 90 is a
+  credential. Some guides also want priority 6 on ARP and neighbour
+  discovery; that is `wan-nd-prio 6`.
 - VLANs. `--wan-vlan` and `--lan-vlan` put the networks of `--wan-ip` and
   `--lan-ip` on a VLAN, and each `--lan-net` adds one more network to the
   LAN port, on its own VLAN, with its own subnet and optionally its own
@@ -481,8 +573,8 @@ SPEC and above).
 | Metric (OpenTelemetry name) | In Prometheus | Attributes |
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
-| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `tx_drop`, `fw_in`, `no_uplink`, ...) |
-| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, ...) |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `tx_drop`, `fw_in`, `no_uplink`, `no_addr`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
 | `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
@@ -495,11 +587,12 @@ SPEC and above).
 | `natrouter.port.link.up`, `.speed` | `natrouter_port_link_up`, `natrouter_port_link_speed_bit_per_second` | `port` |
 | `natrouter.shaper.packets`, `.io`, `.dropped`, `.backlog`, `.rate` | `natrouter_shaper_packets_total`, `..._io_bytes_total`, `..._dropped_total`, `..._backlog`, `..._rate_bit_per_second` | `direction` (`up`, `down`), `uplink` (`wan` when there is one), `reason` for the drops; with a shaper |
 | `natrouter.mbufs.in_use`, `.limit` | `natrouter_mbufs_in_use`, `natrouter_mbufs_limit` | |
+| `natrouter.worker.sleep.time`, `natrouter.shaper.sleep.time` | `natrouter_worker_sleep_time_microseconds_total`, `natrouter_shaper_sleep_time_microseconds_total` | `worker` (the shaper: none). Time the lcore slept for want of packets; `rate(...[1m]) / 1e6` is the share of time it is idle. Not sent with `idle-sleep 0` |
 
 `dist/grafana/natrouter-dashboard.json` is a Grafana dashboard over these
 series: RSS mismatches, links, throughput by port, packets by worker, drops
 by reason, hand-offs, sessions, NIC errors, buffers, shaper, free public
-ports, new flows refused, uplinks. Import it
+ports, new flows refused, uplinks, how busy each lcore is. Import it
 (Dashboards, New, Import) and pick the Prometheus data source, or let
 Grafana load it from a directory (`dist/grafana/provisioning-example.yaml`).
 
@@ -617,6 +710,7 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/rules.cpp` | port forwards, DMZ host and firewall rules: parsing and lookup, read-only at run time |
 | `src/uplink.cpp` | several uplinks: which one a LAN host uses, and the watch that tells the alive ones from the dead |
 | `src/portmap.cpp` | port mappings a LAN host asks for: NAT-PMP and PCP requests, answers, announcements |
+| `src/dhcp.cpp` | addresses from the provider: the DHCP client, the DHCPv6 prefix delegation client, the IPv6 gateway learnt from its advertisement |
 | `src/frag.hpp` | IPv4 fragments: what a worker remembers of the first fragment of a datagram |
 | `src/steer.hpp` | RSS key construction and which worker owns a packet or an IPv6 flow |
 | `src/neigh.hpp` | shared neighbour caches (ARP and IPv6) |

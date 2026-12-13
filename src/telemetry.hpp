@@ -84,6 +84,7 @@ struct MetricsInput {
     unsigned nports = 2;
     uint32_t up_mask = ~0u;                        // with several uplinks: the ones found alive (Shared::up_mask)
     uint32_t mbufs_in_use = 0, mbufs_total = 0;
+    uint64_t shaper_sleep_ns = 0;                  // Shared::shaper_sleep_ns
     std::vector<std::pair<std::string, std::string>> resource;
     uint64_t start_ns = 0, now_ns = 0;             // Unix time
 };

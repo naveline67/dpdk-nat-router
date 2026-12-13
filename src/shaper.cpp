@@ -5,6 +5,7 @@
 #include <rte_mbuf_dyn.h>
 #include <rte_ring.h>
 
+#include "idle.hpp"
 #include "worker.hpp"
 
 namespace nr {
@@ -189,13 +190,20 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
     rte_mbuf* in[BURST];
     rte_mbuf* out[BURST];
     const unsigned nwan = sh.cfg.nwan;
+    // The shaper sleeps (idle.hpp) only with nothing in its queues: a packet
+    // that waits for tokens is work, and is sent the moment they are there.
+    Idle idle(sh.cfg.idle_sleep_us, clock_ns());
+    if (idle.on()) idle_thread_setup();
+    uint64_t slept = 0;
     while (!sh.stop.load(std::memory_order_relaxed)) {
         uint64_t now = clock_ns();
         sh.shaper_alive_ms.store(now / 1000000, std::memory_order_relaxed);
+        unsigned work = 0;
         for (int side = 0; side < 2; side++) {
             if (!sh.shape[0][side]) continue;
             for (unsigned w = 0; w < sh.nworkers; w++) {
                 unsigned n = rte_ring_sc_dequeue_burst(sh.shape[w][side], reinterpret_cast<void**>(in), BURST, nullptr);
+                work += n;
                 for (unsigned i = 0; i < n; i++) {
                     Shaper* s = in[i]->vlan_tci_outer < nwan ? shapers[in[i]->vlan_tci_outer][side] : nullptr;
                     if (s) s->enqueue(in[i], now);
@@ -205,6 +213,7 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
             for (unsigned u = 0; u < nwan; u++) {
                 Shaper* s = shapers[u][side];
                 unsigned n = s ? s->dequeue_burst(out, BURST, now) : 0;
+                if (s) work += n + s->q.backlog_pkts;
                 // What an uplink brought in may leave by several LAN ports: one call per run of a port.
                 for (unsigned a = 0, b; a < n; a = b) {
                     for (b = a + 1; b < n && out[b]->port == out[a]->port; b++) {}
@@ -212,6 +221,12 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
                     if (sent < b - a) rte_pktmbuf_free_bulk(out + a + sent, b - a - sent);
                 }
             }
+        }
+        if (const uint64_t nap = idle.after_round(now, work != 0)) {
+            const uint64_t t0 = clock_ns();
+            idle_sleep(nap);
+            slept += clock_ns() - t0;
+            sh.shaper_sleep_ns.store(slept, std::memory_order_relaxed);
         }
     }
 }

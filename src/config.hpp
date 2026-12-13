@@ -30,8 +30,28 @@ struct Net {
     uint16_t dev = 0;             // DPDK port id of the port the network is on
     uint8_t port = 0;             // index of that port in Config::ports (Config::build_ports)
     bool dev_set = false;         // the port was named for this network (parse_args)
+    // A LAN network whose prefix is cut from the prefix the provider
+    // delegates (dhcp.cpp): the /64 number pd_id of it, the router at ::1.
+    // ip6 and plen6 are then written when a prefix comes, changes or is lost.
+    bool pd = false;
+    uint16_t pd_id = 0;
+    // Until when (clock_ms) the hosts may use that prefix, as the lease says;
+    // 0 = a prefix of the configuration, advertised with the usual lifetimes.
+    uint64_t valid6_ms = 0, pref6_ms = 0;
+    // The prefix the network had before, advertised as no longer to be used
+    // until old6_until_ms (0 = none).
+    In6 old6{};
+    uint8_t old_plen6 = 0;
+    uint64_t old6_until_ms = 0;
     bool has(rte_be32_t a) const { return ((a ^ ip) & mask) == 0; }
     bool has6(const In6& a) const { return plen6 && in6_match(a, ip6, plen6); }
+};
+
+// An option a DHCP or DHCPv6 client sends as it is given: the provider's
+// identification of the access box (dhcp.cpp).
+struct DhcpOpt {
+    uint16_t code = 0;
+    std::vector<uint8_t> data;
 };
 
 // One way out to the Internet: a WAN network, its gateway, the public address
@@ -49,6 +69,21 @@ struct Uplink : Net {
     rte_be32_t probe = 0;         // address pinged through this uplink to know that it works; 0 = link and gateway only
     uint64_t shape_bps[2] = {0, 0};  // indexed by egress Side: [WAN] = upload, [LAN] = download
     bool set = false;             // some setting named this uplink (parse_args)
+    // Addresses the provider gives (dhcp.cpp). With `dhcp`, ip, mask, gw and
+    // nat_ip are 0 until a lease comes and are written when one does; with
+    // `gw6_auto`, gw6 is the router that advertises itself on the link; with
+    // `dhcp6`, the LAN networks marked `pd` get their prefixes from the one
+    // delegated here.
+    bool dhcp = false, dhcp6 = false, gw6_auto = false;
+    uint8_t pd_hint = 56;         // length of the prefix asked for, 0 = none named
+    std::vector<DhcpOpt> dhcp_opts, dhcp6_opts;
+    // Priority written in the tags of the frames the router sends for itself
+    // on this uplink, instead of the one of the tag: its DHCP and DHCPv6
+    // messages, and its ARP and neighbour discovery messages. -1 = the tag's.
+    int8_t dhcp_prio = -1, nd_prio = -1;
+    // The MAC address the port of this uplink takes, instead of the card's own.
+    bool mac_set = false;
+    rte_ether_addr mac{};
     rte_be32_t next_hop(rte_be32_t dst) const { return has(dst) ? dst : gw; }
 };
 
@@ -111,6 +146,10 @@ struct Config {
     rte_be32_t shape_host = 0;          // 0 = shape everything, else only this LAN host
     uint32_t shape_overhead = 24;       // per-packet bytes added for rate accounting
     uint32_t stats_interval_s = 10;
+    // The longest time a worker or the shaper sleeps between two rounds of
+    // its loop when no packet comes (idle.hpp), in microseconds. 0 = never
+    // sleep: every lcore polls all the time.
+    uint32_t idle_sleep_us = 100;
     // Metrics pushed to an OpenTelemetry backend (telemetry.hpp). Empty endpoint = off.
     std::string otlp_endpoint;          // http://HOST[:PORT][/PATH]
     uint32_t otlp_interval_s = 10;
@@ -130,6 +169,9 @@ struct Config {
     bool ra = true;                     // send router advertisements on the LAN
     uint32_t ra_interval_s = 200;
     In6 ra_dns{};                       // recursive DNS server announced in the RA; zero = none
+    // Some address comes from the provider while the router runs (an uplink
+    // with dhcp, dhcp6 or gw6_auto): worker 0 runs the clients (dhcp.cpp).
+    bool dyn = false;
 
     // The network of a frame: lan[i] on the LAN side, uplink i on the WAN side.
     const Net& net(Side s, unsigned i) const { return s == WAN ? static_cast<const Net&>(wan[i]) : lan[i]; }

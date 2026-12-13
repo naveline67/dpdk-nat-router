@@ -6,6 +6,8 @@
 #include <rte_prefetch.h>
 #include <rte_ring.h>
 
+#include "idle.hpp"
+
 namespace nr {
 
 namespace {
@@ -70,11 +72,53 @@ Worker::Worker(unsigned id_, Shared& sh, int socket)
     : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), id(id_), sh_(sh) {
     if (id == 0 && !sh.cfg.portmap.empty()) pm_ann_left_ = 10;
     for (Side s : {LAN, WAN})
-        for (unsigned i = 0; i < sh.cfg.nets(s); i++) {
+        for (unsigned i = 0; i < sh.cfg.nets(s); i++)
             on_[s][i] = OnPort{sh.mac[sh.cfg.net(s, i).port], sh.cfg.net(s, i).port, 0};
-            own_ |= own_bit(sh.cfg.net(s, i).ip);
-            if (s == WAN) own_ |= own_bit(sh.cfg.wan[i].nat_ip);
+    if (id == 0 && sh.cfg.dyn) {
+        dyn_ = std::make_unique<Dyn>();
+        for (unsigned u = 0; u < sh.cfg.nwan; u++)
+            if (sh.cfg.wan[u].dhcp) dyn_->v4[u].state = Dhcp4::INIT;
+        if (sh.cfg.wan[sh.cfg.up6].dhcp6) dyn_->v6.state = sh.cfg.wan[sh.cfg.up6].dhcp ? Dhcp6::WAIT4 : Dhcp6::INIT;
+    }
+    // An uplink that waits for its address starts dead: with several uplinks
+    // its hosts use the others meanwhile (Worker::watch_uplinks).
+    if (id == 0 && sh.cfg.nwan > 1)
+        for (unsigned u = 0; u < sh.cfg.nwan; u++)
+            if (!sh.cfg.wan[u].ip) {
+                watch_[u].up = false;
+                sh.up_why[u].store(UP_NO_ADDR, std::memory_order_relaxed);
+                sh.up_mask.fetch_and(~(1u << u), std::memory_order_relaxed);
+            }
+    for (unsigned u = 0; u < MAX_WAN; u++) addr_seen_[u] = sh.addr_gen[u];
+    gen_ = sh.gen.load() - 1;
+    resync();
+}
+
+// What this worker keeps of the settings that change while the router runs
+// (Shared::change), made again: the bits of its own addresses, and, for an
+// uplink whose public address changed, its pools of public ports. Everything
+// it had on that uplink ends: the mappings were of the address that is gone.
+void Worker::resync() {
+    const Config& c = sh_.cfg;
+    gen_ = sh_.gen.load(std::memory_order_acquire);
+    own_ = 0;
+    for (Side s : {LAN, WAN})
+        for (unsigned i = 0; i < c.nets(s); i++) {
+            if (c.net(s, i).ip) own_ |= own_bit(c.net(s, i).ip);
+            if (s == WAN && c.wan[i].nat_ip) own_ |= own_bit(c.wan[i].nat_ip);
         }
+    for (unsigned u = 0; u < c.nwan; u++)
+        if (addr_seen_[u] != sh_.addr_gen[u]) {
+            addr_seen_[u] = sh_.addr_gen[u];
+            nat.rehome(u);
+        }
+}
+
+// Worker 0 is writing a change: this worker says it is between two rounds and
+// waits there until the change is written.
+void Worker::wait_out(uint32_t seq) {
+    sh_.pause_ack[id].store(seq);
+    while (sh_.pause_seq.load() == seq) rte_pause();
 }
 
 Worker::~Worker() {
@@ -116,10 +160,12 @@ uint16_t Shared::tag(Side side, rte_mbuf** pkts, uint16_t n) const {
     const unsigned nets = cfg.nets(side);
     for (uint16_t i = 0; i < n; i++) {
         rte_mbuf* m = pkts[i];
-        bool ok = m->vlan_tci < nets;
+        // A frame the router sends for itself may have a priority of its own (OWN_PRIO_SHIFT).
+        const unsigned ni = m->vlan_tci & ((1u << OWN_PRIO_SHIFT) - 1), own = m->vlan_tci >> OWN_PRIO_SHIFT;
+        bool ok = ni < nets;
         if (ok) {
-            const Tag& t = cfg.net(side, m->vlan_tci).tag;
-            const uint16_t prio = static_cast<uint16_t>(t.prio << 13);
+            const Tag& t = cfg.net(side, ni).tag;
+            const uint16_t prio = static_cast<uint16_t>((own ? own - 1 : t.prio) << 13);
             if (t.vid) ok = push_tag(m, BE_VLAN, prio | t.vid);
             if (ok && t.outer) ok = push_tag(m, outer_type, prio | t.outer);
         }
@@ -252,7 +298,11 @@ void Worker::ingress(rte_mbuf* m, uint64_t now) {
     if (eth->ether_type == BE_ARP) return arp_in(m, side);
     if (eth->ether_type == BE_IPV6 && sh_.cfg.v6) return ip6_in(m, side, true);
     if (eth->ether_type != BE_IPV4) return drop(m, st.not_ip);
-    if (!rte_is_same_ether_addr(&eth->dst_addr, &mac_of(m, side))) return drop(m, st.not_for_us);
+    if (!rte_is_same_ether_addr(&eth->dst_addr, &mac_of(m, side))) {
+        // A DHCP server may answer to everyone (dhcp.cpp).
+        if (rte_is_broadcast_ether_addr(&eth->dst_addr) && dhcp4_for_us(m, side)) return;
+        return drop(m, st.not_for_us);
+    }
     ip4_in(m, side, true);
 }
 
@@ -376,11 +426,13 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
         return drop(m, st.bad_ip);
     rte_be32_t sip = ld32(&arp->arp_data.arp_sip), tip = ld32(&arp->arp_data.arp_tip);
     const Net& net = net_of(m, side);
-    bool ours = tip == net.ip || (side == WAN && tip == c.wan[m->vlan_tci].nat_ip);
+    // (An uplink without an address yet, tip 0: nothing is ours.)
+    bool ours = tip && (tip == net.ip || (side == WAN && tip == c.wan[m->vlan_tci].nat_ip));
     // Learn only from senders inside the subnet of the network the frame came
     // in on, and create a new entry only when the frame was addressed to us
-    // (RFC 826).
-    if (sip && sip != net.ip && net.has(sip))
+    // (RFC 826). The gateway of an uplink is learnt wherever it is: a lease
+    // may name one outside the subnet it gives.
+    if (sip && sip != net.ip && (net.has(sip) || (side == WAN && sip == c.wan[m->vlan_tci].gw)))
         sh_.neigh.learn(link_of(side, m->vlan_tci), sip, arp->arp_data.arp_sha, now_, ours);
     if (arp->arp_opcode != RTE_BE16(RTE_ARP_OP_REQUEST) || !ours) return rte_pktmbuf_free(m);
 
@@ -391,6 +443,7 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
     put(&arp->arp_data.arp_sip, tip);
     eth->dst_addr = arp->arp_data.arp_tha;
     eth->src_addr = mac_of(m, side);
+    nd_prio(m, side);
     tx(side, m);
 }
 
@@ -416,6 +469,7 @@ void Worker::send_arp_req(Side side, unsigned net, rte_be32_t target) {
     put(&arp->arp_data.arp_sip, sh_.cfg.net(side, net).ip);
     put(&arp->arp_data.arp_tip, target);
     st.arp_req_tx++;
+    nd_prio(m, side);
     tx(side, m);
 }
 
@@ -467,7 +521,11 @@ void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
                 return rte_pktmbuf_free(m);
             }
         }
-        if (dst != up.nat_ip) return drop(m, st.not_for_us);
+        if (dst != up.nat_ip) {
+            // The answer of a DHCP server, to an address that is not the uplink's yet (dhcp.cpp).
+            if (unlikely(up.dhcp) && dhcp4_for_us(m, WAN)) return;
+            return drop(m, st.not_for_us);
+        }
     }
     if (unlikely(frag)) return frag_in(m, p, side, from_nic);
     route4(m, p, side, from_nic);
@@ -528,6 +586,7 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
     if (fixed != StaticNat::NONE) {
         // The endpoint of a forward, or the DMZ host: its public port and its
         // uplink are fixed, so there is no session and the rules judge every packet.
+        if (unlikely(!c.wan[up].nat_ip)) return drop(m, st.no_addr);
         if (!fw_pass(FW_OUT, f.proto, inside_ip, f.key_port, dst, rport)) return rte_pktmbuf_free(m);
         count_static(fixed);
     } else {
@@ -537,6 +596,8 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
             if (to < 0) return drop(m, st.no_uplink);
             up = static_cast<unsigned>(to);
         }
+        // An uplink that waits for its address (dhcp.cpp) carries nothing yet.
+        if (unlikely(!c.wan[up].nat_ip)) return drop(m, st.no_addr);
         Session* s = pub ? nat.session(f.proto, pub, dst, rport, false, now_, hint_->s) : nullptr;
         if (!s) {  // a new flow: the rules decide, then it gets its state
             if (!fw_pass(FW_OUT, f.proto, inside_ip, f.key_port, dst, rport)) return rte_pktmbuf_free(m);
@@ -749,6 +810,9 @@ void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
             return emit(m, LAN, up, inside_ip, inside_ip);
         }
     }
+    // The answer of the DHCP server to a renewal comes to the address of the
+    // uplink: the client's, before the DMZ host or anything else (dhcp.cpp).
+    if (unlikely(pp == DHCP_CLIENT_PORT) && f.proto == P_UDP && c.wan[up].dhcp) return ctl_pass(m);
     rte_be32_t host;
     uint16_t port;
     StaticNat::Kind fixed = c.snat.active() ? c.snat.in(up, f.proto, pp, host, port) : StaticNat::NONE;
@@ -1047,18 +1111,21 @@ void Worker::flush_handoff(unsigned to) {
     b.n = 0;
 }
 
-void Worker::drain_handoff(uint64_t now) {
+unsigned Worker::drain_handoff(uint64_t now) {
     now_ = now;
     rte_mbuf* pk[BURST];
+    unsigned took = 0;
     for (unsigned from = 0; from < sh_.nworkers; from++) {
         if (from == id) continue;
         unsigned n = rte_ring_sc_dequeue_burst(sh_.handoff[from][id], reinterpret_cast<void**>(pk), BURST, nullptr);
+        took += n;
         for (unsigned i = 0; i < n; i++) {
             Side side = sh_.cfg.side_of(pk[i]->port);
             if (rte_pktmbuf_mtod(pk[i], rte_ether_hdr*)->ether_type == BE_IPV6) ip6_in(pk[i], side);
             else ip4_in(pk[i], side);
         }
     }
+    return took;
 }
 
 void Worker::flush() {
@@ -1067,21 +1134,29 @@ void Worker::flush() {
     for (unsigned p = 0; p < sh_.cfg.nports; p++) flush_tx(p);
 }
 
-void Worker::poll(uint64_t now) {
+unsigned Worker::poll(uint64_t now) {
     rte_mbuf* pk[BURST];
     const Config& c = sh_.cfg;
+    unsigned took = 0;
+    sync();
     for (unsigned p = 0; p < c.nports; p++) {
-        burst(pk, rte_eth_rx_burst(c.ports[p].id, static_cast<uint16_t>(id), pk, BURST), now);
-        if (id == 0 && sh_.rx_extra[p])
-            burst(pk, rte_eth_rx_burst(c.ports[p].id, static_cast<uint16_t>(sh_.nworkers), pk, BURST), now);
+        unsigned n = rte_eth_rx_burst(c.ports[p].id, static_cast<uint16_t>(id), pk, BURST);
+        took += n;
+        burst(pk, n, now);
+        if (id == 0 && sh_.rx_extra[p]) {
+            n = rte_eth_rx_burst(c.ports[p].id, static_cast<uint16_t>(sh_.nworkers), pk, BURST);
+            took += n;
+            burst(pk, n, now);
+        }
     }
-    drain_handoff(now);
+    took += drain_handoff(now);
     retry_waiting(now);
     frag_expire(now);
     tick(now);
     flush();
     nat.expire(now);
     fw6.expire(now);
+    return took;
 }
 
 int Worker::run() {
@@ -1091,19 +1166,35 @@ int Worker::run() {
         rte_ether_addr mac;
         bool want;
         for (unsigned u = 0; u < c.nwan; u++) {
+            if (!c.wan[u].gw) continue;  // it comes with the lease
             sh_.neigh.lookup(link_of(WAN, u), c.wan[u].gw, mac, now_, want);
             if (want) send_arp_req(WAN, u, c.wan[u].gw);
         }
-        if (c.v6) {
+        if (c.v6 && !c.wan[c.up6].gw6.zero()) {
             sh_.neigh6.lookup(link_of(WAN, c.up6), c.wan[c.up6].gw6, mac, now_, want);
             if (want) send_ns(WAN, c.up6, c.wan[c.up6].gw6);
         }
     }
+    sh_.in_run[id].store(true);
+    // A round that took no packet in, neither from a port nor from another
+    // worker, had nothing to do: after enough of them the loop sleeps between
+    // two rounds (idle.hpp). Everything a round buffers it has sent by its
+    // end, and the timers are looked at once a round, asleep or not.
+    Idle idle(c.idle_sleep_us, clock_ns());
+    if (idle.on()) idle_thread_setup();
     while (!sh_.stop.load(std::memory_order_relaxed)) {
-        uint64_t now = clock_ms();
+        // Worker 0 is about to write a change of the settings (Shared::change).
+        if (const uint32_t seq = sh_.pause_seq.load(); unlikely(seq & 1)) wait_out(seq);
+        const uint64_t ns = clock_ns(), now = ns / 1000000;
         alive_ms.store(now, std::memory_order_relaxed);
-        poll(now);
+        const unsigned took = poll(now);
+        if (const uint64_t nap = idle.after_round(ns, took != 0)) {
+            const uint64_t t0 = clock_ns();
+            idle_sleep(nap);
+            st.sleep_ns += clock_ns() - t0;
+        }
     }
+    sh_.in_run[id].store(false);
     if (id == 0 && c.v6 && c.ra) {  // tell the LAN hosts this router is going away
         for (unsigned n = 0; n < c.nlan; n++) send_ra(n, 0);
         flush();

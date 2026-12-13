@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "idle.hpp"
 #include "telemetry.hpp"
 
 #include <arpa/inet.h>
@@ -32,7 +33,12 @@ static void usage(const char* prog) {
         "  --uplink \"NAME KEY=VALUE ...\"\n"
         "                          an uplink (a way out to the Internet), up to 4; may be repeated, and a\n"
         "                          second line for one name changes its keys. Keys:\n"
-        "                            port=P ip=A.B.C.D/len gw=A.B.C.D   required (port: id or device name)\n"
+        "                            port=P ip=A.B.C.D/len gw=A.B.C.D   required (port: id or device name);\n"
+        "                                         ip=dhcp instead of both: address and gateway from the provider\n"
+        "                            mac=AA:BB:CC:DD:EE:FF  MAC address the port takes instead of the card's own\n"
+        "                            opt=CODE=VALUE opt6=CODE=VALUE  options the DHCP / DHCPv6 client sends (see\n"
+        "                                         --wan-dhcp-option); dhcp-prio=N nd-prio=N (see --wan-dhcp-prio)\n"
+        "                            dhcp6=on pd-hint=LEN gw6=auto   IPv6 from the provider (see --wan-dhcp6)\n"
         "                            vlan=VLAN nat=A.B.C.D               tag of the link, public address for NAT\n"
         "                            priority=N   1-255, default 1: among the uplinks found alive, those\n"
         "                                         with the lowest number carry the traffic\n"
@@ -50,6 +56,26 @@ static void usage(const char* prog) {
         "  --failback keep|move    when a better uplink is alive again: keep (default) leaves the existing\n"
         "                          mappings where they are, only new ones use it; move takes them back at\n"
         "                          once, which ends their connections\n"
+        "Addresses from the provider, for the uplink named \"wan\" (an --uplink line has a key for each):\n"
+        "  --wan-ip dhcp           IPv4 address, subnet and gateway by DHCP, instead of --wan-ip ADDR and --wan-gw\n"
+        "  --wan-mac AA:BB:CC:DD:EE:FF\n"
+        "                          MAC address the WAN port takes instead of the card's own, e.g. the one of the\n"
+        "                          provider's box. The DHCP client identifier and the DHCPv6 DUID follow it\n"
+        "  --wan-dhcp-option CODE=VALUE\n"
+        "                          an option the DHCP client sends in every message (may be repeated). VALUE is\n"
+        "                          str:TEXT or hex:BYTES (colons allowed), or several of them joined by commas,\n"
+        "                          e.g. 60=str:sagem or 77=hex:2b,str:FSVDSL_livebox.Internet.softathome.Livebox7\n"
+        "                          An option the client sends by itself (55, 61) is replaced by the one given\n"
+        "  --wan-dhcp6 on|off      ask the provider for an IPv6 prefix (DHCPv6 prefix delegation); the LAN\n"
+        "                          networks whose IPv6 is \"pd\" get a /64 of it each (default off)\n"
+        "  --wan-dhcp6-option CODE=VALUE\n"
+        "                          the same for the DHCPv6 client, e.g. 16=hex:0000040e0005736167656d. The\n"
+        "                          client identifier (option 1) is the DUID of the MAC address unless given\n"
+        "  --wan-pd-hint LEN       length of the prefix asked for, 48 to 64, or 0 to name none (default 56)\n"
+        "  --wan-dhcp-prio N       802.1p priority, 0 to 7, of the DHCP and DHCPv6 messages the router sends,\n"
+        "                          whatever the priority of the WAN VLAN tag (default: the one of the tag).\n"
+        "                          Needs --wan-vlan: the priority is carried by the tag\n"
+        "  --wan-nd-prio N         the same for its ARP and neighbour discovery messages on the WAN\n"
         "  --lan-vlan VLAN         802.1Q VLAN of the LAN network of --lan-ip (default: untagged frames)\n"
         "  --wan-vlan VLAN         802.1Q VLAN of the WAN side (default: untagged frames)\n"
         "                          VLAN is [OUTER.]ID[:PRIO]: ID 1-4094; PRIO 0-7 is the priority written\n"
@@ -97,6 +123,9 @@ static void usage(const char* prog) {
         "  --shape-host A.B.C.D    shape only this LAN host (default: all traffic)\n"
         "  --shape-overhead BYTES  per-packet framing overhead (default 24)\n"
         "  --stats-interval S      0 disables periodic statistics (default 10); SIGUSR1 prints them once\n"
+        "  --idle-sleep US         longest sleep of a worker or the shaper while no packet comes, in\n"
+        "                          microseconds, 0 to 1000 (default 100). The first packet after a quiet\n"
+        "                          moment waits that long at most; 0 = never sleep, every lcore always busy\n"
         "  --otlp-endpoint URL     push the counters as OpenTelemetry metrics (OTLP over HTTP, JSON) to\n"
         "                          http://HOST[:PORT][/PATH]; HOST is an address or localhost, e.g. a\n"
         "                          Prometheus server: http://127.0.0.1:9090/api/v1/otlp/v1/metrics\n"
@@ -105,7 +134,11 @@ static void usage(const char* prog) {
         "                          service.instance.id=edge-1 (default: the host name)\n"
         "IPv6 (forwarded without translation; enabled by --lan-ip6):\n"
         "  --lan-ip6 ADDR/LEN      router address and prefix on the LAN, e.g. 2001:db8:1::1/64\n"
-        "  --wan-gw6 ADDR          IPv6 next hop on the WAN, link-local or inside the WAN prefix\n"
+        "  --lan-ip6 pd[:N]        instead: the /64 number N (hexadecimal, default 0) of the prefix the provider\n"
+        "                          delegates (--wan-dhcp6), the router at ::1. The same in --lan-net, e.g.\n"
+        "                          20=192.168.20.1/24,pd:20\n"
+        "  --wan-gw6 ADDR|auto     IPv6 next hop on the WAN, link-local or inside the WAN prefix; auto = the\n"
+        "                          router that advertises itself there (the default with --wan-dhcp6)\n"
         "  --wan-ip6 ADDR/LEN      router address on the WAN (optional: link-local only without it)\n"
         "  --ip6-firewall on|off   on (default): inbound packets only for flows opened from the LAN\n"
         "  --ra on|off             router advertisements on the LAN (default on)\n"
@@ -164,6 +197,81 @@ static bool parse_mbit(const char* s, uint64_t& bps) {
     double v = std::strtod(s, &end);
     if (end == s || *end || !(v >= 0) || v > 1e6) return false;
     bps = static_cast<uint64_t>(v * 1e6);
+    return true;
+}
+
+static bool parse_mac(const char* s, rte_ether_addr& out) {
+    return rte_ether_unformat_addr(s, &out) == 0 && rte_is_unicast_ether_addr(&out) && !rte_is_zero_ether_addr(&out);
+}
+
+static bool parse_prio(const char* s, int8_t& out) {
+    uint32_t n;
+    if (!parse_u32(s, n) || n > 7) return false;
+    out = static_cast<int8_t>(n);
+    return true;
+}
+
+// The IPv6 of a LAN network: ADDR/LEN, or pd[:N], the /64 number N of the delegated prefix.
+static bool parse_lan6(const char* s, Net& n) {
+    if (std::strncmp(s, "pd", 2) != 0) {
+        n.pd = false;
+        return parse_cidr6(s, n.ip6, n.plen6);
+    }
+    unsigned long id = 0;
+    if (s[2] == ':') {
+        char* end;
+        id = std::strtoul(s + 3, &end, 16);
+        if (!std::isxdigit(static_cast<unsigned char>(s[3])) || *end || id > 0xffff) return false;
+    } else if (s[2]) {
+        return false;
+    }
+    n.pd = true;
+    n.pd_id = static_cast<uint16_t>(id);
+    n.ip6 = In6{};
+    n.plen6 = 0;
+    return true;
+}
+
+// CODE=VALUE: an option a DHCP (v6 == false) or DHCPv6 client sends as given.
+// VALUE is made of pieces joined by commas, each str:TEXT or hex:BYTES. A
+// second one with the same code replaces the first. Refused: the options the
+// client itself fills in for each message.
+static bool parse_dhcp_opt(const char* s, bool v6, std::vector<DhcpOpt>& opts, std::string& err) {
+    char* end;
+    const unsigned long code = std::strtoul(s, &end, 10);
+    if (end == s || *end != '=' || code < 1 || code > (v6 ? 65535u : 254u)) { err = "expected CODE=VALUE"; return false; }
+    static const unsigned own4[] = {50, 51, 53, 54}, own6[] = {2, 3, 8, 25, 26};
+    for (unsigned c : own4) if (!v6 && code == c) { err = "the client fills in that option itself"; return false; }
+    for (unsigned c : own6) if (v6 && code == c) { err = "the client fills in that option itself"; return false; }
+    DhcpOpt o;
+    o.code = static_cast<uint16_t>(code);
+    std::string rest(end + 1);
+    for (size_t a = 0; a <= rest.size();) {
+        size_t e = RTE_MIN(rest.find(',', a), rest.size());
+        const std::string piece = rest.substr(a, e - a);
+        if (piece.compare(0, 4, "str:") == 0) {
+            o.data.insert(o.data.end(), piece.begin() + 4, piece.end());
+        } else if (piece.compare(0, 4, "hex:") == 0) {
+            int hi = -1;
+            for (size_t i = 4; i < piece.size(); i++) {
+                const char ch = piece[i];
+                if (ch == ':' && hi < 0) continue;
+                if (!std::isxdigit(static_cast<unsigned char>(ch))) { err = "bad hexadecimal value"; return false; }
+                const int d = std::isdigit(static_cast<unsigned char>(ch)) ? ch - '0' : (ch | 0x20) - 'a' + 10;
+                if (hi < 0) hi = d;
+                else { o.data.push_back(static_cast<uint8_t>(hi << 4 | d)); hi = -1; }
+            }
+            if (hi >= 0) { err = "an odd number of hexadecimal digits"; return false; }
+        } else {
+            err = "a value is str:TEXT or hex:BYTES, or several joined by commas";
+            return false;
+        }
+        a = e + 1;
+    }
+    if (o.data.empty() || o.data.size() > (v6 ? 1024u : 255u)) { err = "the value is empty or too long"; return false; }
+    for (DhcpOpt& have : opts)
+        if (have.code == o.code) { have = o; return true; }
+    opts.push_back(o);
     return true;
 }
 
@@ -273,8 +381,20 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
         const char* x = val.c_str();
         uint32_t n = 0;
         bool ok;
+        std::string oerr;
         if (k == "port") ok = u->dev_set = parse_port(x, u->dev);
-        else if (k == "ip") ok = parse_cidr(x, u->ip, u->mask);
+        else if (k == "ip" && val == "dhcp") { ok = u->dhcp = true; u->ip = u->mask = 0; }
+        else if (k == "ip") { ok = parse_cidr(x, u->ip, u->mask); u->dhcp = false; }
+        else if (k == "mac") ok = u->mac_set = parse_mac(x, u->mac);
+        else if (k == "opt" || k == "opt6") {
+            ok = parse_dhcp_opt(x, k == "opt6", k == "opt6" ? u->dhcp6_opts : u->dhcp_opts, oerr);
+            if (!ok) { err = "bad value: " + t[i] + ": " + oerr; return false; }
+        }
+        else if (k == "dhcp6") ok = parse_onoff(x, u->dhcp6);
+        else if (k == "pd-hint") { ok = parse_u32(x, n) && (n == 0 || (n >= 48 && n <= 64)); if (ok) u->pd_hint = static_cast<uint8_t>(n); }
+        else if (k == "dhcp-prio") ok = parse_prio(x, u->dhcp_prio);
+        else if (k == "nd-prio") ok = parse_prio(x, u->nd_prio);
+        else if (k == "gw6" && val == "auto") { ok = u->gw6_auto = true; u->gw6 = In6{}; }
         else if (k == "gw") ok = parse_ip(x, u->gw);
         else if (k == "nat") ok = parse_ip(x, u->nat_ip);
         else if (k == "vlan") ok = parse_tag(x, u->tag);
@@ -284,7 +404,7 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
         else if (k == "up") ok = parse_mbit(x, u->shape_bps[WAN]);
         else if (k == "down") ok = parse_mbit(x, u->shape_bps[LAN]);
         else if (k == "ip6") ok = parse_cidr6(x, u->ip6, u->plen6);
-        else if (k == "gw6") ok = parse_ip6(x, u->gw6) && !u->gw6.multicast();
+        else if (k == "gw6") { ok = parse_ip6(x, u->gw6) && !u->gw6.multicast(); u->gw6_auto = false; }
         else { err = "unknown key: " + t[i]; return false; }
         if (!ok) { err = "bad value: " + t[i]; return false; }
     }
@@ -292,8 +412,9 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
 }
 
 enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UDPD, TCPE, TCPT, ICMPT,
-       MAXS, UP, DOWN, HOST, OVH, STATS, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
+       MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
        LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
+       WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO,
        CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
@@ -309,6 +430,7 @@ static const option opts[] = {
     {"max-sessions", required_argument, nullptr, MAXS}, {"shape-up", required_argument, nullptr, UP},
     {"shape-down", required_argument, nullptr, DOWN}, {"shape-host", required_argument, nullptr, HOST},
     {"shape-overhead", required_argument, nullptr, OVH}, {"stats-interval", required_argument, nullptr, STATS},
+    {"idle-sleep", required_argument, nullptr, IDLE},
     {"lan-ip6", required_argument, nullptr, LANIP6}, {"wan-ip6", required_argument, nullptr, WANIP6},
     {"wan-gw6", required_argument, nullptr, GW6}, {"ip6-firewall", required_argument, nullptr, FW6},
     {"ra", required_argument, nullptr, RA}, {"ra-interval", required_argument, nullptr, RAINT},
@@ -321,6 +443,10 @@ static const option opts[] = {
     {"otlp-interval", required_argument, nullptr, OTLPINT}, {"otlp-attr", required_argument, nullptr, OTLPATTR},
     {"portmap", required_argument, nullptr, PORTMAP}, {"uplink", required_argument, nullptr, UPLINK},
     {"uplink-rule", required_argument, nullptr, UPRULE}, {"failback", required_argument, nullptr, FAILBACK},
+    {"wan-mac", required_argument, nullptr, WANMAC}, {"wan-dhcp-option", required_argument, nullptr, DHCPOPT},
+    {"wan-dhcp6", required_argument, nullptr, DHCP6}, {"wan-dhcp6-option", required_argument, nullptr, DHCP6OPT},
+    {"wan-pd-hint", required_argument, nullptr, PDHINT}, {"wan-dhcp-prio", required_argument, nullptr, DHCPPRIO},
+    {"wan-nd-prio", required_argument, nullptr, NDPRIO},
     {"config", required_argument, nullptr, CONFIG},
     {"help", no_argument, nullptr, HELP},
     {nullptr, 0, nullptr, 0}};
@@ -346,6 +472,7 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     Uplink* wan = nullptr;
     switch (id) {
     case WANP: case WANIP: case GW: case NATIP: case UP: case DOWN: case WANIP6: case GW6: case WANVLAN:
+    case WANMAC: case DHCPOPT: case DHCP6: case DHCP6OPT: case PDHINT: case DHCPPRIO: case NDPRIO:
         if (!(wan = uplink_named(c, "wan", true))) return bad("too many uplinks");
         break;
     default: break;
@@ -354,7 +481,23 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     case LANP: if (!parse_port(v, c.lan[0].dev)) return bad(); break;
     case WANP: if (!parse_port(v, wan->dev)) return bad(); wan->dev_set = true; break;
     case LANIP: if (!parse_cidr(v, c.lan[0].ip, c.lan[0].mask)) return bad(); break;
-    case WANIP: if (!parse_cidr(v, wan->ip, wan->mask)) return bad(); break;
+    case WANIP:
+        if (std::string(v) == "dhcp") { wan->dhcp = true; wan->ip = wan->mask = 0; break; }
+        if (!parse_cidr(v, wan->ip, wan->mask)) return bad();
+        wan->dhcp = false;
+        break;
+    case WANMAC: if (!parse_mac(v, wan->mac)) return bad("a unicast MAC address, AA:BB:CC:DD:EE:FF"); wan->mac_set = true; break;
+    case DHCPOPT: if (!parse_dhcp_opt(v, false, wan->dhcp_opts, err)) return bad(err); break;
+    case DHCP6OPT: if (!parse_dhcp_opt(v, true, wan->dhcp6_opts, err)) return bad(err); break;
+    case DHCP6: if (!parse_onoff(v, wan->dhcp6)) return bad(); break;
+    case PDHINT: {
+        uint32_t n;
+        if (!parse_u32(v, n) || (n != 0 && (n < 48 || n > 64))) return bad("0, or 48 to 64");
+        wan->pd_hint = static_cast<uint8_t>(n);
+        break;
+    }
+    case DHCPPRIO: if (!parse_prio(v, wan->dhcp_prio)) return bad("0 to 7"); break;
+    case NDPRIO: if (!parse_prio(v, wan->nd_prio)) return bad("0 to 7"); break;
     case GW: if (!parse_ip(v, wan->gw)) return bad(); break;
     case NATIP: if (!parse_ip(v, wan->nat_ip)) return bad(); break;
     case UPLINK: if (!parse_uplink(v, c, err)) return bad(err); break;
@@ -399,9 +542,14 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     case HOST: if (!parse_ip(v, c.shape_host)) return bad(); break;
     case OVH: if (!parse_u32(v, c.shape_overhead)) return bad(); break;
     case STATS: if (!parse_u32(v, c.stats_interval_s)) return bad(); break;
-    case LANIP6: if (!parse_cidr6(v, c.lan[0].ip6, c.lan[0].plen6)) return bad(); break;
+    case IDLE: if (!parse_u32(v, c.idle_sleep_us) || c.idle_sleep_us > IDLE_SLEEP_MAX_US) return bad("0 to 1000"); break;
+    case LANIP6: if (!parse_lan6(v, c.lan[0])) return bad(); break;
     case WANIP6: if (!parse_cidr6(v, wan->ip6, wan->plen6)) return bad(); break;
-    case GW6: if (!parse_ip6(v, wan->gw6) || wan->gw6.multicast()) return bad(); break;
+    case GW6:
+        if (std::string(v) == "auto") { wan->gw6_auto = true; wan->gw6 = In6{}; break; }
+        if (!parse_ip6(v, wan->gw6) || wan->gw6.multicast()) return bad();
+        wan->gw6_auto = false;
+        break;
     case FW6: if (!parse_onoff(v, c.fw6)) return bad(); break;
     case RA: if (!parse_onoff(v, c.ra)) return bad(); break;
     case RAINT: {
@@ -457,7 +605,7 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         const std::string vlan = s.substr(0, eq);
         if ((vlan != "untagged" && !parse_tag(vlan.c_str(), n.tag)) ||
             !parse_cidr(s.substr(eq + 1, comma == std::string::npos ? comma : comma - eq - 1).c_str(), n.ip, n.mask) ||
-            (comma != std::string::npos && !parse_cidr6(s.c_str() + comma + 1, n.ip6, n.plen6)))
+            (comma != std::string::npos && !parse_lan6(s.c_str() + comma + 1, n)))
             return bad();
         if (t.size() == 2) {
             if (t[1].compare(0, 5, "port=") != 0 || !parse_port(t[1].c_str() + 5, n.dev)) return bad("expected port=P after the network");
@@ -609,7 +757,7 @@ bool parse_args(int argc, char** argv, Config& c) {
         if (!c.lan[i].dev_set) c.lan[i].dev = c.lan[0].dev;
     for (unsigned i = 0; i < c.nwan; i++) {
         const Uplink& u = c.wan[i];
-        if (!c.lan[0].ip || !u.ip || !u.gw) {
+        if (!c.lan[0].ip || (!u.dhcp && (!u.ip || !u.gw))) {
             if (c.nwan == 1 && u.name == "wan") std::fprintf(stderr, "--lan-ip, --wan-ip and --wan-gw are required\n");
             else if (!c.lan[0].ip) std::fprintf(stderr, "--lan-ip is required\n");
             else std::fprintf(stderr, "uplink %s needs ip= and gw=\n", u.name.c_str());
@@ -619,7 +767,60 @@ bool parse_args(int argc, char** argv, Config& c) {
             std::fprintf(stderr, "uplink %s needs port=\n", u.name.c_str());
             return false;
         }
-        if (!u.has(u.gw)) {
+        // An address by DHCP: the gateway and the public address come with it.
+        if (u.dhcp && (u.gw || u.nat_ip)) {
+            std::fprintf(stderr, "uplink %s takes its address by DHCP: the gateway and the public address come with it, "
+                                 "name neither\n", u.name.c_str());
+            return false;
+        }
+        if (!u.dhcp && !u.dhcp_opts.empty()) {
+            std::fprintf(stderr, "uplink %s: DHCP options without an address by DHCP (--wan-ip dhcp, ip=dhcp)\n", u.name.c_str());
+            return false;
+        }
+        if (!u.dhcp6 && !u.dhcp6_opts.empty()) {
+            std::fprintf(stderr, "uplink %s: DHCPv6 options without --wan-dhcp6 on (dhcp6=on)\n", u.name.c_str());
+            return false;
+        }
+        // What is given must fit in one message with what the client adds itself.
+        size_t len4 = 0, len6 = 0;
+        for (const DhcpOpt& o : u.dhcp_opts) len4 += 2 + o.data.size();
+        for (const DhcpOpt& o : u.dhcp6_opts) {
+            if (o.code == 1 && o.data.size() > 130) {
+                std::fprintf(stderr, "uplink %s: a DHCPv6 client identifier (option 1) has 130 bytes at most\n", u.name.c_str());
+                return false;
+            }
+            if (o.code != 1) len6 += 4 + o.data.size();
+        }
+        if (len4 > 1000 || len6 > 900) {
+            std::fprintf(stderr, "uplink %s: the %s options given are too long for one message (%zu bytes, %d at most)\n",
+                         u.name.c_str(), len4 > 1000 ? "DHCP" : "DHCPv6", len4 > 1000 ? len4 : len6, len4 > 1000 ? 1000 : 900);
+            return false;
+        }
+        // A priority is carried by the VLAN tag: without one there is nowhere to put it.
+        if ((u.dhcp_prio >= 0 || u.nd_prio >= 0) && !u.tag.vid) {
+            std::fprintf(stderr, "uplink %s: an 802.1p priority (--wan-dhcp-prio, --wan-nd-prio) needs a VLAN on the uplink\n",
+                         u.name.c_str());
+            return false;
+        }
+        if (u.dhcp_prio >= 0 && !u.dhcp && !u.dhcp6) {
+            std::fprintf(stderr, "uplink %s: --wan-dhcp-prio without DHCP or DHCPv6 on the uplink\n", u.name.c_str());
+            return false;
+        }
+        // The answers of the DHCP server come to UDP port 68 of the address it gave.
+        if (u.dhcp && (c.nat_port_first <= 68 || c.snat.reserved(i, P_UDP, 68))) {
+            std::fprintf(stderr, "uplink %s takes its address by DHCP: UDP port 68 is the client's, keep it out of "
+                                 "--nat-ports and --forward\n", u.name.c_str());
+            return false;
+        }
+        // The MAC address is the port's: two uplinks of one port (two VLANs) cannot differ.
+        for (unsigned j = 0; j < c.nwan; j++)
+            if (j != i && c.wan[j].dev == u.dev && u.mac_set &&
+                (!c.wan[j].mac_set || !rte_is_same_ether_addr(&c.wan[j].mac, &u.mac))) {
+                std::fprintf(stderr, "uplinks %s and %s are on the same port: give both the same mac=\n", u.name.c_str(),
+                             c.wan[j].name.c_str());
+                return false;
+            }
+        if (!u.dhcp && !u.has(u.gw)) {
             if (u.name == "wan") std::fprintf(stderr, "--wan-gw must be inside the WAN subnet\n");
             else std::fprintf(stderr, "uplink %s: gw= must be inside the subnet of ip=\n", u.name.c_str());
             return false;
@@ -634,6 +835,8 @@ bool parse_args(int argc, char** argv, Config& c) {
                 return false;
             }
         if (!u.nat_ip) c.wan[i].nat_ip = u.ip;
+        if (u.dhcp6 && u.gw6.zero()) c.wan[i].gw6_auto = true;
+        c.dyn = c.dyn || u.dhcp || u.dhcp6 || c.wan[i].gw6_auto;
     }
     std::string perr;
     if (!c.build_ports(perr)) {
@@ -643,25 +846,40 @@ bool parse_args(int argc, char** argv, Config& c) {
     c.build_pick();
     // IPv6 leaves by one uplink: the LAN prefixes are routed to the router by one provider.
     c.v6 = false;
-    for (unsigned i = 0; i < c.nlan; i++) c.v6 = c.v6 || c.lan[i].plen6 != 0;
+    bool pd = false;
+    for (unsigned i = 0; i < c.nlan; i++) {
+        c.v6 = c.v6 || c.lan[i].plen6 != 0 || c.lan[i].pd;
+        pd = pd || c.lan[i].pd;
+        for (unsigned j = 0; j < i; j++)
+            if (c.lan[i].pd && c.lan[j].pd && c.lan[i].pd_id == c.lan[j].pd_id) {
+                std::fprintf(stderr, "two LAN networks take the same /64 (pd:%x) of the delegated prefix\n", c.lan[i].pd_id);
+                return false;
+            }
+    }
     unsigned with6 = 0;
     c.up6 = 0;
     for (unsigned i = 0; i < c.nwan; i++) {
         const Uplink& u = c.wan[i];
-        if (!c.v6 && (u.plen6 || !u.gw6.zero())) {
-            std::fprintf(stderr, "--wan-ip6 and --wan-gw6 need an IPv6 prefix on the LAN (--lan-ip6 or --lan-net)\n");
+        const bool has6 = !u.gw6.zero() || u.gw6_auto;
+        if (!c.v6 && (u.plen6 || has6)) {
+            std::fprintf(stderr, "--wan-ip6, --wan-gw6 and --wan-dhcp6 need an IPv6 prefix on the LAN (--lan-ip6 or --lan-net)\n");
             return false;
         }
-        if (u.gw6.zero() && u.plen6) {
+        if (!has6 && u.plen6) {
             std::fprintf(stderr, "uplink %s: an IPv6 address needs an IPv6 gateway\n", u.name.c_str());
             return false;
         }
-        if (u.gw6.zero()) continue;
+        if (!has6) continue;
         if (with6++) {
             std::fprintf(stderr, "IPv6 on more than one uplink is not supported: the LAN prefixes belong to one provider\n");
             return false;
         }
         c.up6 = i;
+        if (u.dhcp6 && !pd) {
+            std::fprintf(stderr, "--wan-dhcp6: no LAN network uses the delegated prefix (--lan-ip6 pd, or \",pd:N\" in --lan-net)\n");
+            return false;
+        }
+        if (u.gw6_auto) continue;
         if (!u.gw6.link_local() && !u.has6(u.gw6)) {
             std::fprintf(stderr, "--wan-gw6 must be link-local or inside the --wan-ip6 prefix\n");
             return false;
@@ -671,8 +889,13 @@ bool parse_args(int argc, char** argv, Config& c) {
         std::fprintf(stderr, "an IPv6 prefix on the LAN needs --wan-gw6\n");
         return false;
     }
+    if (pd && !c.wan[c.up6].dhcp6) {
+        std::fprintf(stderr, "a LAN network takes its prefix from the provider (pd): the uplink needs --wan-dhcp6 on (dhcp6=on)\n");
+        return false;
+    }
     // Every LAN network is a different link with different addresses, and none of them is an uplink's.
-    auto overlap4 = [](const Net& a, const Net& b) { return ((a.ip ^ b.ip) & a.mask & b.mask) == 0; };
+    // (An uplink that takes its address by DHCP has none yet: the lease is checked when it comes.)
+    auto overlap4 = [](const Net& a, const Net& b) { return a.ip && b.ip && ((a.ip ^ b.ip) & a.mask & b.mask) == 0; };
     auto overlap6 = [](const Net& a, const Net& b) {
         return a.plen6 && b.plen6 && in6_match(a.ip6, b.ip6, RTE_MIN(a.plen6, b.plen6));
     };
