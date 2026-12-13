@@ -102,10 +102,26 @@ void Worker::resync() {
     const Config& c = sh_.cfg;
     gen_ = sh_.gen.load(std::memory_order_acquire);
     own_ = 0;
+    // First bytes of the sources a WAN port must not hear (outside_src):
+    // 0, 127, 224 and above, those of the LAN networks (one that is wider
+    // than a /8 has several) and those of the router's own addresses.
+    auto no_src = [this](rte_be32_t from, rte_be32_t to) {
+        for (unsigned t = rte_be_to_cpu_32(from) >> 24; t <= rte_be_to_cpu_32(to) >> 24; t++) src_top_[t >> 6] |= 1ull << (t & 63);
+    };
+    std::memset(src_top_, 0, sizeof src_top_);
+    no_src(0, 0);
+    no_src(RTE_BE32(0x7f000000), RTE_BE32(0x7f000000));
+    no_src(RTE_BE32(0xe0000000), RTE_BE32(0xffffffff));
     for (Side s : {LAN, WAN})
         for (unsigned i = 0; i < c.nets(s); i++) {
-            if (c.net(s, i).ip) own_ |= own_bit(c.net(s, i).ip);
-            if (s == WAN && c.wan[i].nat_ip) own_ |= own_bit(c.wan[i].nat_ip);
+            const Net& n = c.net(s, i);
+            if (n.ip) own_ |= own_bit(n.ip);
+            if (s == LAN) no_src(n.ip & n.mask, n.ip | ~n.mask);
+            else no_src(n.ip, n.ip);
+            if (s == WAN && c.wan[i].nat_ip) {
+                own_ |= own_bit(c.wan[i].nat_ip);
+                no_src(c.wan[i].nat_ip, c.wan[i].nat_ip);
+            }
         }
     for (unsigned u = 0; u < c.nwan; u++)
         if (addr_seen_[u] != sh_.addr_gen[u]) {
@@ -508,6 +524,10 @@ void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
             return drop(m, st.not_for_us);
         }
     } else {
+        // A source address nobody outside can have is a lie, told to be let
+        // in by a host or a rule that trusts the LAN. (A hairpinned packet
+        // does come with the public address as its source, from within.)
+        if (from_nic && unlikely(!outside_src(src))) return drop(m, st.spoof);
         const Uplink& up = c.wan[m->vlan_tci];  // the uplink it came in by: its addresses are the only ones served
         if (dst == up.ip && icmp && !frag && p.l4_len >= 8) {
             if (p.l4[ICMP_TYPE] == 8) {  // a ping to the router: the rules may refuse it
@@ -608,7 +628,7 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
                 return drop(m, st.no_session);
             }
         }
-        nat.touch(*s, true, f.proto == P_TCP ? p.l4[TCP_FLAGS] : 0, now_);
+        nat.touch(*s, true, p.l4, now_);
         pp = ref_port(pub);
     }
     const Uplink& ul = c.wan[up];
@@ -799,10 +819,11 @@ void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
         Session* s = nat.session(f.proto, pub, rip, rport, false, now_, hint_->s);
         if (!s && (c.eif || map->pinned)) {  // a new flow from outside: the rules decide
             if (!fw_pass(FW_IN, f.proto, rip, rport, map->inside_ip, map->inside_port)) return rte_pktmbuf_free(m);
-            if (!(s = nat.session(f.proto, pub, rip, rport, true, now_))) return drop(m, st.filtered);
+            if (!(s = nat.session(f.proto, pub, rip, rport, true, now_, nullptr, true)))
+                return drop(m, nat.outside_full() ? st.in_limit : st.filtered);
         }
         if (s) {
-            nat.touch(*s, false, f.proto == P_TCP ? p.l4[TCP_FLAGS] : 0, now_);
+            nat.touch(*s, false, p.l4, now_);
             rte_be32_t inside_ip = map->inside_ip;
             if (unlikely(first_frag_)) frag_translated(inside_ip, up);
             rewrite(p.ip, p.l4, p.l4_len, f.proto, true, inside_ip, map->inside_port);
@@ -1195,6 +1216,10 @@ int Worker::run() {
         }
     }
     sh_.in_run[id].store(false);
+    if (id == 0 && c.dyn) {  // give back what the provider gave, where that is asked for
+        release(clock_ms());
+        flush();
+    }
     if (id == 0 && c.v6 && c.ra) {  // tell the LAN hosts this router is going away
         for (unsigned n = 0; n < c.nlan; n++) send_ra(n, 0);
         flush();

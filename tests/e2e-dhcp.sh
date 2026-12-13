@@ -13,7 +13,11 @@
 # sends, and 802.1p priority 6 on its DHCP and DHCPv6 messages (--wan-mac,
 # --wan-dhcp-option, --wan-dhcp6-option, --wan-dhcp-prio). The leases are
 # short (20 s, 40 s for the prefix), so the test also sees them renewed,
-# changed by the provider, run out, and come back. It takes about 3 minutes.
+# changed by the provider, run out, and come back. Then the router is started
+# again several times with the leases of its last run (--lease-file): the
+# provider confirms them, has changed them meanwhile, or does not answer; and
+# at last it gives them back when it stops (--wan-dhcp-release). It takes
+# about 3 minutes.
 #
 # Run as root:  sudo tests/e2e-dhcp.sh [path/to/natrouter]
 # or without root, in a user namespace:
@@ -203,8 +207,9 @@ ip netns exec nd-wan ip link del ndtap-wan.832 2>/dev/null
 
 echo "== the box the provider knows =="
 : >"$TMP/state/log"
-start_router --wan-dhcp-prio 6
+start_router --wan-dhcp-prio 6 --lease-file "$TMP/leases"
 start_provider
+check "the router says it has no lease file yet" grep -q "^lease file $TMP/leases: none yet" "$TMP/router.log"
 if wait_log 40 "^uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 20 s"; then ok "address by DHCP"
 else fail "address by DHCP"; sed 's/^/        /' "$TMP/router.log" | tail -8; tail -3 "$TMP/state/log"; fi
 check "the port has the MAC address of the box" grep -qi "MAC address.*$BOX" "$TMP/router.log"
@@ -217,6 +222,7 @@ check "ping the internet host" ip netns exec nd-lan ping -c 3 -i 0.2 -W 2 100.99
 check "TCP download 5 MB" ip netns exec nd-lan curl -sS --max-time 30 -o "$TMP/got" http://100.99.9.9:8080/blob
 check "download is intact" cmp "$TMP/blob" "$TMP/got"
 check "the router answers a ping to its address" ip netns exec nd-wan ping -c 2 -i 0.2 -W 2 100.64.3.7
+check "the lease is in the lease file" grep -qE "^dhcp wan mac $BOX address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 20 until [0-9]+$" "$TMP/leases"
 
 if wait_log 20 "^uplink wan: IPv6 prefix 2001:db8:aa00::/56 delegated by DHCPv6, valid 40 s, preferred 20 s"; then ok "prefix by DHCPv6"
 else fail "prefix by DHCPv6"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
@@ -309,6 +315,137 @@ kill -USR1 "$ROUTER_PID"; sleep 0.5
 check "the statistics name the address, the prefix and the gateway" \
     grep -qE "from the provider: wan 100.64.3.99/22 gateway 100.64.0.1 \(DHCP, lease 20 s\), wan prefix 2001:db8:bb00::/56 \(DHCPv6\), IPv6 gateway fe80::1 \| dhcp tx [0-9]+ rx [0-9]+" "$TMP/router.log"
 check "no packet for the clients was lost between workers" sh -c "grep -E 'handoff [0-9]+ \(of which' '$TMP/router.log' | tail -1 | grep -q ', drop 0)'"
+
+# The router and the provider's script both end with the router's devices: each start is of both.
+restart() {  # extra application arguments in "$@"
+    stop_provider
+    stop_router
+    ip netns exec nd-wan ip link del ndtap-wan.832 2>/dev/null
+    start_router --wan-dhcp-prio 6 --lease-file "$TMP/leases" "$@"
+}
+# The time left until an "until" of the lease file, in seconds: of the lease, or of the prefix (valid-until).
+left() {  # dhcp | dhcp6
+    awk -v kind="$1" -v now="$(date +%s)" '$1 == kind { print $NF - now }' "$TMP/leases"
+}
+# That "until" itself, in seconds since 1970.
+ends() {  # dhcp | dhcp6
+    awk -v kind="$1" '$1 == kind { print $NF }' "$TMP/leases"
+}
+
+echo "== started again: the leases of the last run, which the provider still has =="
+check "the lease file has the address" grep -qE "^dhcp wan mac $BOX address 100.64.3.99/22 gateway 100.64.0.1 server 100.64.0.1 lease 20 until [0-9]+$" "$TMP/leases"
+check "and the prefix" grep -qE "^dhcp6 wan duid 00030001021122334455 prefix 2001:db8:bb00::/56 server 000300010200005100ff preferred-until [0-9]+ valid-until [0-9]+$" "$TMP/leases"
+: >"$TMP/state/log"
+restart
+start_provider
+check "the router reads the lease file" grep -q "^lease file $TMP/leases$" "$TMP/router.log"
+if wait_log 5 "^uplink wan: asking for 100.64.3.99 again by DHCP, the address of the last run"; then ok "it asks for the address of the last run"
+else fail "it asks for the address of the last run"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+if wait_log 20 "^uplink wan: address 100.64.3.99/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 20 s"; then ok "the provider confirms it"
+else fail "the provider confirms it"; sed 's/^/        /' "$TMP/router.log" | tail -8; tail -3 "$TMP/state/log"; fi
+[ "$(seen "e['proto']=='dhcp4' and e['type']==3 and not e['refused'] and e['to']=='everyone' and e['ciaddr']=='0.0.0.0' and o.get('50')=='64400363' and '54' not in o and e['prio']==6")" -ge 1 ] &&
+    ok "with a REQUEST to everyone that names the address and no server, as the box" || fail "the REQUEST for the address of the last run"
+if wait_log 5 "^uplink wan: asking for 2001:db8:bb00::/56 again by DHCPv6, the prefix of the last run"; then ok "it asks for the prefix of the last run"
+else fail "it asks for the prefix of the last run"; fi
+if wait_log 20 "^uplink wan: IPv6 prefix 2001:db8:bb00::/56 delegated by DHCPv6"; then ok "the provider confirms it"
+else fail "the provider confirms the prefix"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+[ "$(seen "e['proto']=='dhcp6' and e['type']==6 and not e['refused'] and e['prefix']=='2001:db8:bb00::/56' and not e['server'] and e['prio']==6")" -ge 1 ] &&
+    ok "with a REBIND that names the prefix" || fail "the REBIND for the prefix of the last run"
+[ "$(seen "e['proto']=='dhcp4' and e['type']==1")" -eq 0 ] && [ "$(seen "e['proto']=='dhcp6' and e['type']==1")" -eq 0 ] &&
+    ok "no DISCOVER and no SOLICIT were needed" || fail "the router asked from the start"
+if grep -q "of the last run is gone" "$TMP/router.log"; then fail "nothing is said to be gone"; else ok "nothing is said to be gone"; fi
+[ "$(whoami4)" = 100.64.3.99 ] && ok "TCP leaves from the address" || fail "TCP after the restart: $(whoami4)"
+if wait_lan6 2001:db8:bb00:7: 10; then ok "the LAN host has an address in the prefix"; else fail "the LAN host has an address in the prefix"; fi
+sleep 1
+check "IPv6 works" ip netns exec nd-lan ping -6 -c 2 -i 0.2 -W 2 2001:db8:9::9
+
+echo "== started again: the provider has given the address and the prefix to someone else meanwhile =="
+echo 100.64.3.7 >"$TMP/state/addr4"
+echo 2001:db8:aa00::/56 >"$TMP/state/prefix6"
+# Longer leases from here on, for the start without a provider that follows.
+echo 120 >"$TMP/state/lease4"
+echo "60 96 120 240" >"$TMP/state/life6"
+restart
+start_provider
+if wait_log 20 "^uplink wan: the DHCP server 100.64.0.1 refused 100.64.3.99"; then ok "the address of the last run is refused"
+else fail "the address of the last run is refused"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+if wait_log 20 "^uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 120 s"; then ok "the router asks from the start and takes the new one"
+else fail "the router takes the new address"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+if wait_log 20 "^uplink wan: the prefix 2001:db8:bb00::/56 of the last run is gone, the LAN hosts are told not to use it any more"; then ok "the prefix of the last run is gone, and the router says so"
+else fail "the prefix of the last run is gone"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+check "the router takes the new prefix" grep -q "^uplink wan: IPv6 prefix 2001:db8:aa00::/56 delegated by DHCPv6, valid 240 s, preferred 120 s" "$TMP/router.log"
+if wait_lan6 2001:db8:aa00:7: 10; then ok "the LAN host has an address in the new prefix"; else fail "the LAN host has an address in the new prefix"; fi
+sleep 1
+# A host that still had an address of the old prefix would see it deprecated. This one
+# is new to the link (its device came with the router): it is told of the old prefix
+# with a preferred lifetime of 0, and makes of it an address it does not use.
+[ -n "$(lan6 2001:db8:bb00:7: deprecated)" ] && ok "the LAN host is told the old prefix is not to be used (preferred lifetime 0)" ||
+    { fail "the LAN host is told the old prefix is not to be used"; ip -n nd-lan -6 addr show dev ndtap-lan; }
+case "$(whoami6)" in 2001:db8:aa00:7:*) ok "IPv6 leaves from the address in the new prefix";; *) fail "IPv6 source after the restart: $(whoami6)";; esac
+[ "$(whoami4)" = 100.64.3.7 ] && ok "TCP leaves from the new address" || fail "TCP after the restart: $(whoami4)"
+check "the lease file has the new address" grep -qE "^dhcp wan .* address 100.64.3.7/22 .* lease 120 until [0-9]+$" "$TMP/leases"
+check "and the new prefix, and nothing else" sh -c "grep -q '^dhcp6 wan .* prefix 2001:db8:aa00::/56 ' '$TMP/leases' && [ \$(grep -c '^dhcp' '$TMP/leases') -eq 2 ]"
+
+echo "== started again while the provider does not answer =="
+stop_provider
+stop_router
+ip netns exec nd-wan ip link del ndtap-wan.832 2>/dev/null
+L4=$(left dhcp); L6=$(left dhcp6)
+[ "${L4:-0}" -ge 55 ] && [ "${L6:-0}" -ge 170 ] && ok "the leases have $L4 s and $L6 s left when the router stops" ||
+    fail "the leases in the file when the router stops: ${L4:-none} s, ${L6:-none} s left"
+: >"$TMP/state/log"
+start_router --wan-dhcp-prio 6 --lease-file "$TMP/leases"
+if ip netns exec nd-lan ping -c 1 -W 1 100.99.9.9 >/dev/null 2>&1; then fail "the address is not used before 13 s have passed"; else ok "the address is not used while the router still asks"; fi
+if wait_log 20 "^uplink wan: no DHCP server answers for 100.64.3.7/22, gateway 100.64.0.1, the lease of the last run: used for what is left of it, [0-9]+ s"; then ok "nobody answers: the lease of the last run is used for what is left of it"
+else fail "the lease of the last run is used"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+check "ping the internet host" ip netns exec nd-lan ping -c 3 -i 0.2 -W 2 100.99.9.9
+[ "$(whoami4)" = 100.64.3.7 ] && ok "TCP leaves from that address" || fail "TCP on the lease of the last run: $(whoami4)"
+if wait_log 20 "^uplink wan: no DHCPv6 server answers for 2001:db8:aa00::/56, the prefix of the last run: used for what is left of it, valid [0-9]+ s, preferred [0-9]+ s"; then ok "the same for the prefix"
+else fail "the prefix of the last run is used"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+if wait_lan6 2001:db8:aa00:7: 10; then ok "the LAN host has an address in it"; else fail "the LAN host has an address in the prefix of the last run"; fi
+check "the lease file still has both" sh -c "[ \$(grep -c '^dhcp' '$TMP/leases') -eq 2 ]"
+# The provider answers again: the router, which went on asking, has its leases confirmed and renewed.
+U4=$(ends dhcp); U6=$(ends dhcp6)   # the ends of the leases of the last run: a renewed one ends later
+start_provider
+for _ in $(seq 200); do [ "$(ends dhcp)" -gt "$U4" ] 2>/dev/null && break; sleep 0.2; done
+[ "$(ends dhcp)" -gt "$U4" ] && [ "$(left dhcp)" -ge 100 ] && ok "the provider answers again: the lease is a new one of 120 s" ||
+    fail "the lease is renewed when the provider answers again ($(left dhcp) s left)"
+[ "$(seen "e['proto']=='dhcp4' and e['type']==1 and not e['refused'] and o.get('50')=='64400307'")" -ge 1 ] &&
+    ok "asked for with a DISCOVER that names the address" || fail "the DISCOVER names the address in use"
+for _ in $(seq 200); do [ "$(ends dhcp6)" -gt "$U6" ] 2>/dev/null && break; sleep 0.2; done
+[ "$(ends dhcp6)" -gt "$U6" ] && [ "$(left dhcp6)" -ge 200 ] && ok "and the delegation, of 240 s" ||
+    fail "the delegation is renewed when the provider answers again ($(left dhcp6) s left)"
+[ "$(seen "e['proto']=='dhcp6' and e['type']==1 and not e['refused'] and e['prefix']=='2001:db8:aa00::/56'")" -ge 1 ] &&
+    ok "asked for with a SOLICIT that names the prefix" || fail "the SOLICIT names the prefix in use"
+[ "$(grep -c '^uplink wan: address' "$TMP/router.log")" -eq 0 ] && [ "$(grep -c 'delegated by DHCPv6' "$TMP/router.log")" -eq 0 ] &&
+    ok "nothing changed for the router" || fail "the confirmation was taken for a change"
+sleep 4   # the gateway of the provider advertises itself every 3 s
+check "IPv6 works" ip netns exec nd-lan ping -6 -c 2 -i 0.2 -W 2 2001:db8:9::9
+
+echo "== the leases are given back at stop =="
+restart --wan-dhcp-release on
+start_provider
+check "the router says it will" grep -q "^uplink wan: what the provider gave is given back when the router stops" "$TMP/router.log"
+if wait_log 20 "^uplink wan: address 100.64.3.7/22"; then ok "address, from the lease file"; else fail "address, from the lease file"; fi
+if wait_log 20 "^uplink wan: IPv6 prefix 2001:db8:aa00::/56 delegated by DHCPv6"; then ok "prefix, from the lease file"; else fail "prefix, from the lease file"; fi
+check "ping the internet host" ip netns exec nd-lan ping -c 2 -i 0.2 -W 2 100.99.9.9
+P0=$(plines)
+kill -INT "$ROUTER_PID"; wait "$ROUTER_PID" 2>/dev/null; ROUTER_PID=
+sleep 0.5
+[ "$(seen "e['proto']=='dhcp4' and e['type']==7 and e['to']=='server' and e['ciaddr']=='100.64.3.7' and e['prio']==6 and o.get('54')=='64400001' and '61' in o and '90' in o and len(o)==4" "$P0")" -eq 1 ] &&
+    ok "DHCPRELEASE to the server, from the address, with options 54, 61 and 90 only, priority 6" || { fail "DHCPRELEASE"; tail -3 "$TMP/state/log"; }
+[ "$(seen "e['proto']=='dhcp6' and e['type']==8 and not e['refused'] and e['prefix']=='2001:db8:aa00::/56' and e['server']=='000300010200005100ff' and e['prio']==6 and '6' not in o" "$P0")" -eq 1 ] &&
+    ok "DHCPv6 RELEASE of the prefix, to its server, with the options of the box, priority 6" || { fail "DHCPv6 RELEASE"; tail -3 "$TMP/state/log"; }
+check "the router says what it gave back" sh -c "grep -q '^uplink wan: 100.64.3.7 given back to the DHCP server 100.64.0.1' '$TMP/router.log' && grep -q '^uplink wan: the prefix 2001:db8:aa00::/56 given back to its DHCPv6 server' '$TMP/router.log'"
+check "the lease file has no lease any more" sh -c "grep -q '^written ' '$TMP/leases' && ! grep -q '^dhcp' '$TMP/leases'"
+# The next start asks from the beginning.
+: >"$TMP/state/log"
+restart
+start_provider
+if wait_log 20 "^uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1"; then ok "the next start gets an address"
+else fail "the next start gets an address"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
+[ "$(seen "e['proto']=='dhcp4' and e['type']==1 and not e['refused'] and '50' not in o")" -ge 1 ] && ! grep -q "of the last run" "$TMP/router.log" &&
+    ok "asked for from the beginning, with a DISCOVER that names none" || fail "the start after a release asks from the beginning"
 stop_provider
 stop_router
 [ -s "$TMP/provider.err" ] && { fail "the provider script had errors"; sed 's/^/        /' "$TMP/provider.err" | tail -5; }

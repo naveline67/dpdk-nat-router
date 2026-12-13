@@ -42,6 +42,7 @@ Nat::Nat(unsigned id, const Config& cfg, const Steering& steer, int socket) : cf
         ses_[i].next_free = free_head_;
         free_head_ = i;
     }
+    in_max_ = cfg.max_sessions / 2;
     map_h_ = make_hash("map", id, static_cast<uint32_t>(ports) * P_COUNT, sizeof(MapKey), socket);
     ses_h_ = make_hash("ses", id, cfg.max_sessions, sizeof(SesKey), socket);
 }
@@ -101,7 +102,7 @@ PubRef Nat::map_out(Proto p, rte_be32_t ip, rte_be16_t port, unsigned up) {
     if (PubRef pub = find_out(p, ip, port)) return pub;
     PortFifo& f = free_[up][p];
     if (!f.count) { st.port_exhausted++; return 0; }
-    const uint16_t pp = f.pop();
+    const uint16_t pp = f.pop_random(rng_);
     const PubRef pub = pub_ref(up, pp);
     MapKey k{ip, port, p, 0};
     if (rte_hash_add_key_data(map_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(pub))) < 0) {
@@ -177,7 +178,7 @@ void Nat::guess_sessions(const SesKey* keys, unsigned n, const Session** s) cons
 }
 
 Session* Nat::session(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rport, bool create, uint64_t now,
-                      const Session* guess) {
+                      const Session* guess, bool from_outside) {
     const uint16_t pp = ref_port(pub);
     const uint8_t up = static_cast<uint8_t>(ref_up(pub));
     if (guess && guess->used && guess->remote_ip == rip && guess->remote_port == rport && guess->public_port == pp &&
@@ -187,6 +188,7 @@ Session* Nat::session(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rport, boo
     void* d;
     if (rte_hash_lookup_data(ses_h_, &k, &d) >= 0) return &ses_[reinterpret_cast<uintptr_t>(d)];
     if (!create) return nullptr;
+    if (from_outside && outside_full()) { st.in_full++; return nullptr; }
     if (free_head_ == UINT32_MAX) { st.sess_full++; return nullptr; }
     uint32_t idx = free_head_;
     if (rte_hash_add_key_data(ses_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(idx))) < 0) {
@@ -195,25 +197,25 @@ Session* Nat::session(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rport, boo
     }
     Session& s = ses_[idx];
     free_head_ = s.next_free;
-    s = Session{rip, rport, pp, p, 0, 1, up, UINT32_MAX, now};
+    s = Session{rip, rport, pp, p, static_cast<uint8_t>(from_outside && p == P_TCP ? S_NEW_IN : 0),
+                static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), up, UINT32_MAX, now, 0};
+    in_used_ += from_outside;
     map(p, pub).sessions++;
     sess_used_++;
     st.sess_created++;
     return &s;
 }
 
-static bool tcp_closed(uint8_t flags) {
-    return (flags & S_RST) || ((flags & S_FIN_OUT) && (flags & S_FIN_IN));
-}
-
-void track(uint8_t proto, uint8_t& flags, bool outbound, uint8_t tf) {
-    if (proto == P_TCP) {
-        // A fresh SYN on a finished connection starts a new one on the same tuple.
-        if ((tf & TCP_SYN) && !(tf & TCP_ACK) && tcp_closed(flags)) flags = 0;
-        if (tf & TCP_FIN) flags |= outbound ? S_FIN_OUT : S_FIN_IN;
-        if (tf & TCP_RST) flags |= S_RST;
-    }
-    flags |= outbound ? S_OUT : S_IN;
+// A connection opened from outside that is not believed yet (S_NEW_IN). The
+// outside acknowledges what the inside host sent: it does receive what is
+// sent to its address. Flags alone would not show that, an ACK is as easy to
+// make up as a SYN.
+void track_new_in(uint8_t& flags, uint32_t& ack_wanted, bool outbound, const uint8_t* tcp) {
+    const uint8_t tf = tcp[TCP_FLAGS];
+    if (outbound)
+        ack_wanted = rte_be_to_cpu_32(ld32(tcp + TCP_SEQ)) + ((tf & TCP_SYN) ? 1 : 0);
+    else if ((flags & S_OUT) && (tf & TCP_ACK) && rte_be_to_cpu_32(ld32(tcp + TCP_ACKNO)) - ack_wanted <= TCP_ACK_SLACK)
+        flags &= static_cast<uint8_t>(~S_NEW_IN);
 }
 
 uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags, rte_be16_t remote_port) {
@@ -224,15 +226,11 @@ uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags, rte_be
         if (remote_port == DNS_PORT) sec = RTE_MIN(sec, cfg.udp_dns_timeout_s);
     } else if (proto == P_ICMP) sec = cfg.icmp_timeout_s;
     else if (tcp_closed(flags)) sec = cfg.tcp_closed_timeout_s;
+    else if (flags & S_NEW_IN) sec = RTE_MIN(cfg.tcp_trans_timeout_s, TCP_NEW_IN_TIMEOUT_S);
     else if ((flags & (S_OUT | S_IN)) == (S_OUT | S_IN) && !(flags & (S_FIN_OUT | S_FIN_IN)))
         sec = cfg.tcp_est_timeout_s;
     else sec = cfg.tcp_trans_timeout_s;
     return static_cast<uint64_t>(sec) * 1000;
-}
-
-void Nat::touch(Session& s, bool outbound, uint8_t tf, uint64_t now) {
-    track(s.proto, s.flags, outbound, tf);
-    s.last_ms = now;
 }
 
 void Nat::remove(uint32_t idx) {
@@ -241,6 +239,7 @@ void Nat::remove(uint32_t idx) {
     rte_hash_del_key(ses_h_, &k);
     Proto p = static_cast<Proto>(s.proto);
     const PubRef pub = pub_ref(s.up, s.public_port);
+    in_used_ -= s.used == U_OUTSIDE;
     s = Session{};
     s.next_free = free_head_;
     free_head_ = idx;
@@ -319,7 +318,7 @@ PinResult Nat::pin(Proto p, rte_be32_t ip, rte_be16_t port, uint16_t suggested, 
         uint16_t pp;
         if (suggested && take(p, pub_ref(up, suggested))) pp = suggested;
         else if (PubRef twin = find_out(other, ip, port); twin && ref_up(twin) == up && take(p, twin)) pp = ref_port(twin);
-        else if (f.count) pp = f.pop();
+        else if (f.count) pp = f.pop_random(rng_);
         else { st.port_exhausted++; return PinResult::NO_PORT; }
         pub = pub_ref(up, pp);
         MapKey k{ip, port, p, 0};

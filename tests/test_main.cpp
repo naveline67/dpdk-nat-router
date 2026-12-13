@@ -26,6 +26,7 @@
 #include <rte_udp.h>
 
 #include "idle.hpp"
+#include "lease.hpp"
 #include "sdnotify.hpp"
 #include "shaper.hpp"
 #include "telemetry.hpp"
@@ -105,6 +106,11 @@ struct Harness {
             sh.ctl = rte_ring_create(name, 64, SOCKET_ID_ANY, RING_F_SC_DEQ);
         }
         for (unsigned i = 0; i < nw; i++) w.push_back(std::make_unique<Worker>(i, sh, SOCKET_ID_ANY));
+        // The public ports are chosen at random, under a key that is new at
+        // every start. Here the key is given: a run is like the one before,
+        // and two routers that get the same packets choose the same ports.
+        // (test_port_choice has routers with keys of their own.)
+        for (unsigned i = 0; i < nw; i++) w[i]->nat.reseed(0x6e61742d74657374ull, i);
         // The gateway of uplink u has the MAC address that ends in 0x99 - u.
         // (One that is to come from the provider is not known yet.)
         for (unsigned u = 0; u < c.nwan; u++)
@@ -165,6 +171,7 @@ struct Harness {
             t.no_uplink += x->st.no_uplink; t.failover += x->st.failover; t.probe_tx += x->st.probe_tx;
             t.no_addr += x->st.no_addr; t.dhcp_tx += x->st.dhcp_tx; t.dhcp_rx += x->st.dhcp_rx;
             t.handoff_drop += x->st.handoff_drop; t.arp_req_tx += x->st.arp_req_tx;
+            t.in_limit += x->st.in_limit;
         }
         return t;
     }
@@ -230,10 +237,12 @@ static rte_mbuf* mk_udp(Harness& h, Side side, uint8_t smac, rte_be32_t sip, uin
     return m;
 }
 static rte_mbuf* mk_tcp(Harness& h, Side side, uint8_t smac, rte_be32_t sip, uint16_t sp, rte_be32_t dip, uint16_t dp,
-                        uint8_t flags) {
+                        uint8_t flags, uint32_t seq = 0, uint32_t ack = 0) {
     uint8_t l4[20] = {};
     put<uint16_t>(l4, rte_cpu_to_be_16(sp));
     put<uint16_t>(l4 + 2, rte_cpu_to_be_16(dp));
+    put<uint32_t>(l4 + TCP_SEQ, rte_cpu_to_be_32(seq));
+    put<uint32_t>(l4 + TCP_ACKNO, rte_cpu_to_be_32(ack));
     l4[12] = 0x50;
     l4[TCP_FLAGS] = flags;
     rte_mbuf* m = mk_ip(h, side, smac, sip, dip, IPPROTO_TCP, l4, sizeof l4);
@@ -910,10 +919,12 @@ static rte_mbuf* mk_udp6(Harness& h, Side side, uint8_t smac, const In6& sip, ui
     return seal6(mk_ip6(h, side, smac, sip, dip, IPPROTO_UDP, l4, sizeof l4, hlim));
 }
 static rte_mbuf* mk_tcp6(Harness& h, Side side, uint8_t smac, const In6& sip, uint16_t sp, const In6& dip, uint16_t dp,
-                         uint8_t flags) {
+                         uint8_t flags, uint32_t seq = 0, uint32_t ack = 0) {
     uint8_t l4[20] = {};
     put<uint16_t>(l4, rte_cpu_to_be_16(sp));
     put<uint16_t>(l4 + 2, rte_cpu_to_be_16(dp));
+    put<uint32_t>(l4 + TCP_SEQ, rte_cpu_to_be_32(seq));
+    put<uint32_t>(l4 + TCP_ACKNO, rte_cpu_to_be_32(ack));
     l4[12] = 0x50;
     l4[TCP_FLAGS] = flags;
     return seal6(mk_ip6(h, side, smac, sip, dip, IPPROTO_TCP, l4, sizeof l4));
@@ -2664,8 +2675,13 @@ static void test_firewall6() {
         CHECK(h.out.size() == 1);
         if (h.out.size() != 1) return;
         CHECK(h.out[0].port == LANP && dst6(h.out[0].m) == B6 && same_mac(edst(h.out[0].m), MAC(0x26)) && csum6_ok(h.out[0].m));
-        CHECK(nic_rx6(h, LAN, mk_tcp6(h, LAN, 0x26, B6, 22, R6a, rp, TCP_SYN | TCP_ACK)) == q);
+        CHECK(nic_rx6(h, LAN, mk_tcp6(h, LAN, 0x26, B6, 22, R6a, rp, TCP_SYN | TCP_ACK, 70000u + rp, 501)) == q);
         CHECK(h.out.size() == 2 && h.out[1].port == WANP && dst6(h.out[1].m) == R6a);
+        // The outside goes on. Half of them acknowledge what B sent; the
+        // others acknowledge a number they made up, as someone who never
+        // got B's answer would. Both packets are forwarded.
+        CHECK(nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, R6a, rp, B6, 22, TCP_ACK, 501, rp % 2 ? 1 : 70001u + rp)) == q);
+        CHECK(h.out.size() == 3 && h.out[2].port == LANP);
         h.clear();
     }
     CHECK(h.sessions6() == 33 && h.total().handoff == 0 && mismatches(h) == 0);
@@ -2686,14 +2702,24 @@ static void test_firewall6() {
     CHECK(h.out.empty() && h.total().filtered == f0 + 4 && h.total().fw_in == 0);
     nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, BAD, 40000, B6, 22, TCP_SYN));
     CHECK(h.out.empty() && h.total().fw_in == 1 && h.sessions6() == 34);
-    // A session opened from outside ends like any other: both directions
-    // were seen, so the TCP ones are established and outlive the UDP ones.
-    h.advance(241000);
+    // A connection opened from outside is believed when the outside has
+    // acknowledged the answer of the LAN host, which shows that it receives
+    // what is sent to its address. Until then it is kept 30 s: the 16 that
+    // made their number up are gone, as is the UDP flow nobody answered.
+    unsigned outside = 0;
+    for (auto& x : h.w) outside += x->fw6.sessions_from_outside();
+    CHECK(outside == 33);
+    h.advance(31000);
     h.expire_all();
-    CHECK(h.sessions6() == 32);
+    CHECK(h.sessions6() == 16);
+    // The others end like any other session: established, they outlive the UDP ones.
+    h.advance(210000);
+    h.expire_all();
+    CHECK(h.sessions6() == 16);
     h.advance(7440000);
     h.expire_all();
     CHECK(h.sessions6() == 0);
+    for (auto& x : h.w) CHECK(x->fw6.sessions_from_outside() == 0);
     nic_rx6(h, LAN, mk_tcp6(h, LAN, 0x26, B6, 22, R6a, 40000, TCP_ACK));  // B may still open flows itself
     CHECK(h.out.size() == 1);
     h.clear();
@@ -6808,6 +6834,626 @@ static void test_provider_box() {
     }
 }
 
+// ---- from one run to the next: the lease file, and what is given back at stop (lease.hpp, dhcp.cpp) ----
+
+static void pd_release(Config& c) {
+    must(conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "pd", "--max-sessions", "4096", "--wan-vlan", "832",
+                  "--wan-mac", "02:11:22:33:44:55", "--wan-ip", "dhcp", "--wan-dhcp-prio", "6",
+                  "--wan-dhcp-option", "60=str:sagem", "--wan-dhcp-option", "90=hex:0102,str:fti/abc",
+                  "--wan-dhcp6", "on", "--wan-dhcp6-option", "11=hex:0102,str:fti/abc",
+                  "--wan-dhcp6-option", "16=hex:0000040E0005736167656D", "--wan-dhcp6-option", "6=hex:0017",
+                  "--wan-dhcp-release", "on", "--lease-file", "/nowhere/leases"}), "pd_release");
+}
+
+// A router that starts with the leases of its last run.
+static void test_saved_leases() {
+    const rte_be32_t SRV2 = IP4(100, 64, 0, 2);
+    const Opts lease = lease_opts(MASK22, SRV, 3600, 1800, 3150);
+    {   // The address: asked for again as it was, and confirmed.
+        Harness h(2, false, 1024, 65535, true, dhcp_wan);
+        const Config& c = h.sh.cfg;
+        Leases l;
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV2, 3600, h.now + 2000000};
+        h.w[0]->restore(l, h.now);
+        CHECK(h.sh.leases == l && h.sh.lease_gen.load() == 0 && h.w[0]->dhcp4(0).saved == l.v4[0]);
+        jump(h, 100);
+        auto req = sent4(h, REQUEST);
+        CHECK(h.out.size() == 1 && req.size() == 1 && sent4(h, DISCOVER).empty() && h.w[0]->dhcp4(0).state == Dhcp4::REBOOT);
+        if (req.size() != 1) return;
+        // To everyone, from no address, naming the address and no server (RFC 2131, 4.3.2).
+        CHECK(same_mac(req[0].dmac, BROADCAST) && req[0].sip == 0 && req[0].dip == 0xffffffff && req[0].ciaddr == 0 &&
+              opt_is(req[0].opt, 50, ip_bytes(LEASED)) && !opt_of(req[0].opt, 54) && opt_of(req[0].opt, 61) &&
+              opt_of(req[0].opt, 55) && req[0].opt.size() == 4);
+        CHECK(has_event(h.events(), "uplink wan: asking for 100.64.3.7 again by DHCP, the address of the last run"));
+        // The address is not the router's before the server says so.
+        CHECK(!c.wan[0].ip && !c.wan[0].nat_ip);
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && h.total().no_addr == 1);
+        h.clear();
+        // Asked again after 2 seconds, in the same exchange.
+        run_for(h, 1800);
+        CHECK(h.out.empty());
+        run_for(h, 300);
+        auto again = sent4(h, REQUEST);
+        CHECK(again.size() == 1 && again[0].xid == req[0].xid && opt_is(again[0].opt, 50, ip_bytes(LEASED)));
+        h.clear();
+        // Answers that settle nothing: an offer, a lease of another address.
+        nic_wan(h, 0, mk_dhcp(h, 0, OFFER, req[0].xid, LEASED, SRV, lease, true), true);
+        nic_wan(h, 0, mk_dhcp(h, 0, ACK, req[0].xid, IP4(100, 64, 3, 8), SRV, lease, true), true);
+        h.step();
+        CHECK(h.w[0]->dhcp4(0).state == Dhcp4::REBOOT && !c.wan[0].ip && h.sh.leases == l);
+        // The server still has it, and it need not be the one that gave it.
+        nic_wan(h, 0, mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, true), true);
+        h.step();
+        CHECK(c.wan[0].ip == LEASED && c.wan[0].mask == MASK22 && c.wan[0].gw == SRV && c.wan[0].nat_ip == LEASED);
+        CHECK(h.w[0]->dhcp4(0).state == Dhcp4::BOUND && !h.w[0]->dhcp4(0).saved.addr && h.w[0]->dhcp4(0).server == SRV);
+        CHECK(has_event(h.events(), "uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 3600 s"));
+        // What the file is to have now: the lease as renewed.
+        CHECK(h.sh.lease_gen.load() == 1 && h.sh.leases.v4[0] == (Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 3600000}));
+        h.clear();
+        h.in(1, gw_arp(h, 0));
+        CHECK(nat_round(h, LEASED, 20, 7000) == 20);
+        // From here on a lease like any other: renewed with its server at T1.
+        jump(h, 1800000);
+        req = sent4(h, REQUEST);
+        CHECK(req.size() == 1 && req[0].dip == SRV && req[0].ciaddr == LEASED && h.w[0]->dhcp4(0).state == Dhcp4::RENEWING);
+        if (req.size() != 1) return;
+        h.clear();
+        nic_wan(h, 0, mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, false));
+        h.step();
+        CHECK(h.sh.lease_gen.load() == 2 && h.sh.leases.v4[0].end == h.now + 3600000 && h.events().empty());
+    }
+    {   // Refused, by whichever server: forgotten, and an address asked for from the start, at once.
+        Harness h(2, false, 1024, 65535, true, dhcp_wan);
+        const Config& c = h.sh.cfg;
+        Leases l;
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 2000000};
+        h.w[0]->restore(l, h.now);
+        jump(h, 100);
+        auto req = sent4(h, REQUEST);
+        CHECK(req.size() == 1);
+        if (req.size() != 1) return;
+        h.clear();
+        h.events();
+        nic_wan(h, 0, mk_dhcp(h, 0, NAK, req[0].xid, 0, SRV2, {}, true), true);
+        h.step();
+        CHECK(has_event(h.events(), "uplink wan: the DHCP server 100.64.0.2 refused 100.64.3.7"));
+        CHECK(!c.wan[0].ip && !h.w[0]->dhcp4(0).saved.addr && h.sh.lease_gen.load() == 1 && !h.sh.leases.v4[0].addr);
+        jump(h, 100);
+        auto disc = sent4(h, DISCOVER);
+        CHECK(disc.size() == 1 && !opt_of(disc[0].opt, 50) && h.w[0]->dhcp4(0).state == Dhcp4::SELECTING);
+        CHECK(has_event(h.events(), "uplink wan: asking for an address by DHCP"));
+        CHECK(lease4(h, 0, IP4(100, 64, 3, 99), MASK22, SRV));
+    }
+    {   // Nobody answers: four REQUESTs in 13 seconds, then the lease is used for what is left of it.
+        Harness h(4, false, 1024, 65535, true, dhcp_wan);
+        const Config& c = h.sh.cfg;
+        Leases l;
+        const uint64_t end = h.now + 100000;
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, 3600, end};
+        h.w[0]->restore(l, h.now);
+        std::vector<uint64_t> at;
+        const uint64_t t0 = h.now;
+        for (unsigned i = 0; i < 129; i++) {
+            jump(h, 100);
+            if (!sent4(h, REQUEST).empty()) at.push_back(h.now - t0);
+            CHECK(sent4(h, DISCOVER).empty());
+            h.clear();
+        }
+        CHECK(at == (std::vector<uint64_t>{100, 2100, 5100, 9100}) && !c.wan[0].ip && h.w[0]->dhcp4(0).state == Dhcp4::REBOOT);
+        h.events();
+        run_for(h, 300);
+        CHECK(c.wan[0].ip == LEASED && c.wan[0].mask == MASK22 && c.wan[0].gw == SRV && c.wan[0].nat_ip == LEASED && h.sh.addr_gen[0] == 1);
+        CHECK(has_event(h.events(), "uplink wan: no DHCP server answers for 100.64.3.7/22, gateway 100.64.0.1, the lease of the "
+                                    "last run: used for what is left of it, 86 s"));
+        CHECK(std::string(h.sh.status4[0]) == "wan 100.64.3.7/22 gateway 100.64.0.1 (DHCP, lease 3600 s)");
+        // An address is asked for from the start meanwhile, naming that one; the gateway is asked for.
+        auto disc = sent4(h, DISCOVER);
+        CHECK(disc.size() == 1 && opt_is(disc[0].opt, 50, ip_bytes(LEASED)) && h.w[0]->dhcp4(0).state == Dhcp4::SELECTING &&
+              !h.w[0]->dhcp4(0).saved.addr);
+        bool arp = false;
+        for (Out& o : h.out) arp = arp || (etype(o.m) == RTE_ETHER_TYPE_ARP && ld32(&arph(o.m)->arp_data.arp_tip) == SRV);
+        CHECK(arp);
+        // The file keeps the lease as it was, with the end it had.
+        CHECK(h.sh.leases.v4[0] == l.v4[0]);
+        h.clear();
+        h.in(1, gw_arp(h, 0));
+        CHECK(nat_round(h, LEASED, 40, 7000) == 40 && h.total().rss_mismatch == 0);
+        // It ends when it would have ended.
+        h.events();
+        jump(h, end - h.now - 100);
+        CHECK(c.wan[0].ip == LEASED);
+        h.clear();
+        jump(h, 200);
+        CHECK(!c.wan[0].ip && has_event(h.events(), "uplink wan: the DHCP lease of 100.64.3.7 ran out and was not renewed") &&
+              !h.sh.leases.v4[0].addr);
+        // And a server that answers at last gives a lease as to any client.
+        CHECK(lease4(h, 0, LEASED, MASK22, SRV) && h.w[0]->dhcp4(0).state == Dhcp4::BOUND);
+    }
+    {   // A link that is seen up after the start: asked again at once, and the 13 seconds count from there.
+        Harness h(2, false, 1024, 65535, true, dhcp_wan);
+        const Config& c = h.sh.cfg;
+        Leases l;
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 2000000};
+        h.w[0]->restore(l, h.now);
+        run_for(h, 12000);
+        CHECK(sent4(h, REQUEST).size() == 4 && !c.wan[0].ip);
+        h.clear();
+        h.sh.link_state[1].store(1);
+        jump(h, 100);
+        auto req = sent4(h, REQUEST);
+        CHECK(req.size() == 1 && req[0].secs == 0 && h.w[0]->dhcp4(0).state == Dhcp4::REBOOT);
+        run_for(h, 12000);
+        CHECK(!c.wan[0].ip && sent4(h, DISCOVER).empty());
+        run_for(h, 1500);
+        CHECK(c.wan[0].ip == LEASED && sent4(h, DISCOVER).size() == 1);
+    }
+    {   // Leases that cannot be used: one that has run out, one that this configuration cannot take.
+        Harness h(2, false, 1024, 65535, true, dhcp_wan);
+        const Config& c = h.sh.cfg;
+        Leases l;
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now};
+        h.w[0]->restore(l, h.now);
+        CHECK(!h.w[0]->dhcp4(0).saved.addr && !h.sh.leases.v4[0].addr);
+        jump(h, 100);
+        CHECK(sent4(h, DISCOVER).size() == 1 && sent4(h, REQUEST).empty() && !c.wan[0].ip);
+
+        Harness g(2, false, 1024, 65535, true, dhcp_wan);
+        l.v4[0] = Lease4{IP4(192, 168, 10, 77), IP4(255, 255, 255, 0), IP4(192, 168, 10, 254), SRV, 3600, g.now + 2000000};
+        g.w[0]->restore(l, g.now);
+        run_for(g, 13500);
+        CHECK(sent4(g, REQUEST).size() == 4 && !g.sh.cfg.wan[0].ip && !g.sh.leases.v4[0].addr);
+        auto disc = sent4(g, DISCOVER);
+        CHECK(disc.size() == 1 && !opt_of(disc[0].opt, 50));
+        // One that ends while it is still being asked for (after the REQUESTs at 0 and 2 s).
+        Harness k(2, false, 1024, 65535, true, dhcp_wan);
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, 3600, k.now + 5000};
+        k.w[0]->restore(l, k.now);
+        run_for(k, 6000);
+        CHECK(sent4(k, REQUEST).size() == 2 && sent4(k, DISCOVER).size() == 1 && !k.sh.cfg.wan[0].ip && !k.sh.leases.v4[0].addr);
+        auto first = sent4(k, DISCOVER);
+        CHECK(first.size() == 1 && !opt_of(first[0].opt, 50));
+    }
+
+    // ---- the delegated prefix ----
+    const Bytes duid{0, 2, 0, 0, 0x0d, 0xe9, 'b', 'o', 'x'};
+    const In6 N0 = IP6("2a01:cb00:1234:5600::"), N1 = IP6("2a01:cb00:1234:56a1::"), M0 = IP6("2a01:cb00:9999:aa00::");
+    const Bytes offer = ia_pd(300, 480, ia_prefix(P56, 56, 600, 1200));
+    auto saved6 = [](Harness& h, uint64_t pref_ms, uint64_t valid_ms) {
+        Leases l;
+        l.v6.prefix = P56;
+        l.v6.plen = 56;
+        l.v6.server_len = static_cast<uint16_t>(SRV_DUID.size());
+        std::memcpy(l.v6.server_id, SRV_DUID.data(), SRV_DUID.size());
+        l.v6.pref_end = h.now + pref_ms;
+        l.v6.valid_end = h.now + valid_ms;
+        return l;
+    };
+    {   // Asked for again with a REBIND, and confirmed.
+        Harness h(2, false, 1024, 65535, true, pd_static);
+        const Config& c = h.sh.cfg;
+        const Leases l = saved6(h, 200000, 500000);
+        h.w[0]->restore(l, h.now);
+        CHECK(h.sh.leases == l && h.w[0]->dhcp6().saved == l.v6);
+        jump(h, 100);
+        auto rb = sent6(h, REBIND);
+        CHECK(rb.size() == 1 && sent6(h, SOLICIT).empty() && h.w[0]->dhcp6().state == Dhcp6::REBOOT && sent_ra(h).empty());
+        if (rb.size() != 1) return;
+        CHECK(rb[0].dip == ALL_DHCP && rb[0].hlim == 1 && opt_is(rb[0].opt, 1, duid) && !opt_of(rb[0].opt, 2) &&
+              opt_is(rb[0].opt, 6, {0, 23}) && rb[0].ia && rb[0].iaid == 1 && rb[0].pfx && rb[0].plen == 56 && rb[0].prefix == P56);
+        CHECK(has_event(h.events(), "uplink wan: asking for 2a01:cb00:1234:5600::/56 again by DHCPv6, the prefix of the last run"));
+        CHECK(!c.lan[0].plen6 && !c.lan[1].plen6);  // not the LAN's before a server says so
+        h.clear();
+        h.in(0, mk_dhcp6(h, REPLY, rb[0].xid, duid, offer));
+        h.step();
+        CHECK(h.w[0]->dhcp6().state == Dhcp6::BOUND && !h.w[0]->dhcp6().saved.plen && c.lan[0].ip6 == IP6("2a01:cb00:1234:5600::1") &&
+              c.lan[0].plen6 == 64 && c.lan[1].ip6 == IP6("2a01:cb00:1234:56a1::1") && !c.lan[0].old6_until_ms);
+        auto ev = h.events();
+        CHECK(has_event(ev, "uplink wan: IPv6 prefix 2a01:cb00:1234:5600::/56 delegated by DHCPv6, valid 1200 s, preferred 600 s") &&
+              !has_event(ev, "is gone"));
+        auto ra = sent_ra(h);
+        CHECK(ra.size() == 2 && ra[0].prefixes.size() == 1 && pfx_is(ra[0].prefixes[0], N0, 1200, 600));
+        CHECK(h.sh.leases.v6.plen == 56 && h.sh.leases.v6.prefix == P56 && h.sh.leases.v6.valid_end == h.now + 1200000 &&
+              h.sh.leases.v6.pref_end == h.now + 600000 && h.sh.leases.v6.server_len == SRV_DUID.size());
+    }
+    {   // The provider gives another prefix: the hosts are told that the one they had is gone.
+        Harness h(2, false, 1024, 65535, true, pd_static);
+        const Config& c = h.sh.cfg;
+        h.w[0]->restore(saved6(h, 200000, 500000), h.now);
+        jump(h, 100);
+        auto rb = sent6(h, REBIND);
+        CHECK(rb.size() == 1);
+        if (rb.size() != 1) return;
+        h.clear();
+        h.events();
+        h.in(0, mk_dhcp6(h, REPLY, rb[0].xid, duid, ia_pd(300, 480, cat(ia_prefix(P56, 56, 0, 0), ia_prefix(Q56, 56, 600, 1200)))));
+        h.step();
+        CHECK(h.w[0]->dhcp6().state == Dhcp6::BOUND && h.w[0]->dhcp6().prefix == Q56 && c.lan[0].ip6 == IP6("2a01:cb00:9999:aa00::1") &&
+              c.lan[0].old6 == IP6("2a01:cb00:1234:5600::1") && c.lan[0].old_plen6 == 64 && c.lan[0].old6_until_ms == h.now + 7200000 &&
+              c.lan[1].old6 == IP6("2a01:cb00:1234:56a1::1"));
+        auto ev = h.events();
+        CHECK(has_event(ev, "uplink wan: the prefix 2a01:cb00:1234:5600::/56 of the last run is gone, the LAN hosts are told not to use it any more") &&
+              has_event(ev, "uplink wan: IPv6 prefix 2a01:cb00:9999:aa00::/56 delegated by DHCPv6"));
+        auto ra = sent_ra(h);
+        CHECK(ra.size() == 2);
+        if (ra.size() == 2)
+            CHECK(ra[0].tci == -1 && ra[0].life == 1800 && ra[0].prefixes.size() == 2 && pfx_is(ra[0].prefixes[0], M0, 1200, 600) &&
+                  pfx_is(ra[0].prefixes[1], N0, 7200, 0) && ra[1].prefixes.size() == 2 && pfx_is(ra[1].prefixes[1], N1, 7200, 0));
+        CHECK(h.sh.leases.v6.prefix == Q56);
+    }
+    {   // The server knows of no such delegation: the same, and a prefix is asked for from the start, at once.
+        Harness h(2, false, 1024, 65535, true, pd_static);
+        const Config& c = h.sh.cfg;
+        h.w[0]->restore(saved6(h, 200000, 500000), h.now);
+        jump(h, 100);
+        auto rb = sent6(h, REBIND);
+        CHECK(rb.size() == 1);
+        if (rb.size() != 1) return;
+        h.clear();
+        h.events();
+        h.in(0, mk_dhcp6(h, REPLY, rb[0].xid, duid, ia_pd(0, 0, status6(3))));
+        h.step();
+        auto ev = h.events();
+        CHECK(has_event(ev, "uplink wan: the DHCPv6 server gave no usable prefix (status 3)") &&
+              has_event(ev, "of the last run is gone, the LAN hosts are told"));
+        CHECK(!c.lan[0].plen6 && c.lan[0].old6 == IP6("2a01:cb00:1234:5600::1") && c.lan[0].old6_until_ms && !h.sh.leases.v6.plen &&
+              !h.w[0]->dhcp6().saved.plen);
+        // A network left with a prefix that is gone: the router says it is no way out.
+        auto ra = sent_ra(h);
+        CHECK(ra.size() == 2 && ra[0].life == 0 && ra[0].prefixes.size() == 1 && pfx_is(ra[0].prefixes[0], N0, 7200, 0));
+        h.clear();
+        jump(h, 100);
+        auto sol = sent6(h, SOLICIT);
+        CHECK(sol.size() == 1 && !sol[0].pfx && h.w[0]->dhcp6().state == Dhcp6::SOLICIT);  // --wan-pd-hint 0: no prefix named
+        if (sol.size() != 1) return;
+        h.clear();
+        // The server gives the same prefix after all: nothing is gone.
+        h.in(0, mk_dhcp6(h, ADVERTISE, sol[0].xid, duid, offer));
+        h.step();
+        auto rq = sent6(h, REQUEST6);
+        CHECK(rq.size() == 1);
+        if (rq.size() != 1) return;
+        h.clear();
+        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, offer));
+        h.step();
+        CHECK(c.lan[0].ip6 == IP6("2a01:cb00:1234:5600::1") && !c.lan[0].old6_until_ms && !c.lan[1].old6_until_ms);
+        ra = sent_ra(h);
+        CHECK(ra.size() == 2 && ra[0].life == 1800 && ra[0].prefixes.size() == 1 && pfx_is(ra[0].prefixes[0], N0, 1200, 600));
+    }
+    {   // Nobody answers for 10 seconds: the prefix is used with the lifetimes it had left.
+        Harness h(2, false, 1024, 65535, true, pd_static);
+        const Config& c = h.sh.cfg;
+        const Leases l = saved6(h, 200000, 500000);
+        h.w[0]->restore(l, h.now);
+        std::vector<uint64_t> at;
+        const uint64_t t0 = h.now;
+        for (unsigned i = 0; i < 99; i++) {
+            jump(h, 100);
+            if (!sent6(h, REBIND).empty()) at.push_back(h.now - t0);
+            CHECK(sent6(h, SOLICIT).empty() && sent_ra(h).empty());
+            h.clear();
+        }
+        // As a CONFIRM is sent again: after 1 s, then twice the wait before, 4 s at most, each a tenth more or less.
+        CHECK(at.size() >= 4 && at.size() <= 5 && at[0] == 100 && !c.lan[0].plen6 && h.w[0]->dhcp6().state == Dhcp6::REBOOT);
+        if (at.size() >= 4)
+            CHECK(at[1] >= 1000 && at[1] <= 1300 && at[2] - at[1] >= 1600 && at[2] - at[1] <= 2500 && at[3] - at[2] >= 2900 &&
+                  at[3] - at[2] <= 4500);
+        h.events();
+        run_for(h, 300);
+        CHECK(c.lan[0].ip6 == IP6("2a01:cb00:1234:5600::1") && c.lan[0].plen6 == 64 && c.lan[1].ip6 == IP6("2a01:cb00:1234:56a1::1") &&
+              h.w[0]->dhcp6().plen == 56 && !h.w[0]->dhcp6().saved.plen);
+        CHECK(has_event(h.events(), "uplink wan: no DHCPv6 server answers for 2a01:cb00:1234:5600::/56, the prefix of the last run: "
+                                    "used for what is left of it, valid 489 s, preferred 189 s"));
+        auto ra = sent_ra(h);
+        CHECK(ra.size() >= 2 && ra[0].life == 1800 && ra[0].prefixes.size() == 1 && pfx_is(ra[0].prefixes[0], N0, 490, 190));
+        // A prefix is asked for from the start meanwhile, naming that one.
+        auto sol = sent6(h, SOLICIT);
+        CHECK(sol.size() == 1 && sol[0].pfx && sol[0].plen == 56 && sol[0].prefix == P56 && h.w[0]->dhcp6().state == Dhcp6::SOLICIT);
+        CHECK(h.sh.leases.v6 == l.v6);
+        h.clear();
+        // Traffic of the LAN goes out and comes back.
+        const In6 H = IP6("2a01:cb00:1234:5600::25");
+        h.sh.neigh6.learn(LAN, H, MAC(0x25), h.now, true);
+        h.in(0, mk_udp6(h, LAN, 0x25, H, 5000, R6a, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && src6(h.out[0].m) == H);
+        h.clear();
+        // It ends when it would have ended, and the hosts are told.
+        h.events();
+        jump(h, t0 + 500000 - h.now - 100);
+        CHECK(c.lan[0].plen6 == 64);
+        jump(h, 200);
+        CHECK(!c.lan[0].plen6 && c.lan[0].old6 == IP6("2a01:cb00:1234:5600::1") && !h.sh.leases.v6.plen &&
+              has_event(h.events(), "uplink wan: the delegated prefix 2a01:cb00:1234:5600::/56 ran out and was not renewed"));
+    }
+    {   // Address and prefix together: the prefix waits for the address, as at any start.
+        Harness h(2, false, 1024, 65535, true, pd_conf);
+        const Config& c = h.sh.cfg;
+        const Bytes d2 = cat({0, 3, 0, 1}, mac_bytes(h.sh.mac[1]));
+        Leases l = saved6(h, 200000, 500000);
+        l.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 2000000};
+        h.w[0]->restore(l, h.now);
+        jump(h, 100);
+        auto req = sent4(h, REQUEST);
+        CHECK(req.size() == 1 && sent6(h, REBIND).empty() && h.w[0]->dhcp6().state == Dhcp6::WAIT4);
+        if (req.size() != 1) return;
+        h.clear();
+        nic_wan(h, 0, mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, true), true);
+        h.step();
+        h.in(1, gw_arp(h, 0));
+        h.clear();
+        run_for(h, 200);
+        auto rb = sent6(h, REBIND);
+        CHECK(c.wan[0].ip == LEASED && rb.size() == 1 && rb[0].pfx && rb[0].prefix == P56 && sent6(h, SOLICIT).empty());
+        if (rb.size() != 1) return;
+        h.clear();
+        h.in(0, mk_dhcp6(h, REPLY, rb[0].xid, d2, offer));
+        h.step();
+        CHECK(c.lan[0].ip6 == IP6("2a01:cb00:1234:5600::1") && h.w[0]->dhcp6().state == Dhcp6::BOUND &&
+              h.sh.leases.v4[0].addr == LEASED && h.sh.leases.v6.plen == 56);
+    }
+}
+
+// What the provider gave is given back at stop, where that is asked for.
+static void test_release() {
+    enum : uint8_t { RELEASE4 = 7, RELEASE6 = 8 };
+    {
+        Harness h(2, false, 1024, 65535, true, pd_release);
+        const Config& c = h.sh.cfg;
+        const rte_ether_addr box{{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}};
+        const int OWN = 6 << 13 | 832;
+        const Bytes duid = cat({0, 3, 0, 1}, mac_bytes(box));
+        const Bytes auth{1, 2, 'f', 't', 'i', '/', 'a', 'b', 'c'};
+        CHECK(c.wan[0].dhcp_release && c.lease_file == "/nowhere/leases");
+        // Nothing to give back yet.
+        h.w[0]->release(h.now);
+        h.pump();
+        CHECK(h.out.empty() && h.events().empty());
+        jump(h, 100);
+        auto disc = sent4(h, DISCOVER);
+        CHECK(disc.size() == 1);
+        if (disc.size() != 1) return;
+        h.clear();
+        const Opts lease = lease_opts(MASK22, SRV, 3600);
+        nic_wan(h, 0, mk_dhcp(h, 0, OFFER, disc[0].xid, LEASED, SRV, lease, true), true);
+        h.step();
+        h.clear();
+        nic_wan(h, 0, mk_dhcp(h, 0, ACK, disc[0].xid, LEASED, SRV, lease, true), true);
+        h.step();
+        h.in(1, gw_arp(h, 0));
+        h.clear();
+        run_for(h, 300);
+        auto sol = sent6(h, SOLICIT);
+        CHECK(c.wan[0].ip == LEASED && sol.size() == 1);
+        if (sol.size() != 1) return;
+        h.clear();
+        const Bytes offer = ia_pd(300, 480, ia_prefix(P56, 56, 600, 1200));
+        h.in(0, mk_dhcp6(h, ADVERTISE, sol[0].xid, duid, offer));
+        h.step();
+        auto rq = sent6(h, REQUEST6);
+        CHECK(rq.size() == 1);
+        if (rq.size() != 1) return;
+        h.clear();
+        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, offer));
+        h.step();
+        CHECK(c.lan[0].ip6 == IP6("2a01:cb00:1234:5600::1") && h.sh.leases.v4[0].addr == LEASED && h.sh.leases.v6.plen == 56);
+        h.advance(60000);
+        h.clear();
+        h.events();
+        const uint32_t gen = h.sh.lease_gen.load();
+        const uint64_t tx = h.total().dhcp_tx;
+
+        h.w[0]->release(h.now);
+        h.pump();
+        // The address: to the server itself, from the address, with nothing but who gives it back,
+        // to whom, and the proof of who it is (options 61, 54 and 90).
+        auto r4 = sent4(h, RELEASE4);
+        CHECK(r4.size() == 1 && h.total().dhcp_tx == tx + 2);
+        if (r4.size() == 1)
+            CHECK(r4[0].tci == OWN && same_mac(r4[0].dmac, Harness::gw_mac(0)) && same_mac(r4[0].smac, box) && r4[0].sip == LEASED &&
+                  r4[0].dip == SRV && r4[0].ciaddr == LEASED && r4[0].secs == 0 && r4[0].xid != disc[0].xid &&
+                  opt_is(r4[0].opt, 54, ip_bytes(SRV)) && opt_is(r4[0].opt, 61, cat({1}, mac_bytes(box))) && opt_is(r4[0].opt, 90, auth) &&
+                  r4[0].opt.size() == 4);
+        // The prefix: to the servers of the link, naming the one that delegated and the prefix; no option request.
+        auto r6 = sent6(h, RELEASE6);
+        CHECK(r6.size() == 1);
+        if (r6.size() == 1)
+            CHECK(r6[0].tci == OWN && r6[0].dip == ALL_DHCP && r6[0].hlim == 1 && opt_is(r6[0].opt, 1, duid) && opt_is(r6[0].opt, 2, SRV_DUID) &&
+                  r6[0].ia && r6[0].iaid == 1 && r6[0].pfx && r6[0].plen == 56 && r6[0].prefix == P56 && r6[0].pref == 0 &&
+                  r6[0].valid == 0 && !opt_of(r6[0].opt, 6) && opt_is(r6[0].opt, 11, auth) && opt_of(r6[0].opt, 16) &&
+                  opt_of(r6[0].opt, 8) && r6[0].opt.size() == 6 && r6[0].xid != rq[0].xid);
+        auto ev = h.events();
+        CHECK(has_event(ev, "uplink wan: 100.64.3.7 given back to the DHCP server 100.64.0.1") &&
+              has_event(ev, "uplink wan: the prefix 2a01:cb00:1234:5600::/56 given back to its DHCPv6 server"));
+        // Neither is the router's any more, nor in the file.
+        CHECK(!c.wan[0].ip && !c.wan[0].nat_ip && !c.lan[0].plen6 && c.lan[0].old6 == IP6("2a01:cb00:1234:5600::1") &&
+              c.lan[0].old6_until_ms > h.now);
+        CHECK(h.sh.lease_gen.load() > gen && !h.sh.leases.v4[0].addr && !h.sh.leases.v6.plen);
+        h.clear();
+        // What the LAN hosts are told on the way out: the prefix is not to be used any more.
+        h.step();
+        auto ra = sent_ra(h);
+        CHECK(ra.size() == 1 && ra[0].life == 0 && ra[0].prefixes.size() == 1 &&
+              pfx_is(ra[0].prefixes[0], IP6("2a01:cb00:1234:5600::"), 7200, 0));
+        h.clear();
+        // Nothing is asked for again by a router that is stopping, and nothing is given back twice.
+        run_for(h, 20000);
+        CHECK(sent4(h, DISCOVER).empty() && sent4(h, REQUEST).empty() && sent6(h, SOLICIT).empty());
+        h.w[0]->release(h.now);
+        h.pump();
+        CHECK(sent4(h, RELEASE4).empty() && sent6(h, RELEASE6).empty());
+    }
+    {   // Not asked for: the lease stays the router's, for its next start.
+        Harness h(2, false, 1024, 65535, true, dhcp_wan);
+        CHECK(!h.sh.cfg.wan[0].dhcp_release && lease4(h, 0, LEASED, MASK22, SRV));
+        h.events();
+        h.w[0]->release(h.now);
+        h.pump();
+        CHECK(h.out.empty() && h.events().empty() && h.sh.cfg.wan[0].ip == LEASED && h.sh.leases.v4[0].addr == LEASED);
+    }
+    {   // The way to the server is not known (its gateway never answered): said, and the address is given up all the same.
+        Harness h(2, false, 1024, 65535, true, pd_release);
+        const Config& c = h.sh.cfg;
+        jump(h, 100);
+        auto disc = sent4(h, DISCOVER);
+        CHECK(disc.size() == 1);
+        if (disc.size() != 1) return;
+        const Opts lease = lease_opts(MASK22, SRV, 3600);
+        nic_wan(h, 0, mk_dhcp(h, 0, OFFER, disc[0].xid, LEASED, SRV, lease, true), true);
+        h.step();
+        nic_wan(h, 0, mk_dhcp(h, 0, ACK, disc[0].xid, LEASED, SRV, lease, true), true);
+        h.step();
+        CHECK(c.wan[0].ip == LEASED);
+        h.clear();
+        h.events();
+        h.w[0]->release(h.now);
+        h.pump();
+        CHECK(sent4(h, RELEASE4).empty() && !c.wan[0].ip && !h.sh.leases.v4[0].addr &&
+              has_event(h.events(), "uplink wan: 100.64.3.7 could not be given back, the way to the DHCP server 100.64.0.1 is not known"));
+    }
+}
+
+// The lease file: its text, what is taken from it and what is not.
+static void test_lease_file() {
+    Config c;
+    pd_release(c);
+    rte_ether_addr mac[MAX_PORTS] = {};
+    mac[c.wan[0].port] = rte_ether_addr{{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}};
+    const uint64_t now = 5000000;
+    const int64_t wall = 1765620000;
+    Leases l;
+    l.v4[0] = Lease4{LEASED, MASK22, SRV, IP4(100, 64, 0, 2), 3600, now + 1800000};
+    l.v6.prefix = P56;
+    l.v6.plen = 56;
+    l.v6.server_len = static_cast<uint16_t>(SRV_DUID.size());
+    std::memcpy(l.v6.server_id, SRV_DUID.data(), SRV_DUID.size());
+    l.v6.pref_end = now + 600000;
+    l.v6.valid_end = now + 1200000;
+    const std::string text = leases_text(c, mac, l, now, wall);
+    auto has = [](const std::string& t, const char* line) { return t.find(std::string("\n") + line + "\n") != std::string::npos; };
+    CHECK(text[0] == '#' && has(text, "written 1765620000"));
+    CHECK(has(text, "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.2 lease 3600 until 1765621800"));
+    CHECK(has(text, "dhcp6 wan duid 00030001021122334455 prefix 2a01:cb00:1234:5600::/56 server 0003000102000000aa99 "
+                    "preferred-until 1765620600 valid-until 1765621200"));
+    std::vector<std::string> notes;
+    auto none = [](const Leases& x) { return x == Leases{}; };
+    {   // Read at the same moment, on a clock that started anew: the same leases.
+        Leases r = leases_parse(text, c, mac, 777, wall, notes);
+        Leases want = l;
+        want.v4[0].end = 777 + 1800000;
+        want.v6.pref_end = 777 + 600000;
+        want.v6.valid_end = 777 + 1200000;
+        CHECK(r == want && notes.empty());
+        // A hundred seconds later there is that much less left.
+        r = leases_parse(text, c, mac, 777, wall + 100, notes);
+        CHECK(r.v4[0].end == 777 + 1700000 && r.v6.pref_end == 777 + 500000 && r.v6.valid_end == 777 + 1100000 && notes.empty());
+        // The preferred lifetime is over, the valid one is not.
+        r = leases_parse(text, c, mac, 777, wall + 700, notes);
+        CHECK(r.v4[0].addr == LEASED && r.v6.plen == 56 && r.v6.pref_end == 777 && r.v6.valid_end == 777 + 500000 && notes.empty());
+        // What has run out is not taken, and said.
+        r = leases_parse(text, c, mac, 777, wall + 1200, notes);
+        CHECK(r.v4[0].end == 777 + 600000 && !r.v6.plen && notes.size() == 1 &&
+              notes[0] == "the prefix of uplink wan: it ran out 0 s ago, not used");
+        notes.clear();
+        r = leases_parse(text, c, mac, 777, wall + 1801, notes);
+        CHECK(none(r) && notes.size() == 2 && notes[0] == "the lease of uplink wan: it ran out 1 s ago, not used");
+        notes.clear();
+    }
+    {   // A clock that is before the moment the file was written says nothing of how old the leases are.
+        const Leases r = leases_parse(text, c, mac, 777, wall - 1, notes);
+        CHECK(none(r) && notes.size() == 1 && notes[0].find("after what the clock of this machine says now") != std::string::npos);
+        notes.clear();
+    }
+    {   // Leases without an end.
+        Leases e;
+        e.v4[0] = Lease4{LEASED, MASK22, SRV, SRV, UINT32_MAX, UINT64_MAX};
+        e.v6 = l.v6;
+        e.v6.server_len = 0;
+        std::memset(e.v6.server_id, 0, sizeof e.v6.server_id);
+        e.v6.pref_end = e.v6.valid_end = UINT64_MAX;
+        const std::string t = leases_text(c, mac, e, now, wall);
+        CHECK(has(t, "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 4294967295 until never"));
+        CHECK(t.find(" server - preferred-until never valid-until never\n") != std::string::npos);
+        CHECK(leases_parse(t, c, mac, 777, wall + 100000000, notes) == e && notes.empty());
+    }
+    {   // A lease is the provider's answer to one client: another MAC address, another client identifier.
+        rte_ether_addr other[MAX_PORTS] = {};
+        other[c.wan[0].port] = MAC(0x77);
+        const Leases r = leases_parse(text, c, other, 777, wall, notes);
+        CHECK(none(r) && notes.size() == 2 &&
+              notes[0] == "the lease of uplink wan: it was given to the MAC address 02:11:22:33:44:55, the port has 02:00:00:00:aa:77 now, not used" &&
+              notes[1].find("the prefix of uplink wan: it was delegated to the client identifier 00030001021122334455") == 0);
+        notes.clear();
+    }
+    {   // Another configuration: an uplink of another name, one that has a fixed address, no prefix asked for.
+        Config d;
+        must(conf(d, {"--lan-ip", "192.168.10.1/24", "--uplink", "fibre port=1 ip=dhcp mac=02:11:22:33:44:55"}), "lease file, fibre");
+        CHECK(none(leases_parse(text, d, mac, 777, wall, notes)) && notes.size() == 2 &&
+              notes[0] == "the lease of uplink wan: this configuration has no such uplink that asks for one, not used");
+        notes.clear();
+        Config e;
+        must(conf(e, {"--lan-ip", "192.168.10.1/24", "--wan-ip", "dhcp", "--wan-mac", "02:11:22:33:44:55"}), "lease file, no prefix");
+        const Leases r = leases_parse(text, e, mac, 777, wall, notes);
+        CHECK(r.v4[0].addr == LEASED && !r.v6.plen && notes.size() == 1);
+        notes.clear();
+    }
+    {   // Text that is not what the router wrote.
+        CHECK(none(leases_parse("", c, mac, 777, wall, notes)) && notes.empty());
+        CHECK(none(leases_parse("# nothing\n\nwritten 1765620000\n", c, mac, 777, wall, notes)) && notes.empty());
+        const char* const head = "written 1765620000\n";
+        const std::vector<std::string> bad = {
+            "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1765621800\n",  // no "written"
+            std::string(head) + "hello there\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1765621800\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/33 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1765621800\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway nowhere server 100.64.0.1 lease 3600 until 1765621800\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until soon\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 0 until 1765621800\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until\n",
+            std::string(head) + "dhcp wan mac 02:11:22:33:44:55 address 0.0.0.0/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1765621800\n",
+            std::string(head) + "dhcp6 wan duid 00030001021122334455 prefix 2a01:cb00:1234:5600::/72 server - preferred-until 1765620600 valid-until 1765621200\n",
+            std::string(head) + "dhcp6 wan duid 00030001021122334455 prefix fe80::/56 server - preferred-until 1765620600 valid-until 1765621200\n",
+            std::string(head) + "dhcp6 wan duid 00030001021122334455 prefix 2a01:cb00:1234:5600::/56 server xyz preferred-until 1765620600 valid-until 1765621200\n",
+            std::string(head) + "dhcp6 wan duid 00030001021122334455 prefix 2a01:cb00:1234:5600::/56 server - valid-until 1765621200\n",
+            std::string(head) + "dhcp6\n",
+        };
+        for (const std::string& t : bad) {
+            notes.clear();
+            const Leases r = leases_parse(t, c, mac, 777, wall, notes);
+            CHECK(none(r) && notes.size() == 1);
+            if (!none(r) || notes.size() != 1) std::printf("%s", t.c_str());
+        }
+        notes.clear();
+        // A bad line takes nothing from a good one; a comment at the end of a line is no part of it.
+        const Leases r = leases_parse(std::string(head) + "hello there\n" +
+            "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1765621800  # ok\n",
+            c, mac, 777, wall, notes);
+        CHECK(r.v4[0].addr == LEASED && r.v4[0].mask == MASK22 && notes.size() == 1);
+        notes.clear();
+        // An end further away than the lease is long: the lease, no more.
+        const Leases far = leases_parse(std::string(head) +
+            "dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1795621800\n",
+            c, mac, 777, wall, notes);
+        CHECK(far.v4[0].end == 777 + 3600000 && notes.empty());
+    }
+    {   // On the disk: written in one step, read back, and what happens when it cannot be.
+        char dir[] = "/tmp/nr-lease-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        const std::string path = std::string(dir) + "/leases";
+        std::string got, err;
+        bool missing = false;
+        CHECK(!leases_read(path, got, missing) && missing);
+        CHECK(leases_write(path, text, err) && err.empty());
+        CHECK(leases_read(path, got, missing) && !missing && got == text);
+        CHECK(leases_write(path, "written 1\n", err) && leases_read(path, got, missing) && got == "written 1\n");
+        CHECK(access((path + ".tmp").c_str(), F_OK) != 0);  // nothing left beside it
+        CHECK(!leases_write(std::string(dir) + "/none/leases", text, err) && err.find("No such file") != std::string::npos);
+        CHECK(!leases_read(dir, got, missing) && !missing);  // a directory
+        unlink(path.c_str());
+        rmdir(dir);
+    }
+}
+
 static void test_dhcp_config() {
     auto parse = [](std::vector<const char*> a, Config& c) {
         a.insert(a.begin(), "t");
@@ -6859,6 +7505,19 @@ static void test_dhcp_config() {
         Config f;
         CHECK(parse(with({"--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--wan-mac", "02:00:00:00:00:07"}), f));
         CHECK(!f.dyn && f.wan[0].mac_set && f.wan[0].dhcp_prio == -1);
+        // From one run to the next: the lease file, and the leases given back at stop on the uplinks that say so.
+        CHECK(!c.wan[0].dhcp_release && c.lease_file.empty());
+        Config g;
+        CHECK(parse(with({"--wan-ip", "dhcp", "--wan-dhcp-release", "on", "--lease-file", "/var/lib/natrouter/leases"}), g));
+        CHECK(g.wan[0].dhcp_release && g.lease_file == "/var/lib/natrouter/leases");
+        Config k;
+        CHECK(parse(with({"--lan-ip6", "pd", "--uplink", "fibre port=1 ip=dhcp dhcp6=on dhcp-release=on",
+                          "--uplink", "cable port=2 ip=dhcp dhcp-release=off", "--lease-file", "leases"}), k));
+        CHECK(k.wan[0].dhcp_release && !k.wan[1].dhcp_release && k.lease_file == "leases");
+        Config m;  // a prefix by DHCPv6 beside a fixed address is a lease too
+        CHECK(parse(with({"--lan-ip6", "pd", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--wan-dhcp6", "on",
+                          "--wan-dhcp-release", "on", "--lease-file", "leases"}), m));
+        CHECK(m.wan[0].dhcp_release && !m.wan[0].dhcp);
     }
     {   // In a file the same settings are lines.
         char path[] = "/tmp/nr-conf-XXXXXX";
@@ -6866,13 +7525,15 @@ static void test_dhcp_config() {
         const std::string text = "lan-ip 192.168.10.1/24\nlan-ip6 pd\nwan-vlan 832\nwan-mac 02:11:22:33:44:55\nwan-ip dhcp\n"
                                  "wan-dhcp-prio 6\nwan-nd-prio 6\nwan-dhcp-option 60=str:sagem\n"
                                  "wan-dhcp-option 77=hex:2b,str:FSVDSL_livebox.Internet.softathome.Livebox7\n"
-                                 "wan-dhcp6 on\nwan-dhcp6-option 16=hex:0000040E0005736167656D\nwan-pd-hint 56\n";
+                                 "wan-dhcp6 on\nwan-dhcp6-option 16=hex:0000040E0005736167656D\nwan-pd-hint 56\n"
+                                 "wan-dhcp-release on\nlease-file /var/lib/natrouter/leases   # kept across restarts\n";
         CHECK(fd >= 0 && write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()));
         if (fd >= 0) close(fd);
         Config c;
         CHECK(parse({"--config", path}, c));
         CHECK(c.wan[0].dhcp && c.wan[0].mac_set && c.wan[0].dhcp_prio == 6 && c.wan[0].dhcp_opts.size() == 2 &&
               c.wan[0].dhcp_opts[1].data.size() == 44 && c.wan[0].dhcp6 && c.wan[0].dhcp6_opts.size() == 1 && c.lan[0].pd);
+        CHECK(c.wan[0].dhcp_release && c.lease_file == "/var/lib/natrouter/leases");
         unlink(path);
     }
     // Refused, each with its reason on stderr. (Each from settings of its own: what a refused set leaves behind is not to be read.)
@@ -6914,6 +7575,13 @@ static void test_dhcp_config() {
         with({"--wan-ip", "dhcp", "--lan-ip6", "pd", "--wan-dhcp6", "maybe"}),
         with({"--uplink", "a port=1 vlan=10 ip=dhcp mac=02:00:00:00:00:01", "--uplink", "b port=1 vlan=20 ip=dhcp"}),  // one port, one MAC
         with({"--uplink", "a port=1 ip=dhcp gw=10.0.0.1"}),
+        with({"--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--wan-dhcp-release", "on"}),  // nothing to give back
+        with({"--wan-ip", "dhcp", "--wan-dhcp-release", "maybe"}),
+        with({"--uplink", "a port=1 ip=198.51.100.2/24 gw=198.51.100.1 dhcp-release=on"}),
+        with({"--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--lease-file", "leases"}),    // no lease to keep
+        with({"--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--lan-ip6", "fd00::1/64", "--wan-gw6", "auto",
+              "--lease-file", "leases"}),
+        with({"--wan-ip", "dhcp", "--lease-file", ""}),
     };
     for (const auto& a : bad) {
         const bool ok = fresh(a);
@@ -6938,6 +7606,298 @@ static void test_dhcp_config() {
     // Two uplinks of one port with the same MAC address are fine.
     CHECK(fresh(with({"--uplink", "a port=1 vlan=10 ip=dhcp mac=02:00:00:00:00:01",
                       "--uplink", "b port=1 vlan=20 ip=dhcp mac=02:00:00:00:00:01"})));
+}
+
+// ---- what the outside may not do --------------------------------------------
+
+// The public port of a new mapping is one of the free ports, chosen so that
+// nobody outside can tell which (rand.hpp, PortFifo::pop_random).
+static void test_port_choice() {
+    // SipHash-2-4: the value its authors give for the message 00 01 .. 07 under the key 00 01 .. 0f.
+    CHECK(Rng::sip(0x0706050403020100ull, 0x0f0e0d0c0b0a0908ull, 0x0706050403020100ull) == 0x93f5f5799a932462ull);
+    {
+        Rng a(1, 2), b(1, 2), c(1, 3);
+        unsigned same = 0, other = 0, high = 0;
+        bool in_range = true;
+        for (uint32_t i = 0; i < 1000; i++) {
+            const uint32_t n = 2 + i * 37 % 5000, x = a.below(n);
+            in_range &= x < n;
+            same += x == b.below(n);   // the same key: the same numbers
+            other += x == c.below(n);  // another key: others
+            high += x >= n / 2;
+        }
+        CHECK(in_range && same == 1000 && other < 20 && high > 400 && high < 600);
+        CHECK(a.below(1) == 0);
+    }
+    {   // Four workers: each port is one of its worker's pool, none is given twice,
+        // and they come neither in the order of the pool nor next to each other.
+        Harness h(4);
+        std::vector<int> got[4];
+        std::vector<bool> given(65536);
+        unsigned twice = 0;
+        for (uint16_t sp = 5000; sp < 5400; sp++) {
+            const unsigned q = nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, sp, R1, 4000));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            const uint16_t pp = sport(h.out[0].m);
+            CHECK(pp >= 1024 && h.sh.steer.pub[0][pp] == q);
+            twice += given[pp];
+            given[pp] = true;
+            got[q].push_back(pp);
+            h.clear();
+        }
+        CHECK(twice == 0 && h.mappings() == 400 && mismatches(h) == 0 && h.total().handoff == 0);
+        for (auto& v : got) {
+            unsigned down = 0, near = 0;
+            for (size_t i = 1; i < v.size(); i++) {
+                down += v[i] < v[i - 1];
+                near += std::abs(v[i] - v[i - 1]) < 64;
+            }
+            CHECK(v.size() > 50 && down > v.size() / 4 && down < v.size() * 3 / 4 && near < v.size() / 8);
+        }
+    }
+    {   // Two routers with the keys the kernel gave them (not the key of the
+        // harness): the same inside endpoints, other public ports.
+        Harness h(1);
+        Nat a(0, h.sh.cfg, h.sh.steer, SOCKET_ID_ANY), b(0, h.sh.cfg, h.sh.steer, SOCKET_ID_ANY);
+        unsigned same = 0;
+        for (uint16_t sp = 5000; sp < 5064; sp++)
+            same += a.map_out(P_UDP, A, rte_cpu_to_be_16(sp)) == b.map_out(P_UDP, A, rte_cpu_to_be_16(sp));
+        CHECK(same < 4 && a.mappings_in_use() == 64 && b.mappings_in_use() == 64);
+    }
+    {   // A port that was just freed is at the tail of the queue and the choice
+        // is among its older half: here it comes back last of all.
+        Harness h(1, false, 2000, 2063);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t freed = sport(h.out[0].m);
+        h.clear();
+        h.advance(31000);  // nobody answered: 30 s
+        h.expire_all();
+        CHECK(h.mappings() == 0 && h.w[0]->nat.free_ports(P_UDP) == 64);
+        std::vector<bool> given(65536);
+        unsigned again_at = 0;
+        for (uint16_t i = 0; i < 64; i++) {
+            h.in(0, mk_udp(h, LAN, 0x26, B, static_cast<uint16_t>(6000 + i), R1, 4000));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            const uint16_t pp = sport(h.out[0].m);
+            CHECK(pp >= 2000 && pp <= 2063 && !given[pp]);
+            given[pp] = true;
+            if (pp == freed) again_at = i;
+            h.clear();
+        }
+        CHECK(again_at >= 61 && h.w[0]->nat.free_ports(P_UDP) == 0 && h.total().no_port == 0);
+    }
+}
+
+// A packet from the WAN cannot have a source that is on the inside, the
+// router itself, or no host at all. Without the check, whoever sends such a
+// packet to a forward, to the DMZ host or to an open mapping makes a LAN
+// host believe that a neighbour, the router or itself is speaking.
+static void test_wan_source() {
+    Harness h(1, true);  // filtering by endpoint alone: whatever passes the door reaches A
+    h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+    h.in(0, mk_tcp(h, LAN, 0x25, A, 5000, R1, 443, TCP_SYN));
+    CHECK(h.out.size() == 2);
+    if (h.out.size() != 2) return;
+    const uint16_t pu = sport(h.out[0].m), pt = sport(h.out[1].m);
+    h.clear();
+    const rte_be32_t bad[] = {B, A, IP4(192, 168, 10, 200), LAN_IP, IP4(192, 168, 10, 255), WAN_IP, IP4(127, 0, 0, 1),
+                              IP4(0, 0, 0, 0), IP4(0, 1, 2, 3), IP4(224, 0, 0, 1), IP4(239, 255, 255, 250),
+                              IP4(240, 0, 0, 1), IP4(255, 255, 255, 255)};
+    uint64_t n = 0;
+    for (rte_be32_t s : bad) {
+        h.in(0, mk_udp(h, WAN, 0x99, s, 4444, WAN_IP, pu));
+        h.in(0, mk_tcp(h, WAN, 0x99, s, 4444, WAN_IP, pt, TCP_SYN));
+        h.in(0, mk_echo(h, WAN, 0x99, s, WAN_IP, 8, 7));  // a ping to the router: not answered either
+        n += 3;
+        CHECK(h.out.empty() && h.total().spoof == n);
+    }
+    CHECK(h.sessions() == 2 && h.w[0]->nat.sessions_from_outside() == 0);
+    // Any other source passes, a private one too: the network of the provider may be private.
+    const rte_be32_t good[] = {R2, GW, IP4(10, 1, 2, 3), IP4(192, 168, 11, 1), IP4(100, 64, 0, 1), IP4(172, 16, 0, 1),
+                               IP4(126, 255, 255, 255), IP4(128, 0, 0, 1), IP4(223, 255, 255, 254)};
+    for (rte_be32_t s : good) {
+        h.in(0, mk_udp(h, WAN, 0x99, s, 4444, WAN_IP, pu));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && src(h.out[0].m) == s && dst(h.out[0].m) == A);
+        h.clear();
+    }
+    h.in(0, mk_echo(h, WAN, 0x99, R2, WAN_IP, 8, 7));
+    CHECK(h.out.size() == 1 && h.out[0].port == 1 && dst(h.out[0].m) == R2);
+    h.clear();
+    // A LAN host that talks to the public address did not come in by the
+    // WAN port: its packet is turned round (hairpin) with the public address
+    // as its source, and passes.
+    h.in(0, mk_udp(h, LAN, 0x26, B, 6000, WAN_IP, pu));
+    CHECK(h.out.size() == 1 && h.total().hairpin == 1 && h.total().spoof == n);
+    if (h.out.size() == 1) CHECK(h.out[0].port == 0 && src(h.out[0].m) == WAN_IP && dst(h.out[0].m) == A && csums_ok(h.out[0].m));
+    h.clear();
+
+    // A forward and the DMZ host are behind the same door.
+    Harness f(1, false, 1024, 65535, true, [](Config& c) {
+        add_fwd(c, "udp:5353:192.168.10.25:5353");
+        c.snat.dmz = B;
+    });
+    f.in(0, mk_udp(f, WAN, 0x99, B, 53, WAN_IP, 5353));
+    f.in(0, mk_udp(f, WAN, 0x99, A, 53, WAN_IP, 9999));
+    f.in(0, mk_udp(f, WAN, 0x99, IP4(127, 0, 0, 1), 53, WAN_IP, 9999));
+    CHECK(f.out.empty() && f.total().spoof == 3 && f.total().fwd == 0 && f.total().dmz == 0);
+    f.in(0, mk_udp(f, WAN, 0x99, R1, 53, WAN_IP, 5353));
+    f.in(0, mk_udp(f, WAN, 0x99, R1, 53, WAN_IP, 9999));
+    CHECK(f.out.size() == 2 && f.total().fwd == 1 && f.total().dmz == 1);
+}
+
+// Sessions that packets from outside create (on a mapping open to the
+// outside, or by an IPv6 allow rule) take half of a worker's table at most,
+// and a TCP connection opened from outside is kept 30 s until the outside
+// shows that it receives the answers.
+static void test_outside_sessions() {
+    {   // IPv4, UDP: a mapping that anyone may write to, and someone who does under many addresses.
+        Harness h(1, true);
+        Nat& nat = h.w[0]->nat;
+        const unsigned half = h.sh.cfg.max_sessions / 2;
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 4000));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pp = sport(h.out[0].m);
+        h.clear();
+        auto remote = [](unsigned i) { return IP4(77, static_cast<uint8_t>(i >> 8), static_cast<uint8_t>(i), 9); };
+        unsigned passed = 0;
+        for (unsigned i = 0; i < half + 500; i++) {
+            h.in(0, mk_udp(h, WAN, 0x99, remote(i), 4000, WAN_IP, pp));
+            passed += static_cast<unsigned>(h.out.size());
+            h.clear();
+        }
+        CHECK(passed == half && h.total().in_limit == 500 && nat.st.in_full == 500 && nat.outside_full());
+        CHECK(nat.sessions_from_outside() == half && h.sessions() == half + 1);
+        CHECK(h.total().no_session == 0 && h.total().filtered == 0 && nat.st.sess_full == 0);
+        // Who has a session goes on: one of those remotes, and the answer to A's own flow.
+        h.in(0, mk_udp(h, WAN, 0x99, remote(0), 4000, WAN_IP, pp));
+        h.in(0, mk_udp(h, WAN, 0x99, R1, 4000, WAN_IP, pp));
+        CHECK(h.out.size() == 2);
+        h.clear();
+        // The LAN hosts open flows as before: the other half is theirs,
+        // also towards a remote that was just refused.
+        for (uint16_t sp = 6000; sp < 6200; sp++) h.in(0, mk_udp(h, LAN, 0x26, B, sp, R2, 443));
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, remote(half + 1), 4000));
+        h.in(0, mk_udp(h, WAN, 0x99, remote(half + 1), 4000, WAN_IP, pp));
+        CHECK(h.out.size() == 202 && h.sessions() == half + 202 && nat.sessions_from_outside() == half);
+        CHECK(h.total().no_session == 0 && h.total().no_port == 0 && h.total().in_limit == 500);
+        h.clear();
+        // Nobody answered those packets: they are forgotten after 30 s, and the door is open again.
+        h.advance(31000);
+        h.expire_all();
+        CHECK(nat.sessions_from_outside() == 0 && !nat.outside_full() && h.sessions() == 2);
+        h.in(0, mk_udp(h, WAN, 0x99, remote(half + 2), 4000, WAN_IP, pp));
+        CHECK(h.out.size() == 1 && nat.sessions_from_outside() == 1 && h.total().in_limit == 500);
+    }
+    {   // IPv4, TCP. Four connections to a mapping from outside:
+        //   R2    sends a SYN and nothing else
+        //   F     sends a SYN, then an ACK with a number it made up
+        //   G     the same, but A sends its answer again after 20 s
+        //   REAL  acknowledges what A answered
+        Harness h(1, true);
+        Nat& nat = h.w[0]->nat;
+        const rte_be32_t F = IP4(9, 9, 9, 9), G = IP4(9, 9, 9, 10), REAL = IP4(9, 9, 9, 11);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R1, 443, TCP_SYN));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pp = sport(h.out[0].m);
+        h.clear();
+        const uint32_t ISN = 0xfffffff0u;  // A's sequence number; the answer to it wraps round
+        h.in(0, mk_tcp(h, WAN, 0x99, R2, 1111, WAN_IP, pp, TCP_SYN, 100));
+        for (rte_be32_t r : {F, G, REAL}) {
+            h.in(0, mk_tcp(h, WAN, 0x99, r, 2222, WAN_IP, pp, TCP_SYN, 100));
+            h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, r, 2222, TCP_SYN | TCP_ACK, ISN, 101));
+        }
+        h.in(0, mk_tcp(h, WAN, 0x99, F, 2222, WAN_IP, pp, TCP_ACK, 101, 0x12345678));
+        h.in(0, mk_tcp(h, WAN, 0x99, F, 2222, WAN_IP, pp, TCP_ACK, 101, ISN));               // one short
+        h.in(0, mk_tcp(h, WAN, 0x99, F, 2222, WAN_IP, pp, TCP_ACK, 101, ISN + 2 + 65535));   // one too far
+        h.in(0, mk_tcp(h, WAN, 0x99, G, 2222, WAN_IP, pp, TCP_ACK, 101, 0x80000000u));
+        h.in(0, mk_tcp(h, WAN, 0x99, REAL, 2222, WAN_IP, pp, TCP_ACK, 101, ISN + 1));
+        CHECK(h.out.size() == 12 && h.sessions() == 5 && nat.sessions_from_outside() == 4);  // all of it is forwarded
+        h.clear();
+        h.advance(20000);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, G, 2222, TCP_SYN | TCP_ACK, ISN, 101));
+        h.clear();
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions() == 3 && nat.sessions_from_outside() == 2);  // R2 and F are gone
+        h.advance(20000);
+        h.expire_all();
+        CHECK(h.sessions() == 2 && nat.sessions_from_outside() == 1);  // G too, 30 s after its last packet
+        // What is left: A's own SYN to R1, in the handshake for 240 s, and
+        // the connection of REAL, which is established like any other.
+        h.advance(200000);
+        h.expire_all();
+        CHECK(h.sessions() == 1 && nat.sessions_from_outside() == 1 && h.mappings() == 1);
+        h.in(0, mk_tcp(h, WAN, 0x99, REAL, 2222, WAN_IP, pp, TCP_ACK, 101, ISN + 1));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == A);
+        h.clear();
+        h.advance(7441000);
+        h.expire_all();
+        CHECK(h.sessions() == 0 && nat.sessions_from_outside() == 0 && h.mappings() == 0);
+    }
+    {   // An ACK that acknowledges data A sent after its answer counts as well.
+        Harness h(1, true);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R1, 443, TCP_SYN));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pp = sport(h.out[0].m);
+        h.in(0, mk_tcp(h, WAN, 0x99, R2, 1111, WAN_IP, pp, TCP_SYN, 100));
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R2, 1111, TCP_SYN | TCP_ACK, 5000, 101));
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R2, 1111, TCP_ACK, 5001, 101));  // 1400 bytes, were they there
+        h.in(0, mk_tcp(h, WAN, 0x99, R2, 1111, WAN_IP, pp, TCP_ACK, 101, 6401));
+        h.advance(241000);
+        h.expire_all();
+        CHECK(h.sessions() == 1 && h.w[0]->nat.sessions_from_outside() == 1);
+    }
+    {   // IPv6: an allow rule, and the same two limits.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            add_fw(c, "in allow udp to fd00:10::26 port 5000");
+            add_fw(c, "in allow tcp to fd00:10::26 port 22");
+        });
+        Fw6& fw = h.w[0]->fw6;
+        const unsigned half = h.sh.cfg.max_sessions / 2;
+        auto remote = [](unsigned i) {
+            char a[48];
+            std::snprintf(a, sizeof a, "2001:db8:77::%x", i + 1);
+            return IP6(a);
+        };
+        unsigned passed = 0;
+        for (unsigned i = 0; i < half + 300; i++) {
+            h.in(0, mk_udp6(h, WAN, 0x99, remote(i), 4000, B6, 5000));
+            passed += static_cast<unsigned>(h.out.size());
+            h.clear();
+        }
+        CHECK(passed == half && h.total().in_limit == 300 && fw.outside_full() && fw.sessions_from_outside() == half);
+        CHECK(h.sessions6() == half && h.total().no_session == 0);
+        h.in(0, mk_tcp6(h, WAN, 0x99, remote(0), 4000, B6, 22, TCP_SYN));  // TCP is refused as well: one table
+        CHECK(h.out.empty() && h.total().in_limit == 301);
+        for (uint16_t sp = 6000; sp < 6200; sp++) h.in(0, mk_udp6(h, LAN, 0x25, A6, sp, R6a, 443));
+        CHECK(h.out.size() == 200 && h.sessions6() == half + 200 && h.total().no_session == 0);
+        h.clear();
+        h.advance(31000);
+        h.expire_all();
+        CHECK(h.sessions6() == 0 && fw.sessions_from_outside() == 0 && !fw.outside_full());
+        // TCP: a made-up acknowledgment, and a true one.
+        const uint32_t ISN = 777000;
+        for (unsigned i = 0; i < 2; i++) {
+            h.in(0, mk_tcp6(h, WAN, 0x99, remote(i), 4000, B6, 22, TCP_SYN, 100));
+            h.in(0, mk_tcp6(h, LAN, 0x26, B6, 22, remote(i), 4000, TCP_SYN | TCP_ACK, ISN, 101));
+            h.in(0, mk_tcp6(h, WAN, 0x99, remote(i), 4000, B6, 22, TCP_ACK, 101, i ? ISN + 1 : 1));
+        }
+        CHECK(h.out.size() == 6 && h.sessions6() == 2 && fw.sessions_from_outside() == 2);
+        h.clear();
+        h.advance(31000);
+        h.expire_all();
+        CHECK(h.sessions6() == 1 && fw.sessions_from_outside() == 1);
+        h.advance(7441000);
+        h.expire_all();
+        CHECK(h.sessions6() == 0 && fw.sessions_from_outside() == 0);
+    }
 }
 
 int main() {
@@ -6998,7 +7958,13 @@ int main() {
     test_dhcp4();
     test_dhcp6_pd();
     test_provider_box();
+    test_saved_leases();
+    test_release();
+    test_lease_file();
     test_dhcp_config();
+    test_port_choice();
+    test_wan_source();
+    test_outside_sessions();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

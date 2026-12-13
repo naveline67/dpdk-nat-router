@@ -38,6 +38,9 @@ LimitNOFILE=65536
 # program of the machine.
 RuntimeDirectory=dpdk
 RuntimeDirectoryPreserve=yes
+# /var/lib/natrouter, the one place the router may write to: the leases of
+# its uplinks, kept from one run to the next (lease-file).
+StateDirectory=natrouter
 
 # The router runs as root: it needs the VFIO devices and locked memory. It
 # gets the file system read-only, /run/dpdk, /dev and /sys apart.

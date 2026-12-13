@@ -7,6 +7,7 @@
 //
 // All times are clock_ms values.
 #pragma once
+#include "config.hpp"
 #include "net.hpp"
 
 namespace nr {
@@ -14,10 +15,39 @@ namespace nr {
 constexpr uint16_t DHCP_CLIENT_PORT = 68, DHCP_SERVER_PORT = 67;
 constexpr uint16_t DHCP6_CLIENT_PORT = 546, DHCP6_SERVER_PORT = 547;
 
+// What the provider gave, as it is kept from one run of the router to the
+// next (lease.hpp): the lease of an uplink, and the delegated prefix. A time
+// of all ones never comes.
+struct Lease4 {
+    rte_be32_t addr = 0, mask = 0, gw = 0, server = 0;  // addr 0 = none
+    uint32_t lease_s = 0;
+    uint64_t end = 0;
+    bool operator==(const Lease4&) const = default;
+};
+struct Lease6 {
+    In6 prefix{};
+    uint8_t plen = 0;             // 0 = none
+    uint16_t server_len = 0;
+    uint8_t server_id[130] = {};  // DUID of the server that delegated
+    uint64_t pref_end = 0, valid_end = 0;
+    bool operator==(const Lease6&) const = default;
+};
+struct Leases {
+    Lease4 v4[MAX_WAN];
+    Lease6 v6;
+    bool operator==(const Leases&) const = default;
+};
+
+// The DHCPv6 client identifier of an uplink: the one given in its options,
+// else the DUID of the MAC address of its port. Returns its length; `out`
+// has room for 130 bytes.
+unsigned dhcp6_duid(const Uplink& u, const rte_ether_addr& mac, uint8_t* out);
+
 struct Dhcp4 {
     enum State : uint8_t {
         OFF,         // the uplink has a static address
         INIT,        // about to ask (at `next`)
+        REBOOT,      // REQUEST sent for the address of the last run (`saved`)
         SELECTING,   // DISCOVER sent, waiting for an offer
         REQUESTING,  // REQUEST sent for the address offered
         BOUND,
@@ -37,6 +67,10 @@ struct Dhcp4 {
     uint32_t lease_s = 0;
     uint64_t t1 = 0, t2 = 0, end = 0;
     uint8_t link = 0;             // Shared::link_state as last seen
+    // The lease of the last run, read from the lease file, until the server
+    // has confirmed or refused it, or nobody answered and it is taken into
+    // use as it is (addr 0 = none, or dealt with).
+    Lease4 saved;
 };
 
 struct Dhcp6 {
@@ -44,6 +78,7 @@ struct Dhcp6 {
         OFF,
         WAIT4,       // the IPv4 address of the uplink comes first (when it comes by DHCP)
         INIT,
+        REBOOT,      // REBIND sent for the prefix of the last run (`saved`)
         SOLICIT,
         REQUEST,
         BOUND,
@@ -68,6 +103,7 @@ struct Dhcp6 {
     In6 want{};
     uint8_t want_len = 0;
     uint8_t link = 0;
+    Lease6 saved;                 // the prefix of the last run, as Dhcp4::saved
 };
 
 struct Dyn {

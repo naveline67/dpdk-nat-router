@@ -55,6 +55,7 @@ service, and the build for another machine.
 | 17 | One idle timeout for every UDP flow. | Two kinds of UDP flow are forgotten sooner: one seen in one direction only (30 s) and one to port 53 (10 s). Every other UDP flow keeps the 120 s (section 4). | A UDP flow holds a session and, through its mapping, one public port of one worker's pool for its whole idle time, and a pool cannot borrow from another worker's. Most short UDP flows are DNS queries, each from a new port: at 120 s a worker with 16 000 ports is out of them at 134 new ports per second. RFC 4787 allows a shorter timer for a well-known destination port (REQ-5a); for unanswered flows it does not (REQ-5 asks for two minutes), and the router follows what Linux does there (30 s until the first reply). Both are settings and can be turned off. |
 | 18 | Every lcore polls all the time, as a DPDK program does: each worker and the shaper keep a core at 100 % with or without traffic. | A worker or the shaper that has had nothing to do for a while sleeps between two rounds of its loop, up to `idle-sleep` microseconds at a time (100 by default; 0 = never). Under traffic it polls as before (section 3, "Idle sleep"). | On a home line the router is idle most of the day, and five busy cores are heat and noise for nothing: on TAP devices each lcore went from 100 % to 2.4 % of a core. The price is a wait of one sleep at most for the first packet after a quiet moment. A plain timed sleep, not receive interrupts: a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers. |
 | 19 | The addresses of an uplink are settings: the WAN address, its gateway and the LAN's IPv6 prefix are fixed at start, and everything computed from them (who owns which public port, each worker's pools) is computed once. The MAC address is the card's. | An uplink may take its IPv4 address by DHCP, the LAN's IPv6 prefix by DHCPv6 prefix delegation and its IPv6 gateway from the provider's router advertisement, with clients built into the router; the MAC address of its port, the options these clients send and the 802.1p priority of their messages are settings (section 3, "Addresses from the provider"). | Without it the router cannot replace the box of a provider that gives addresses by DHCP, and some providers answer only to what looks like their box (its MAC address, its options, a priority on DHCP). A client outside the router is not possible: a port taken by DPDK has no kernel interface for `dhclient` to use. The price is settings that change while the workers run. They are written by one worker while the others wait between two rounds of their loop, so the packet path still reads them as plain fields; a changed public address ends every mapping on that uplink, as it does on any NAT. |
+| 20 | A packet from the WAN is judged by where it goes: its source address is not looked at. A new mapping takes the public port at the head of its worker's queue, so the ports come in the order of the pool. A session is a session, whoever caused it: one table and one set of TCP states for all. | A WAN port does not hear a source address that is on the inside, the router's own, or no host's. The public port of a new mapping is chosen at random among the free ones. The sessions that packets from outside create take half of a worker's table at most, and a TCP connection opened from outside is kept 30 s until the outside has acknowledged the answer of the LAN host (section 4, "What the outside may not do"). | A review of the router as the gateway of a home, where anyone can send to the WAN port (2026-12-13). Three things cost the sender little and the LAN much: packets under made-up sources to an open mapping filled a worker's session table, and the LAN hosts then got no new flow; a public port could be told from the one before it, which is most of what a forged DNS answer or a forged reset needs; and a forward or the DMZ host passed on packets that claimed to come from the LAN or from the router. |
 
 ## 3. Threads and ownership
 
@@ -672,6 +673,93 @@ configured from its prefixes. While the router has no IPv6 gateway, or a
 network has no prefix, it advertises itself to the LAN with a router
 lifetime of 0, so the hosts do not send it what it would drop.
 
+**From one run to the next.** With `lease-file PATH` the leases outlive
+the router (`src/lease.cpp`, 2026-12-13). Without it every start asks
+from the beginning, which is right as long as the provider answers and
+gives the same again; the file is for the two cases where it does not.
+A provider that gives another prefix after a restart leaves the LAN
+hosts with addresses nobody routes any more, and a router that has
+forgotten the old prefix cannot tell them (the case RFC 9096 is about,
+which the running router already handles). And a provider that is
+silent when the router starts leaves the LAN without an address that
+was still leased a minute before.
+
+- *Who writes.* A worker never touches a file. Worker 0 keeps a copy of
+  what it holds in `Shared::leases`, under the lock the status lines
+  already had, and moves a counter when it changed
+  (`Worker::status_update`, which every change of a lease already went
+  through); the main lcore sees the counter in its loop and writes the
+  file: a temporary file, `fsync`, `rename`, so that a reader or a power
+  cut finds the old text or the new one. A renewal moves the end of the
+  lease, so the file is written at each. A file that cannot be written
+  is said once and nothing else changes.
+- *What is in it.* Text, one line per lease (the manual has an example):
+  address, mask, gateway, server and length of a DHCP lease and its end;
+  prefix, server identifier and the ends of both lifetimes of a
+  delegation. The ends are dates in seconds since 1970, because the
+  router's clock starts anew with every run. Each line names the uplink
+  and what the provider knows the client by, the MAC address of the port
+  or the DHCPv6 client identifier.
+- *What is taken from it at start* (`leases_parse`, before the workers
+  run): a lease that has not run out, of an uplink of that name that
+  asks for one, given to the identity the uplink has now. Nothing at all
+  when the machine's clock is before the moment the file was written:
+  such a clock says nothing of how old a lease is, and asking from the
+  beginning costs one exchange. An end further away than the lease is
+  long is cut to the lease. What is left out is printed with its reason.
+- *The address* (`Dhcp4::REBOOT`). A REQUEST to everyone that names the
+  address in option 50 and no server, from no address (RFC 2131, 3.2 and
+  4.3.2: a client that restarts), after 0, 2, 5 and 9 s. An ACK for that
+  address, from any server, is a lease like any other. A NAK from any
+  server ends it, and a DISCOVER follows at once. After 13 s without an
+  answer the lease is taken into use as the file had it, for what is
+  left of it (RFC 2131, 4.4.2), unless this configuration could not take
+  it (no gateway, a LAN network in its subnet), and the client goes to
+  DISCOVER, naming the address: the state of a client whose link came
+  back, which already existed. A link seen up for the first time starts
+  the 13 s again.
+- *The prefix* (`Dhcp6::REBOOT`). A REBIND that names the prefix, sent
+  again as a CONFIRM would be: after 1 s, then twice the wait before, 4 s
+  at most, for 10 s in all (RFC 8415, 18.2.12, which asks for a REBIND
+  and not a CONFIRM when prefixes are delegated). A reply with that
+  prefix is a delegation like any other. A reply that refuses it, or
+  gives another prefix, settles it the other way: the /64 each LAN
+  network had in the old prefix is advertised for two hours with a
+  preferred lifetime of 0 (`Worker::pd_old`, the same fields as a change
+  seen while the router runs), and a refusal is followed by a SOLICIT at
+  once. After 10 s without an answer the prefix is given to the LAN with
+  the lifetimes it had left, and the client goes to SOLICIT, naming it.
+  When the address comes by DHCP too, the prefix waits for it as at any
+  start.
+- *Not before the provider has answered.* Neither is used while it is
+  being asked for. A router moved to another line, or a provider that
+  gave the address to someone else, would otherwise send traffic from an
+  address that is not its own for some seconds; and the wait is short
+  beside the time a port takes to get its link.
+
+**Given back at stop.** With `wan-dhcp-release on` (`dhcp-release=on`,
+per uplink, off by default), worker 0 sends on its way out of its loop
+(`Worker::release`) one DHCPRELEASE to the server of the lease, from the
+address, and one DHCPv6 RELEASE that names the server and the prefix;
+then both are taken away through `Shared::change` like a lease that ran
+out, so the last router advertisement tells the hosts that the prefix is
+not to be used, and the lease file is written without them. The answer
+to the DHCPv6 RELEASE is not waited for and neither message is sent
+again: a service that stops must stop, and a message that is lost leaves
+the provider where it is without this setting, with a binding that runs
+out by itself. The DHCPRELEASE carries options 53, 54 and 61, and of the
+options given only an authentication (90): RFC 2131 (table 5) allows a
+RELEASE nothing else, and RFC 3118 wants the authentication in every
+message. The DHCPv6 RELEASE carries the options given, except an option
+request. Off by default because it works against the lease file: a
+router that gives its address and prefix back at every stop of the
+service may get others at the next start, and every host is renumbered.
+It is for a line that is given up, or a provider that counts bindings.
+A DHCPRELEASE goes to the server through its next hop, whose MAC
+address the router must know at that moment: if not, it is said and the
+address is given up all the same. Nothing is given back by a router
+that is killed, or one the watchdog ends.
+
 **A priority per frame.** A worker hands a frame to its port with the
 number of its network in `vlan_tci`; `Shared::tag` writes the tags. The
 four high bits of that field now carry a priority of the frame's own,
@@ -707,6 +795,38 @@ Verified, and not:
   open across two of them; an address and a prefix changed by the
   provider; a provider that goes silent until both run out, and comes
   back. Leases of 20 and 40 s.
+- From one run to the next, and given back at stop (2026-12-13). Unit
+  tests (`test_saved_leases`, `test_release`, `test_lease_file`, and
+  more of `test_dhcp_config`), on the real worker code: the REQUEST of a
+  restart field by field, its four times, an ACK, a NAK from another
+  server, 13 s of silence and what follows until the lease ends, a link
+  seen up late, leases that cannot be used; the same for the REBIND, a
+  reply that confirms, one that gives another prefix, one that refuses
+  and a server that then gives the same prefix after all, 10 s of
+  silence; address and prefix together; both RELEASE messages field by
+  field, with the options of a box, and what the LAN is told; the text
+  of the file there and back, every reason a line is left out, 15 kinds
+  of text that is not a lease, the file on a disk. `tests/e2e-dhcp.sh`
+  restarts the router four times on its lease file: the provider still
+  has both leases (no DISCOVER, no SOLICIT); it has given both to
+  someone else (refusal, a new address, the LAN host told of the old
+  prefix with a preferred lifetime of 0); it does not answer (the
+  address in use after 13 s with traffic through it, the prefix after
+  10 more, both confirmed when it answers again, without a change for
+  the router); and a stop with `wan-dhcp-release on`, which the provider
+  sees as one DHCPRELEASE and one DHCPv6 RELEASE with priority 6, after
+  which the file holds no lease and the next start sends a DISCOVER. 102
+  checks in all, about 3 minutes. The packet path is untouched: the
+  benchmark counts the same instructions per packet as before (1265.6,
+  1000.2, 1271.3, 1245.3 for the four columns of `build/bench 3 instr`).
+  Not verified: any of it on the X710 or against a real provider, and in
+  particular whether a provider's server answers the REQUEST of a
+  restart and a REBIND for a delegation it made (a server that stays
+  silent costs 13 s and 10 s at each start, after which the router does
+  what it did before this); what a provider does with a RELEASE; the
+  file after a power cut; the service with its state directory
+  (`systemd-analyze verify` accepts the unit, the installed service has
+  not run with it).
 - Not verified: anything on the X710. The MAC address has been set
   through the TAP driver only; the i40e driver has the operation
   (`i40e_set_default_mac_addr`) but it has not run here. Nothing has
@@ -720,14 +840,16 @@ Verified, and not:
   been tried.
 - Not built: PPPoE; an IPv6 address for the uplink itself (IA_NA or
   autoconfiguration: the router's own traffic to the Internet has none,
-  which matters only for a ping to its WAN side); the release of a lease
-  at stop (DHCPRELEASE, DHCPv6 RELEASE: the provider keeps the binding
-  until it runs out); the detection of an address already in use (an ARP
-  probe before taking a lease); Reconfigure (DHCPv6) and FORCERENEW;
-  rapid commit; the DNS servers of the lease, since the router gives the
-  LAN none by itself; a saved lease that survives a restart (the client
-  asks from the start each time, and a provider that gives the same
-  address and prefix to the same box changes nothing for the hosts).
+  which matters only for a ping to its WAN side); the detection of an
+  address already in use (an ARP probe before taking a lease);
+  Reconfigure (DHCPv6) and FORCERENEW, which need a key from the server
+  and the Reconfigure Accept option the client does not send; rapid
+  commit; the DNS servers of the lease, since the router gives the LAN
+  none by itself. Of the leases kept from one run to the next: the IPv6
+  gateway is learnt again at each start (the provider's router
+  advertises itself, or answers a solicitation, within seconds); a lease
+  of the last run that is still being asked for when the router stops is
+  not given back.
 
 ### The packet path of a burst
 
@@ -1121,12 +1243,14 @@ Verified:
   session. `eif` accepts any inbound packet for an existing mapping and
   creates the session; so does a mapping its host asked for, in either
   mode. What neither accepts may still go to a port forward or to the DMZ
-  host (below).
+  host (below). The sessions created that way have a limit ("What the
+  outside may not do", below).
 - TCP state from flags: transitory until both directions were seen;
   established afterwards; transitory again after one FIN; closed after a
   reset or both FINs. A new SYN on a closed session restarts it. A packet
   without SYN and without session still creates one (connections survive a
-  router restart).
+  router restart). A connection that a packet from outside opened is not
+  believed on its flags alone ("What the outside may not do", below).
 - Idle timeouts (defaults): UDP 120 s, TCP established 7440 s, TCP transitory
   240 s, TCP closed 10 s, ICMP 60 s. Both directions refresh a session.
 - UDP has no state to read, so two kinds of UDP flow are forgotten sooner
@@ -1145,8 +1269,8 @@ Verified:
   flows like any other, so a stream that only goes one way lives as long
   as it sends, and a mapping with another session that lasts longer keeps
   its public port meanwhile. TCP to port 53 is a connection like any
-  other. The IPv6 firewall follows the same rule (`track` and
-  `idle_timeout_ms` in `src/nat.cpp` serve both). The rule is read by the
+  other. The IPv6 firewall follows the same rule (`track` in `src/nat.hpp`
+  and `idle_timeout_ms` in `src/nat.cpp` serve both). The rule is read by the
   expiry rounds only, never on the packet path; a round goes through a
   worker's table in 8 s at most, so a session ends that much after its
   timeout at the latest.
@@ -1166,8 +1290,9 @@ Verified:
   `udp-unanswered-timeout 120`; the usual ones (STUN, ICE, QUIC, DNS)
   repeat within seconds.
 - ICMP errors never create or refresh state and must match an existing session.
-- Public ports are released to the tail of a FIFO, so a freed port is reused
-  as late as possible.
+- The public port of a new mapping is chosen at random among the older
+  half of its worker's queue of free ports, and a freed port goes to the
+  tail of that queue ("What the outside may not do", below).
 - When a worker's pool is empty the packet is dropped and counted
   (`no_port`). Ports are never borrowed from another worker: the NIC would
   deliver the replies to the wrong core. So a pool runs dry on its own,
@@ -1177,6 +1302,8 @@ Verified:
   size of every pool (`natrouter.nat.ports.free`, `.limit`, by worker,
   protocol and uplink). `no_session` is the same for a worker's session
   table. A dashboard panel and three alert rules watch both (section 9).
+  `in_limit` is something else: packets from outside refused because the
+  sessions made from outside have their half of the table.
 - Hairpinning: see amendment 4. The second translation follows the configured
   filtering mode.
 - The router answers pings to its own addresses and sends ICMP Time Exceeded
@@ -1185,9 +1312,126 @@ Verified:
   "Jumbo frames on the LAN").
 - Dropped on purpose: packets whose IPv4 header checksum is wrong (section
   3, "The packet path of a burst"), packets from the LAN whose source is outside
-  the subnet of the LAN network (the VLAN) they arrive on, packets from one
+  the subnet of the LAN network (the VLAN) they arrive on, packets from the
+  WAN whose source cannot be outside (below), packets from one
   LAN network to another, packets not addressed to the router's MAC, frames
   whose tags are not those of a network of their port (section 3).
+
+### What the outside may not do
+
+Anyone can send a packet to the WAN port, under any source address. Three
+rules exist only because of that (2026-12-13, amendment 20). None of them
+changes what a LAN host can do.
+
+**Source addresses.** A packet that a WAN port received is dropped
+(`spoof`) when its source is an address of a LAN network, an address of
+the router (on a LAN network, on an uplink, or a public address), or an
+address no host has: 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0 and above (RFC
+3704). The check comes before every other decision about the packet, so
+it holds for what goes to a mapping, to a forward, to the DMZ host and to
+the router itself. A forward and the DMZ host pass a packet on with its
+source unchanged; without the check, a packet from the Internet that says
+it comes from 192.168.10.26 or from 127.0.0.1 reaches a LAN host that may
+trust such a source, and the answer goes to the neighbour. IPv6 had the
+rule already (a source inside the LAN prefix, below).
+
+- Private ranges pass otherwise: the network of the provider may use them.
+- A hairpinned packet has the public address as its source. It did not
+  come in by a WAN port, and is not checked.
+- Nearly every packet is settled by the first byte of its source: each
+  worker has a bit for every first byte that a refused address can have
+  (`Worker::src_top_`, made again in `resync` when an address of the
+  router changes), and compares with the networks only when the bit is
+  set.
+- What it costs the user: a gateway or a DHCP server of the provider whose
+  own address lies inside one of the LAN networks is no longer heard. A
+  LAN network that overlaps a static WAN subnet is refused at start; with
+  an address by DHCP the subnet is not known then, and the remedy is
+  another LAN network.
+
+**Public ports.** The port of a new mapping is taken at random among the
+older half of the worker's queue of free ports (`PortFifo::pop_random`),
+with numbers from SipHash-2-4 of a counter under a key the kernel gives
+each worker at start (`src/rand.hpp`). Before, it was the head of the
+queue: ports came in the order of the pool, and the pool of a worker can
+be computed by anyone from the RSS key, which is in the sources. Whoever
+saw one public port of a host, by being visited once, could tell the
+next ones. The port is most of what a forged DNS answer needs besides
+the 16 bits of the query, and all a forged reset needs here, since the
+router believes a RST without looking at sequence numbers (section 8,
+item 11). With four workers and the default range a choice is one of
+about 8,000 (RFC 6056).
+
+- A freed port still goes to the tail, and can be chosen only once it has
+  moved into the older half: with n ports free, not before about n more
+  were given out or freed. Before, it waited for all n to be given out. A
+  late reply to the former owner of a port must not reach the next one,
+  and that is what the wait is for.
+- At start the queue is in the order of the pool, so the first choices
+  are in the lower half of the range.
+- A port a host suggests by NAT-PMP or PCP is given as asked when it is
+  free, as before; its other ports are chosen like any.
+- It costs the packet path nothing: a mapping is created once.
+- The unit tests give every worker a fixed key (`Nat::reseed`), so that a
+  run is like the one before; `test_port_choice` also builds two tables
+  with keys from the kernel.
+
+**Sessions made from outside.** A packet from outside creates a session
+in three places: on a mapping with `eif`, on a mapping its host asked for,
+and for IPv6 where an `in allow` rule says so. Each such packet with a new
+source address or port took a session, for 30 s (UDP nobody answers) or
+240 s (TCP), and for 7,440 s when the LAN host answered a SYN, because
+both directions were then seen. The sources cost nothing to make up. The
+table of a worker (262,144 sessions) was full with 1,100 SYN packets per
+second to one open port, with 35 per second when the host answers them,
+and from then on the LAN hosts got no new flow on that worker
+(`no_session`). Two limits:
+
+- Sessions created by packets from outside take at most half of a
+  worker's table (`max-sessions / 2`), in the IPv4 table and in the IPv6
+  one. A packet that would create one more is dropped and counted
+  (`in_limit`). A session counts for as long as it lives (`Session::used`
+  says who created it). The other half is always there for the flows the
+  LAN hosts open, which may use the whole table when the outside does
+  not.
+- A TCP connection opened from outside has the flag `S_NEW_IN` until the
+  outside acknowledges something the LAN host sent: the acknowledgment
+  number of a packet from outside must be the sequence number of the last
+  packet the LAN host sent (plus one for a SYN), or up to 65,535 beyond
+  it. Until then its idle timeout is 30 s (`TCP_NEW_IN_TIMEOUT_S`, or
+  `tcp-trans-timeout` when that is shorter), and every packet still
+  refreshes it. Who never receives the answers must guess the number, and
+  is right one time in 65,536. Flags alone would not do: an ACK is as
+  easy to make up as a SYN. The number takes four bytes that were padding
+  in the session entry (32 bytes for IPv4, 64 for IPv6, as before).
+
+What is left to someone outside: the half of the table itself. At 30 s a
+session, about 4,400 packets per second to one open mapping keep it full
+on the worker of that mapping, and new peers from outside are then
+refused there until sessions expire. The flows the LAN hosts open are not
+touched, and neither is anything in the default mode without a mapping
+asked for, where no packet from outside creates a session. A limit per
+source address would not help against made-up sources. A connection the
+router forgot (it restarted) and that the outside takes up first is in
+the same state: it is believed at the first acknowledgment of what the
+host sends next, and has 30 s of idle time until then.
+
+Cost on the packet path (`build/bench 3 instr`, before → after):
+IPv4 out 1259.6 → 1265.6 instructions per packet, IPv4 in 978.2 →
+1000.2, IPv6 out 1270.3 → 1271.3, in 1244.3 → 1245.3. The 22 of IPv4 in
+are the source check. In time, IPv4 in is 0 to 2 ns slower and the rest
+within the noise (55.5 / 48.4 / 59.0 / 60.9 ns at 1,000 flows, 66.3 /
+56.5 / 74.8 / 74.8 at 960,000). Two things learnt on the way: `track`
+and the two `touch` functions must stay in the headers, as functions
+defined in `nat.cpp` they were no longer inlined once `track` had grown
+(18 instructions per packet); and the part for `S_NEW_IN` is a function
+of its own for the same reason.
+
+Verified by the unit tests only (`test_port_choice`, `test_wan_source`,
+`test_outside_sessions`, and the connections from outside of
+`test_firewall6`; each fails when its rule is taken out), and by the
+three end-to-end tests on TAP devices passing as before. Nothing of it
+has run on the X710 or against real traffic from outside.
 
 ### Fragments
 
@@ -1488,7 +1732,10 @@ changes only in its hop limit.
   `in allow` rule accepts (firewall rules, above). Any other packet from
   the WAN is forwarded only if its session exists. TCP states and all idle
   timeouts are those of IPv4; `--max-sessions` is the size of each worker's
-  IPv6 table too.
+  IPv6 table too. The sessions an `in allow` rule creates have the two
+  limits of IPv4 ("What the outside may not do", above): half of the
+  table, and 30 s for a TCP connection until the outside has acknowledged
+  the answer.
 - Protocols through the firewall: TCP, UDP, ICMPv6 echo (the identifier
   plays the role of the inside port). ICMPv6 errors (types 1 to 4, which
   includes Packet Too Big) pass in both directions when the packet they
@@ -1747,6 +1994,13 @@ end-to-end test through kernel network namespaces and TAP devices):
   own brought it from +9 to +7, which suggests how the compiler lays the
   function out rather than work added.
 
+- the leases of an uplink kept from one run to the next (`lease-file`)
+  and given back at stop (`wan-dhcp-release`), 2026-12-13 (section 3,
+  "Addresses from the provider", "From one run to the next" and "Given
+  back at stop", with what was verified and what was not). Unit tests
+  and `tests/e2e-dhcp.sh`, on TAP devices. Never on the X710, never
+  against a real provider.
+
 - shorter UDP timeouts for unanswered flows and for DNS, and the free
   public ports in the statistics and the metrics (section 4, amendment
   17; section 9, "Telemetry"), 2026-12-12. Unit tests: the rule for every
@@ -1799,6 +2053,12 @@ end-to-end test through kernel network namespaces and TAP devices):
   `dpdk-nat-router: ...` before it moves the devices. Not done either:
   anything on the X710, `tests/systemd-test.sh`, and a measurement of
   power.
+
+- what the outside may not do (section 4, 2026-12-13): the source
+  addresses a WAN port does not hear, the public port chosen at random,
+  the half of a table for sessions made from outside and the 30 s of a
+  TCP connection opened from outside. Unit tests only, plus the three
+  end-to-end tests on TAP devices passing as before; nothing on the X710.
 
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
@@ -1931,6 +2191,26 @@ Not built yet, in the order I would do them:
    sides whose ports have different table sizes (the owner of an
    endpoint is read from the high bits of the table index, which are
    not the same hash bits for two sizes: it needs more than a common key).
+11. **What the review of 2026-12-13 found and is not done.** The review
+   looked at the router as something anyone on the Internet can send to;
+   its first three findings are built (section 4, "What the outside may
+   not do"). The others, in the order I would take them:
+   a TCP reset is believed without a look at its sequence number, so
+   whoever knows the addresses and ports of a connection ends its session
+   (the public port is no longer one that can be told, which was most of
+   the way there); first fragments that belong to nothing push the state
+   of real datagrams out of a worker's fragment table, whose later
+   fragments are then dropped; a NAT-PMP request, which has no nonce,
+   changes a mapping that was asked by PCP with one; the answers to the
+   router's DHCP and DHCPv6 clients are taken from any sender on the
+   uplink (read in the code, not tried). Lesser ones: no limit of
+   sessions or mappings per LAN host (item 4), hash tables with a hash
+   anyone can compute, a service that runs as root with every capability,
+   and DHCP option 90 on the command line, where `ps` shows it. The
+   review also ran 542,333 damaged packets through the worker code under
+   the address and undefined-behaviour sanitizers, with the end of every
+   buffer poisoned, without a report; that build was a scratch one and is
+   not in the tree.
 
 ## 9. Operation
 
@@ -2077,7 +2357,8 @@ accepts their queries empty).
   reserves the pages at boot, rather than letting the EAL fail later with
   a less clear message. `--no-huge` or an amount of 0 turn the step off.
 - **Restrictions.** Root, because of VFIO and locked memory, with the file
-  system read-only apart from `/run/dpdk`. Nothing that installs a device
+  system read-only apart from `/run/dpdk` and `/var/lib/natrouter`
+  (`StateDirectory=`, for the lease file of section 3). Nothing that installs a device
   policy (`PrivateDevices`, `ProtectClock`), which would hide `/dev/vfio`
   and `/dev/hugepages`, and no capability or system call filter: neither
   could be tried on the card.

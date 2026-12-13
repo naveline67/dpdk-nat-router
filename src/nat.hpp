@@ -18,6 +18,7 @@
 #include <rte_prefetch.h>
 
 #include "config.hpp"
+#include "rand.hpp"
 #include "steer.hpp"
 
 struct rte_hash;
@@ -55,12 +56,50 @@ struct Pin {
 constexpr unsigned PIN_SLOTS = 256, PIN_PER_HOST = 16;
 enum class PinResult : uint8_t { OK, NO_PORT, FULL, QUOTA, NONCE };
 
-enum : uint8_t { S_OUT = 1, S_IN = 2, S_FIN_OUT = 4, S_FIN_IN = 8, S_RST = 16 };
+// S_NEW_IN: a TCP connection that a packet from outside opened, until the
+// outside has acknowledged something the inside host sent it (the third
+// packet of the handshake, which acknowledges the sequence number of the
+// second). Anyone can send a SYN, and an ACK after it, under any source
+// address; only who receives the answers knows the number to acknowledge.
+enum : uint8_t { S_OUT = 1, S_IN = 2, S_FIN_OUT = 4, S_FIN_IN = 8, S_RST = 16, S_NEW_IN = 32 };
+// Session::used and Session6::used: free, or who created the session. A
+// session is created from outside on a mapping that is open to the outside
+// (endpoint-independent filtering, a mapping its host asked for) or, for
+// IPv6, by an `in allow` rule.
+enum : uint8_t { U_FREE = 0, U_INSIDE = 1, U_OUTSIDE = 2 };
+// The idle timeout of a TCP connection while it has S_NEW_IN (never more
+// than tcp_trans_timeout_s).
+constexpr uint32_t TCP_NEW_IN_TIMEOUT_S = 30;
+// How far beyond the sequence number of the inside host's last packet the
+// outside may acknowledge: the bytes that packet can carry. One guess in
+// 65536 falls in there.
+constexpr uint32_t TCP_ACK_SLACK = 65535;
 
 // Connection tracking shared by the IPv4 sessions and the IPv6 firewall:
-// folds one packet into a session's flags, and gives the idle time after
-// which a session in that state expires.
+// track folds one packet into a session's flags, and idle_timeout_ms gives
+// the idle time after which a session in that state expires.
 //
+// tcp: the TCP header of the packet (20 bytes at least), unused for the
+// other protocols. ack_wanted belongs to the session and is used while it
+// has S_NEW_IN: the sequence number of the inside host's last packet, plus
+// one when that was a SYN.
+//
+// track is on the path of every packet that has a session, and stays in
+// the code of its callers; what it does for a connection with S_NEW_IN is
+// rare and stays out of it (track_new_in, nat.cpp).
+void track_new_in(uint8_t& flags, uint32_t& ack_wanted, bool outbound, const uint8_t* tcp);
+inline bool tcp_closed(uint8_t flags) { return (flags & S_RST) || ((flags & S_FIN_OUT) && (flags & S_FIN_IN)); }
+[[gnu::always_inline]] inline void track(uint8_t proto, uint8_t& flags, uint32_t& ack_wanted, bool outbound, const uint8_t* tcp) {
+    if (proto == P_TCP) {
+        const uint8_t tf = tcp[TCP_FLAGS];
+        // A fresh SYN on a finished connection starts a new one on the same tuple.
+        if ((tf & TCP_SYN) && !(tf & TCP_ACK) && tcp_closed(flags)) flags = outbound ? 0 : S_NEW_IN;
+        if (unlikely(flags & S_NEW_IN)) track_new_in(flags, ack_wanted, outbound, tcp);
+        if (tf & TCP_FIN) flags |= outbound ? S_FIN_OUT : S_FIN_IN;
+        if (tf & TCP_RST) flags |= S_RST;
+    }
+    flags |= outbound ? S_OUT : S_IN;
+}
 // UDP has no state to read, so two things stand in for it. A flow seen in
 // one direction only is a question nobody answered, or a packet from outside
 // nobody replied to: it is forgotten after udp_unanswered_timeout_s. A flow
@@ -69,7 +108,6 @@ enum : uint8_t { S_OUT = 1, S_IN = 2, S_FIN_OUT = 4, S_FIN_IN = 8, S_RST = 16 };
 // apply counts, and never more than udp_timeout_s. Packets in either
 // direction still refresh the flow, so a one-way stream lives on as long as
 // it keeps sending. Only the expiry rounds call this, never the packet path.
-void track(uint8_t proto, uint8_t& flags, bool outbound, uint8_t tcp_flags);
 uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags, rte_be16_t remote_port);
 constexpr rte_be16_t DNS_PORT = RTE_BE16(53);
 
@@ -80,7 +118,9 @@ struct alignas(32) Session {
     uint8_t proto, flags, used, up;
     uint32_t next_free;
     uint64_t last_ms;
+    uint32_t ack_wanted;  // see track
 };
+static_assert(sizeof(Session) == 32);
 
 // Keys of the two hash tables. Every byte is part of the key: the padding is
 // named and set to zero.
@@ -91,6 +131,7 @@ static_assert(sizeof(MapKey) == 8 && sizeof(SesKey) == 12);
 struct NatStats {
     uint64_t map_created = 0, map_freed = 0, sess_created = 0, sess_expired = 0;
     uint64_t port_exhausted = 0, sess_full = 0;
+    uint64_t in_full = 0;    // sessions refused to packets from outside: their share of the table was full
     uint64_t map_moved = 0;  // mappings orphaned: their endpoint went to another uplink
 };
 
@@ -111,9 +152,15 @@ public:
         const Mapping& m = maps_[ref_up(pub)][p][ref_port(pub)];
         return m.used == M_LIVE ? &m : nullptr;
     }
-    // guess: see guess_sessions.
+    // guess: see guess_sessions. from_outside: the packet that would create
+    // the session came in from the WAN. Such sessions take at most half of
+    // the table (outside_full), so that whoever sends packets to a mapping
+    // that is open to the outside, under as many source addresses as it
+    // likes, cannot take the room of the flows the LAN hosts open.
     Session* session(Proto p, PubRef pub, rte_be32_t remote_ip, rte_be16_t remote_port,
-                     bool create, uint64_t now, const Session* guess = nullptr);
+                     bool create, uint64_t now, const Session* guess = nullptr, bool from_outside = false);
+    bool outside_full() const { return in_used_ >= in_max_; }
+    uint32_t sessions_from_outside() const { return in_used_; }
     // Takes a mapping away from its inside endpoint, which is about to get
     // one on another uplink (see the top of this file).
     void orphan(Proto p, PubRef pub);
@@ -129,7 +176,10 @@ public:
     void guess_sessions(const SesKey* keys, unsigned n, const Session** s) const;
     // Fetches the mapping of a public port: an inbound packet reads it.
     void prefetch_mapping(Proto p, PubRef pub) const { rte_prefetch0(&maps_[ref_up(pub)][p][ref_port(pub)]); }
-    void touch(Session& s, bool outbound, uint8_t tcp_flags, uint64_t now);
+    void touch(Session& s, bool outbound, const uint8_t* tcp, uint64_t now) {  // tcp: see track
+        track(s.proto, s.flags, s.ack_wanted, outbound, tcp);
+        s.last_ms = now;
+    }
     // Frees a mapping that ended up with no session (session table full).
     void drop_if_idle(Proto p, PubRef pub);
     // The public address of an uplink changed (a new lease: dhcp.cpp), and
@@ -164,6 +214,9 @@ public:
     // endpoint gets no mapping (no_port). Read by the main lcore as well.
     size_t free_ports(Proto p, unsigned up = 0) const { return free_[up][p].count; }
     size_t pool_ports(Proto p, unsigned up = 0) const { return pool_[up][p]; }
+    // A given key for the choice of ports, in place of the one the kernel
+    // gave: for the tests, which want the same ports at every run.
+    void reseed(uint64_t k0, uint64_t k1) { rng_ = Rng(k0, k1); }
     NatStats st;
 
 private:
@@ -172,6 +225,16 @@ private:
         size_t head = 0, count = 0;
         void push(uint16_t p) { v[(head + count++) % v.size()] = p; }
         uint16_t pop() { uint16_t p = v[head]; head = (head + 1) % v.size(); count--; return p; }
+        // The port of a new mapping: one of the free ports, which nobody
+        // outside can tell (RFC 6056). It is taken among the older half of
+        // the queue, so a port that has just been freed still waits for
+        // about half of the free ports to be given out before its turn can
+        // come. The port at the head takes the place of the one chosen.
+        uint16_t pop_random(Rng& r) {
+            const size_t at = (head + r.below(static_cast<uint32_t>((count + 1) / 2))) % v.size();
+            std::swap(v[head], v[at]);
+            return pop();
+        }
     };
     void remove(uint32_t idx);
     size_t fill_pool(unsigned up);  // the free ports of an uplink from the table of owners; returns how many are this worker's
@@ -198,6 +261,8 @@ private:
     std::vector<Session> ses_;
     uint32_t free_head_ = UINT32_MAX;
     uint32_t sess_used_ = 0, maps_used_ = 0;
+    uint32_t in_used_ = 0, in_max_ = 0;  // sessions created from outside: how many, and at most
+    Rng rng_;
     uint32_t cursor_ = 0;
     uint64_t last_tick_ = 0;
 };

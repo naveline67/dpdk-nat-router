@@ -44,6 +44,14 @@ wan-gw 203.0.113.1
 #wan-dhcp-option 60=str:sagem
 #wan-dhcp6-option 16=hex:0000040E0005736167656D
 #wan-pd-hint 56                 # the prefix length asked for
+# The leases, kept in a file from one run to the next: a router that starts
+# again asks for the same address and the same prefix, and uses them for
+# what is left of them while the provider does not answer. The service has
+# the directory /var/lib/natrouter for it.
+#lease-file /var/lib/natrouter/leases
+# Give the address and the prefix back to the provider when the router stops
+# (default off: they are kept for the next start).
+#wan-dhcp-release on
 
 # More networks on the LAN port, each on its own VLAN: VLAN=ADDRESS/LEN[,IPV6/LEN]
 #lan-net 20=192.168.20.1/24

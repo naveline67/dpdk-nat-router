@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 #include <rte_ring.h>
 #include <rte_version.h>
 
+#include "lease.hpp"
 #include "sdnotify.hpp"
 #include "shaper.hpp"
 #include "telemetry.hpp"
@@ -267,7 +269,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.wrong_vlan += s.wrong_vlan;
         t.not_for_us += s.not_for_us; t.spoof += s.spoof; t.unsupported += s.unsupported;
         t.no_mapping += s.no_mapping; t.filtered += s.filtered; t.no_port += s.no_port;
-        t.no_session += s.no_session; t.ttl += s.ttl; t.local_echo += s.local_echo; t.icmp_err += s.icmp_err;
+        t.no_session += s.no_session; t.in_limit += s.in_limit; t.ttl += s.ttl; t.local_echo += s.local_echo; t.icmp_err += s.icmp_err;
         t.too_big += s.too_big; t.frag_out += s.frag_out; t.frag_fwd += s.frag_fwd; t.frag_wait += s.frag_wait;
         sessions += w->nat.sessions_in_use(); mappings += w->nat.mappings_in_use();
         sessions6 += w->fw6.sessions_in_use();
@@ -282,9 +284,9 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
     std::printf("\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
                 t.rx, t.tx, t.tx_drop, t.handoff, t.handoff_wan, t.handoff_drop, t.rss_mismatch, t.hairpin, sessions, mappings);
     std::printf("  drops: not_ip %lu bad_ip %lu bad_csum %lu frag %lu not_for_us %lu spoof %lu unsupported %lu no_mapping %lu "
-                "filtered %lu no_port %lu no_session %lu ttl %lu neigh_miss %lu wrong_vlan %lu too_big %lu\n",
+                "filtered %lu no_port %lu no_session %lu in_limit %lu ttl %lu neigh_miss %lu wrong_vlan %lu too_big %lu\n",
                 t.not_ip, t.bad_ip, t.bad_csum, t.frag, t.not_for_us, t.spoof, t.unsupported, t.no_mapping, t.filtered,
-                t.no_port, t.no_session, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
+                t.no_port, t.no_session, t.in_limit, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
     std::printf("  arp rx %lu req_tx %lu neigh_wait %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
                 t.arp_rx, t.arp_req_tx, t.neigh_wait, t.local_echo, t.icmp_err, t.shaped, t.shape_drop, t.csum_sw);
     // A worker's pool of public ports runs dry on its own, whatever the others
@@ -457,6 +459,25 @@ static void notify_status(unsigned nw, const int* link_up, const uint32_t* link_
     sd_notify(b.c_str());
 }
 
+// Writes the lease file when worker 0 says a lease changed (Shared::leases),
+// or in any case with `now`. A file that cannot be written is said once.
+static void save_leases(const Config& cfg, bool now) {
+    static uint32_t seen = 0;
+    static bool failed = false;
+    const uint32_t gen = g_sh.lease_gen.load(std::memory_order_acquire);
+    if (gen == seen && !now) return;
+    seen = gen;
+    rte_spinlock_lock(&g_sh.status_lock);
+    const Leases l = g_sh.leases;
+    rte_spinlock_unlock(&g_sh.status_lock);
+    std::string err;
+    const bool ok = leases_write(cfg.lease_file, leases_text(cfg, g_sh.mac, l, clock_ms(), time(nullptr)), err);
+    if (!ok && !failed) std::printf("lease file: cannot be written (%s): the leases are not kept for the next start\n", err.c_str());
+    if (ok && failed) std::printf("lease file %s: written again\n", cfg.lease_file.c_str());
+    failed = !ok;
+    std::fflush(stdout);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--version")) {
         std::printf("natrouter " NR_VERSION " (%s)\n", rte_version());
@@ -595,6 +616,8 @@ int main(int argc, char** argv) {
                             up.name.c_str(), up.pd_hint ? (", a /" + std::to_string(up.pd_hint) + " wished for").c_str() : "",
                             up.dhcp6_opts.size());
             if (up.gw6_auto) std::printf("uplink %s: IPv6 gateway learnt from the router advertisements\n", up.name.c_str());
+            if (up.dhcp_release)
+                std::printf("uplink %s: what the provider gave is given back when the router stops\n", up.name.c_str());
         }
     if (cfg.nwan > 1) {
         for (unsigned u = 0; u < cfg.nwan; u++) {
@@ -694,6 +717,22 @@ int main(int argc, char** argv) {
         die(e.what());
     }
 
+    // The leases of the last run, for worker 0 to ask for again (lease.hpp).
+    // The file is written once here, so that a path the router cannot write
+    // to is known now and not at the first lease.
+    if (!cfg.lease_file.empty()) {
+        std::string text;
+        bool missing = false;
+        std::vector<std::string> notes;
+        Leases last;
+        if (leases_read(cfg.lease_file, text, missing)) last = leases_parse(text, cfg, g_sh.mac, clock_ms(), time(nullptr), notes);
+        else if (!missing) notes.push_back("cannot be read");
+        std::printf("lease file %s%s\n", cfg.lease_file.c_str(), missing ? ": none yet" : "");
+        for (const std::string& n : notes) std::printf("lease file: %s\n", n.c_str());
+        workers[0]->restore(last, clock_ms());
+        save_leases(cfg, true);
+    }
+
     Exporter exporter;
     const bool exporting = !cfg.otlp_endpoint.empty();
     if (exporting) {
@@ -773,6 +812,7 @@ int main(int argc, char** argv) {
             std::printf("%s\n", line);
             link_changed = true;
         }
+        if (!cfg.lease_file.empty()) save_leases(cfg, false);
         if (link_changed) notify_status(nw, link_up, link_mbps);
         bool asked = g_print_stats.exchange(false);  // SIGUSR1
         if (asked || (cfg.stats_interval_s && clock_ms() - last >= cfg.stats_interval_s * 1000ull)) {
@@ -812,6 +852,9 @@ int main(int argc, char** argv) {
     }
     sd_notify("STOPPING=1");
     rte_eal_mp_wait_lcore();
+    // What worker 0 said and did on its way out: a lease given back is no longer in the file.
+    for (char line[EventLog::LEN]; g_sh.events.take(line);) std::printf("%s\n", line);
+    if (!cfg.lease_file.empty()) save_leases(cfg, false);
     print_stats(workers, shapers);
     if (exporting) exporter.run(workers, shapers, link_up, link_mbps);  // the final values
     for (unsigned p = 0; p < cfg.nports; p++) rte_eth_dev_stop(cfg.ports[p].id);

@@ -279,6 +279,27 @@ DMZ host), commented out, and `build/natrouter -- --help` lists them all.
   At 0 that worker drops the packets of new inside endpoints (`no_port`
   among the drops); `no_session` is the same for its session table
   (`--max-sessions`). Both should stay at 0.
+- What the router does not let the outside do (SPEC, section 4, "What
+  the outside may not do"):
+  - A packet from the WAN is dropped (`spoof`) when its source is an
+    address of a LAN network, one of the router's own, or 0.x.x.x,
+    127.x.x.x, 224.0.0.0 and above. Private sources pass otherwise. So
+    the gateway and the DHCP server of the provider must not have an
+    address inside one of the LAN networks: choose another LAN network if
+    they do.
+  - The public port of a new flow is chosen at random among the free
+    ports of its worker. Do not expect ports in order, nor the same
+    ports after a restart.
+  - Where a packet from outside may open a flow (`--filtering eif`, a
+    port a host asked for with `--portmap`, an IPv6 `in allow` rule),
+    such flows take at most half of each worker's session table
+    (`--max-sessions`); beyond that their packets are dropped
+    (`in_limit`), and the flows the LAN hosts open go on. `in_limit`
+    growing means someone outside sends to an open port under many
+    source addresses, or that the table is small for the peers a host
+    has. A TCP connection opened from outside is forgotten after 30 s
+    without a packet for as long as the outside has not acknowledged
+    the answer of the LAN host, then it is a connection like any other.
 - The first packets to a neighbour whose address is not resolved yet wait
   for the ARP or neighbour discovery answer, up to 8 per worker and
   neighbour, for 3 s at most. `neigh_wait` counts the packets that waited,
@@ -382,6 +403,8 @@ DMZ host), commented out, and `build/natrouter -- --help` lists them all.
   | `--wan-dhcp6-option CODE=VALUE` (`opt6=`) | the same for DHCPv6 |
   | `--wan-dhcp-prio N` (`dhcp-prio=`) | 802.1p priority (0 to 7) of the DHCP and DHCPv6 messages the router sends, when it is not the priority of the VLAN |
   | `--wan-nd-prio N` (`nd-prio=`) | the same for its ARP and neighbour discovery on the uplink |
+  | `--lease-file PATH` | keep the leases of the uplinks in this file from one run to the next (below). One file for all the uplinks |
+  | `--wan-dhcp-release on` (`dhcp-release=on`) | when the router stops, give the address and the prefix of this uplink back to the provider (default off) |
 
   - A VALUE is made of pieces joined by commas, each `str:TEXT` or
     `hex:BYTES` (colons allowed between bytes): `60=str:sagem`,
@@ -412,8 +435,64 @@ DMZ host), commented out, and `build/natrouter -- --help` lists them all.
     behind any NAT. A renewal of the same address changes nothing.
   - When the delegated prefix changes, the LAN hosts are told at once and
     the old one is advertised as not to be used for two hours.
-  - Not built: PPPoE, an IPv6 address for the uplink itself, the release
-    of the lease at stop (SPEC, section 3, "Addresses from the provider").
+  - From one run to the next, with `--lease-file PATH`. The router
+    writes the leases it holds into that file each time one changes
+    (every renewal moves its end), and reads the file when it starts:
+
+    ```
+    written 1765620000
+    dhcp wan mac 02:11:22:33:44:55 address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 3600 until 1765623600
+    dhcp6 wan duid 00030001021122334455 prefix 2001:db8:aa00::/56 server 000300010200005100ff preferred-until 1765620600 valid-until 1765621200
+    ```
+
+    A router that starts with a lease of its last run asks for the same
+    again before anything else, as a box that restarts does: for the
+    address a REQUEST that names it (`asking for 100.64.3.7 again by
+    DHCP, the address of the last run`), for the prefix a REBIND. Neither
+    is used before the provider has answered.
+    - The provider confirms: the router has its address and its prefix
+      as after any exchange, without a DISCOVER or a SOLICIT.
+    - The provider refuses, or gives another prefix: the router asks
+      from the beginning at once, and the LAN hosts are told for two
+      hours that the prefix of the last run is not to be used (`the
+      prefix ... of the last run is gone, the LAN hosts are told not to
+      use it any more`). Without the file the router would not know
+      which prefix the hosts still have addresses in.
+    - Nobody answers, for 13 s (the address: REQUESTs after 0, 2, 5 and
+      9 s) or 10 s (the prefix, once the address is there): the lease of
+      the last run is used for what is left of it (`no DHCP server
+      answers for 100.64.3.7/22, gateway 100.64.0.1, the lease of the
+      last run: used for what is left of it, 2710 s`), and the router
+      goes on asking, from the beginning and naming what it uses. It
+      ends when it would have ended.
+
+    A lease of the file is left out, and the start says why (`lease
+    file: ...`), when it has run out, when it was given to another MAC
+    address or DHCPv6 client identifier than the uplink has now, when
+    no uplink of that name asks for one, or when the clock of the
+    machine is before the moment the file was written (the times in
+    the file are dates: a machine that starts without the right date
+    cannot tell how old a lease is). The file may be deleted at any
+    time: the next start then asks from the beginning. A file that
+    cannot be written is said once (`lease file: cannot be written
+    ...`) and the router runs on without it. The service has
+    `/var/lib/natrouter` for it (`lease-file /var/lib/natrouter/leases`).
+  - `--wan-dhcp-release on`: when the router stops (SIGTERM, SIGINT,
+    `systemctl stop`), it sends one DHCPRELEASE for the address to the
+    server that leased it and one DHCPv6 RELEASE for the prefix, says so
+    (`uplink wan: 100.64.3.7 given back to the DHCP server 100.64.0.1`),
+    tells the LAN hosts in its last advertisement that the prefix is not
+    to be used any more, and takes the leases out of the lease file: the
+    next start asks from the beginning. It does not wait for an answer.
+    The DHCPRELEASE carries options 54 and 61, and 90 when one is given,
+    and nothing else of `--wan-dhcp-option`; the DHCPv6 RELEASE carries
+    the options given, except an option request. Off by default: every
+    stop then gives up an address and a prefix that the provider may
+    give to someone else, where a router that keeps them comes back with
+    the same ones. Nothing is given back by a router that is killed or
+    ended by the watchdog.
+  - Not built: PPPoE, an IPv6 address for the uplink itself (SPEC,
+    section 3, "Addresses from the provider").
 
   In place of the box of a provider that hands out addresses only to
   what looks like its box, the settings are of this kind (here what
@@ -434,6 +513,7 @@ DMZ host), commented out, and `build/natrouter -- --help` lists them all.
   wan-dhcp6-option 15=hex:002b,str:FSVDSL_livebox.Internet.softathome.Livebox7
   wan-dhcp6-option 16=hex:0000040E0005736167656D
   lan-ip6 pd
+  lease-file /var/lib/natrouter/leases   # the same address and prefix after a restart
   ```
 
   Options 61 and 1 need no line: what the client sends by itself is the
@@ -586,7 +666,7 @@ above).
 | Metric (OpenTelemetry name) | In Prometheus | Attributes |
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
-| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `tx_drop`, `fw_in`, `no_uplink`, `no_addr`, ...) |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `tx_drop`, `fw_in`, `no_uplink`, `no_addr`, ...) |
 | `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
@@ -661,6 +741,10 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
   router and starts it again (`Restart=on-failure`).
 - The router runs as root with the file system read-only (`/run/dpdk`,
   `/dev` and `/sys` apart). Its output goes to the journal line by line.
+- The one directory it may write to is `/var/lib/natrouter`, which
+  systemd makes for it (`StateDirectory=`): the place for the leases of
+  uplinks by DHCP (`lease-file /var/lib/natrouter/leases`, section
+  "Run").
 
 ## Install on another machine
 
@@ -724,6 +808,7 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/uplink.cpp` | several uplinks: which one a LAN host uses, and the watch that tells the alive ones from the dead |
 | `src/portmap.cpp` | port mappings a LAN host asks for: NAT-PMP and PCP requests, answers, announcements |
 | `src/dhcp.cpp` | addresses from the provider: the DHCP client, the DHCPv6 prefix delegation client, the IPv6 gateway learnt from its advertisement |
+| `src/lease.cpp` | the lease file: what the provider gave, kept from one run to the next |
 | `src/frag.hpp` | IPv4 fragments: what a worker remembers of the first fragment of a datagram |
 | `src/steer.hpp` | RSS key construction and which worker owns a packet or an IPv6 flow |
 | `src/neigh.hpp` | shared neighbour caches (ARP and IPv6) |

@@ -25,7 +25,7 @@ echo "== the unit file =="
 # Only what systemd says about this unit; the two programs it names are not installed here.
 OUT=$(systemd-analyze verify "$UNITFILE" 2>&1 | grep -F "$(basename "$UNITFILE")" | grep -v "is not executable")
 if [ -z "$OUT" ]; then ok "systemd-analyze verify finds nothing wrong"; else fail "systemd-analyze verify"; echo "$OUT" | sed 's/^/        /'; fi
-for want in "Type=notify" "WatchdogSec=" "Restart=on-failure" "ExecStartPre=+" "RuntimeDirectory=dpdk"; do
+for want in "Type=notify" "WatchdogSec=" "Restart=on-failure" "ExecStartPre=+" "RuntimeDirectory=dpdk" "StateDirectory=natrouter"; do
     grep -q "^$want" "$UNITFILE" || fail "the unit has no $want"
 done
 

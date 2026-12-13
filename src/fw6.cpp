@@ -34,6 +34,7 @@ Fw6::Fw6(unsigned id, const Config& cfg, int socket) : cfg_(cfg) {
         ses_[i].next_free = free_head_;
         free_head_ = i;
     }
+    in_max_ = cfg.max_sessions / 2;
 }
 
 Fw6::~Fw6() { rte_hash_free(h_); }
@@ -56,8 +57,9 @@ Session6* Fw6::find(const Flow6Key& k, const Session6* guess) {
     return rte_hash_lookup_data(h_, &k, &d) >= 0 ? &ses_[reinterpret_cast<uintptr_t>(d)] : nullptr;
 }
 
-Session6* Fw6::open(const Flow6Key& k, uint64_t now) {
+Session6* Fw6::open(const Flow6Key& k, uint64_t now, bool from_outside) {
     if (Session6* s = find(k)) return s;
+    if (from_outside && outside_full()) { in_full++; return nullptr; }
     if (free_head_ == UINT32_MAX) { table_full++; return nullptr; }
     uint32_t idx = free_head_;
     if (rte_hash_add_key_data(h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(idx))) < 0) {
@@ -66,15 +68,12 @@ Session6* Fw6::open(const Flow6Key& k, uint64_t now) {
     }
     Session6& s = ses_[idx];
     free_head_ = s.next_free;
-    s = Session6{k, 0, 1, UINT32_MAX, now};
+    s = Session6{k, static_cast<uint8_t>(from_outside && k.proto == P_TCP ? S_NEW_IN : 0),
+                 static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), UINT32_MAX, now, 0};
+    in_used_ += from_outside;
     used_++;
     created++;
     return &s;
-}
-
-void Fw6::touch(Session6& s, bool outbound, uint8_t tf, uint64_t now) {
-    track(s.key.proto, s.flags, outbound, tf);
-    s.last_ms = now;
 }
 
 void Fw6::expire(uint64_t now, bool full) {
@@ -90,6 +89,7 @@ void Fw6::expire(uint64_t now, bool full) {
                            static_cast<int64_t>(idle_timeout_ms(cfg_, s.key.proto, s.flags, s.key.remote_port)))
             continue;
         rte_hash_del_key(h_, &s.key);
+        in_used_ -= s.used == U_OUTSIDE;
         s = Session6{};
         s.next_free = free_head_;
         free_head_ = idx;

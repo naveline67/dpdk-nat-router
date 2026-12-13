@@ -81,6 +81,9 @@ struct Uplink : Net {
     // on this uplink, instead of the one of the tag: its DHCP and DHCPv6
     // messages, and its ARP and neighbour discovery messages. -1 = the tag's.
     int8_t dhcp_prio = -1, nd_prio = -1;
+    // At stop, the address and the prefix are given back to the provider
+    // (DHCPRELEASE, DHCPv6 RELEASE) instead of being kept for the next run.
+    bool dhcp_release = false;
     // The MAC address the port of this uplink takes, instead of the card's own.
     bool mac_set = false;
     rte_ether_addr mac{};
@@ -169,6 +172,9 @@ struct Config {
     bool ra = true;                     // send router advertisements on the LAN
     uint32_t ra_interval_s = 200;
     In6 ra_dns{};                       // recursive DNS server announced in the RA; zero = none
+    // Where the leases of the uplinks are kept from one run to the next
+    // (lease.hpp). Empty = they are not: every start asks from the beginning.
+    std::string lease_file;
     // Some address comes from the provider while the router runs (an uplink
     // with dhcp, dhcp6 or gw6_auto): worker 0 runs the clients (dhcp.cpp).
     bool dyn = false;

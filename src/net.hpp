@@ -22,7 +22,7 @@ constexpr unsigned MAX_PORTS = 8;
 // so alignment and packed-struct rules never matter).
 enum : unsigned {
     IPH_TOTLEN = 2, IPH_FRAG = 6, IPH_TTL = 8, IPH_PROTO = 9, IPH_CSUM = 10, IPH_SRC = 12, IPH_DST = 16,
-    TCP_FLAGS = 13, TCP_CSUM = 16, UDP_CSUM = 6,
+    TCP_SEQ = 4, TCP_ACKNO = 8, TCP_FLAGS = 13, TCP_CSUM = 16, UDP_CSUM = 6,
     ICMP_TYPE = 0, ICMP_CSUM = 2, ICMP_ID = 4,  // the same three offsets hold for ICMPv6
     V6_PLEN = 4, V6_NH = 6, V6_HLIM = 7, V6_SRC = 8, V6_DST = 24, V6_HDR = 40,
 };

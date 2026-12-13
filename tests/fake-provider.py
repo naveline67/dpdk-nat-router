@@ -20,6 +20,10 @@ STATE_DIR holds what the test changes while this runs:
   addr4     the IPv4 address leased (a renewal of another one is refused)
   prefix6   the prefix delegated, "ADDR/LEN" (a renewal of another one takes
             it back and gives this one)
+  lease4    how long the address is leased for, in seconds (without the
+            file: 20, so that the renewal comes after 10)
+  life6     "T1 T2 PREFERRED VALID" of the delegation, in seconds (without
+            the file: 10 16 20 40)
 and what it reads:
   log       one JSON object per line for every message of the box
 """
@@ -29,9 +33,7 @@ IFACE, VLAN, BOX_MAC, STATE = sys.argv[1], int(sys.argv[2]), sys.argv[3].lower()
 BOX = bytes.fromhex(BOX_MAC.replace(":", ""))
 SERVER4 = socket.inet_aton("100.64.0.1")
 MASK4 = socket.inet_aton("255.255.252.0")
-LEASE4 = 20                       # seconds: the renewal comes after 10
 LL = socket.inet_pton(socket.AF_INET6, "fe80::1")
-T1, T2, PREFERRED, VALID = 10, 16, 20, 40
 SERVER_DUID = bytes.fromhex("000300010200005100ff")
 BOX_CLASS = b"FSVDSL_livebox.Internet.softathome.Livebox7"
 AUTH = bytes.fromhex(os.environ.get("AUTH_HEX", ""))
@@ -48,6 +50,15 @@ def say(**kw):
 def state(name):
     with open(os.path.join(STATE, name)) as f:
         return f.read().strip()
+
+
+def numbers(name, default):
+    """The numbers of a state file, or the default while there is no such file."""
+    try:
+        v = [int(x) for x in state(name).split()]
+    except (OSError, ValueError):
+        return default
+    return v if len(v) == len(default) else default
 
 
 def csum(data):
@@ -90,7 +101,7 @@ def dhcp4_reply(req, kind, yiaddr, to_everyone):
     b[236:240] = bytes.fromhex("63825363")
     opts = bytes([53, 1, kind, 54, 4]) + SERVER4
     if kind != 6:
-        opts += bytes([51, 4]) + struct.pack("!I", LEASE4) + bytes([1, 4]) + MASK4 + bytes([3, 4]) + SERVER4
+        opts += bytes([51, 4]) + struct.pack("!I", numbers("lease4", [20])[0]) + bytes([1, 4]) + MASK4 + bytes([3, 4]) + SERVER4
         opts += bytes([6, 4]) + SERVER4
     b += opts + b"\xff"
     dst = b"\xff\xff\xff\xff" if to_everyone else yiaddr
@@ -198,9 +209,10 @@ def dhcp6(frame, prio, ip):
     inside = b""
     if kind != 1 and named and named != "%s/%s" % (socket.inet_ntop(socket.AF_INET6, prefix), plen):
         inside += opt6(26, struct.pack("!IIB", 0, 0, ia[24]) + ia[25:41])     # taken back
-    inside += opt6(26, struct.pack("!IIB", PREFERRED, VALID, int(plen)) + prefix)
+    t1, t2, preferred, valid = numbers("life6", [10, 16, 20, 40])
+    inside += opt6(26, struct.pack("!IIB", preferred, valid, int(plen)) + prefix)
     body = bytes([2 if kind == 1 else 7]) + xid + opt6(1, opts[1]) + opt6(2, SERVER_DUID)
-    body += opt6(25, ia[0:4] + struct.pack("!II", T1, T2) + inside)
+    body += opt6(25, ia[0:4] + struct.pack("!II", t1, t2) + inside)
     send(frame[6:12], 0x86dd, udp6(LL, ip[8:24], 547, 546, body))
 
 

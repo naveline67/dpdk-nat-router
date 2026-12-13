@@ -177,9 +177,10 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
                     Verdict v = pr == P_ICMP ? V_NONE : c.fw.judge6(FW_IN, pr, src, rp, dst, ip);
                     if (v != V_ALLOW) return drop(m, v == V_DENY ? st.fw_in : st.filtered);
                 }
-                if (!(s = fw6.open(f.k, now_))) return drop(m, st.no_session);
+                if (!(s = fw6.open(f.k, now_, side == WAN)))
+                    return drop(m, side == WAN && fw6.outside_full() ? st.in_limit : st.no_session);
             }
-            fw6.touch(*s, side == LAN, f.k.proto == P_TCP ? p.l4[TCP_FLAGS] : 0, now_);
+            fw6.touch(*s, side == LAN, p.l4, now_);
         }
     }
     forward6(m, p, side);

@@ -116,6 +116,11 @@ struct Shared {
     rte_spinlock_t status_lock = RTE_SPINLOCK_INITIALIZER;
     char status4[MAX_WAN][96] = {};
     char status6[160] = {};
+    // What the provider gave, for the lease file (lease.hpp): written by
+    // worker 0 under status_lock, and lease_gen moves each time. The main
+    // lcore writes the file, since a worker never does.
+    Leases leases;
+    std::atomic<uint32_t> lease_gen{0};
     TxFn tx = nullptr;
     void* tx_ctx = nullptr;
     std::atomic<bool> stop{false};
@@ -152,6 +157,9 @@ struct WorkerStats {
     uint64_t csum_sw = 0;       // IPv4 headers whose checksum was computed here, for want of a "good" from the NIC
     uint64_t wrong_vlan = 0;    // received with tags that are not those of a network of the port
     uint64_t no_mapping = 0, filtered = 0, no_port = 0, no_session = 0, ttl = 0;
+    // New flows from outside refused because the sessions created from
+    // outside already fill their share of the worker's table (Nat::session).
+    uint64_t in_limit = 0;
     // Several uplinks. no_uplink: from a host a rule ties to one uplink only,
     // while that uplink is dead. failover: mappings moved to another uplink.
     // probe_tx: echo requests sent to watch the uplinks.
@@ -194,6 +202,11 @@ public:
     void sync() { if (unlikely(gen_ != sh_.gen.load(std::memory_order_acquire))) resync(); }
     const Dhcp4& dhcp4(unsigned up) const { return dyn_->v4[up]; }  // worker 0 of a router with Config::dyn
     const Dhcp6& dhcp6() const { return dyn_->v6; }
+    // Worker 0, from one run to the next (dhcp.cpp): the leases of the last
+    // run, given before the first round; and at stop, what the provider gave
+    // is given back on the uplinks that ask for it.
+    void restore(const Leases& l, uint64_t now_ms);
+    void release(uint64_t now_ms);
     int run();                                   // lcore entry: loops until Shared::stop
 
     Nat nat;
@@ -285,12 +298,16 @@ private:
     void dhcp4_run(unsigned up);
     bool dhcp4_send(unsigned up, uint8_t type);
     void dhcp4_start(unsigned up, uint64_t delay_ms);
+    void dhcp4_saved(unsigned up);
     void wan4_set(unsigned up, rte_be32_t ip, rte_be32_t mask, rte_be32_t gw);
     void dhcp6_in(rte_mbuf* m);
     void dhcp6_run();
     void dhcp6_send(uint8_t type);
     void dhcp6_start(uint64_t delay_ms);
+    void dhcp6_saved();
     void pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s);
+    void pd_old(const In6& prefix, uint8_t plen);
+    Leases leases_now() const;
     void ra_in(rte_mbuf* m);
     void send_rs(unsigned up);
     void gw6_set(const In6& gw);
@@ -315,6 +332,20 @@ private:
     // nearly every destination, which then skips the comparisons with each.
     static uint64_t own_bit(rte_be32_t a) { return 1ull << ((a * 0x9E3779B1u) >> 26); }
     bool maybe_own(rte_be32_t a) const { return own_ & own_bit(a); }
+    // May a packet that a WAN port received have this source address? Not an
+    // address of a LAN network, not one of the router's own, and not one
+    // that no host can have: 0.0.0.0/8, 127.0.0.0/8, 224.0.0.0 and above
+    // (RFC 3704). Private ranges pass: the network outside may well use them.
+    //
+    // Nearly every packet is settled by its first byte: src_top_ has a bit
+    // for each first byte that such an address can have (resync makes it),
+    // and only an address with one of those is compared with the networks.
+    bool outside_src(rte_be32_t a) const {
+        const unsigned top = rte_be_to_cpu_32(a) >> 24;
+        if (likely(!(src_top_[top >> 6] >> (top & 63) & 1))) return true;
+        if (top == 0 || top == 127 || top >= 224 || sh_.cfg.on_lan(a)) return false;
+        return !(sh_.cfg.wan_ip(a) || sh_.cfg.nat_up(a) >= 0);
+    }
     // Where the neighbours of a network are kept (neigh.hpp).
     static unsigned link_of(Side side, unsigned net) { return side == LAN ? 0 : 1 + net; }
     // The uplink the mapping of an inside endpoint belongs on now (uplink.cpp).
@@ -406,6 +437,7 @@ private:
     std::unique_ptr<Dyn> dyn_;           // worker 0 of a router with Config::dyn: the clients
     struct OnPort { rte_ether_addr mac; uint8_t port; uint8_t pad; };
     OnPort on_[2][MAX_LAN] = {};  // [side][network]: built once, by the constructor
+    uint64_t src_top_[4] = {};    // outside_src(): one bit per first byte of an address
     uint64_t own_ = 0;            // maybe_own(): one bit per address of the router      // worker 0
     uint64_t watch_next_ = 0;
 };

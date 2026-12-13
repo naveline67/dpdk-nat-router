@@ -37,7 +37,8 @@ static void usage(const char* prog) {
         "                                         ip=dhcp instead of both: address and gateway from the provider\n"
         "                            mac=AA:BB:CC:DD:EE:FF  MAC address the port takes instead of the card's own\n"
         "                            opt=CODE=VALUE opt6=CODE=VALUE  options the DHCP / DHCPv6 client sends (see\n"
-        "                                         --wan-dhcp-option); dhcp-prio=N nd-prio=N (see --wan-dhcp-prio)\n"
+        "                                         --wan-dhcp-option); dhcp-prio=N nd-prio=N (see --wan-dhcp-prio);\n"
+        "                                         dhcp-release=on (see --wan-dhcp-release)\n"
         "                            dhcp6=on pd-hint=LEN gw6=auto   IPv6 from the provider (see --wan-dhcp6)\n"
         "                            vlan=VLAN nat=A.B.C.D               tag of the link, public address for NAT\n"
         "                            priority=N   1-255, default 1: among the uplinks found alive, those\n"
@@ -76,6 +77,13 @@ static void usage(const char* prog) {
         "                          whatever the priority of the WAN VLAN tag (default: the one of the tag).\n"
         "                          Needs --wan-vlan: the priority is carried by the tag\n"
         "  --wan-nd-prio N         the same for its ARP and neighbour discovery messages on the WAN\n"
+        "  --wan-dhcp-release on|off\n"
+        "                          when the router stops, give the address and the prefix back to the provider\n"
+        "                          (DHCPRELEASE, DHCPv6 RELEASE) instead of keeping them for the next start\n"
+        "                          (default off)\n"
+        "  --lease-file PATH       keep the leases of the uplinks in this file from one run to the next: the\n"
+        "                          router then asks for the same address and prefix again when it starts, and\n"
+        "                          uses them for what is left of them when the provider does not answer\n"
         "  --lan-vlan VLAN         802.1Q VLAN of the LAN network of --lan-ip (default: untagged frames)\n"
         "  --wan-vlan VLAN         802.1Q VLAN of the WAN side (default: untagged frames)\n"
         "                          VLAN is [OUTER.]ID[:PRIO]: ID 1-4094; PRIO 0-7 is the priority written\n"
@@ -394,6 +402,7 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
         else if (k == "pd-hint") { ok = parse_u32(x, n) && (n == 0 || (n >= 48 && n <= 64)); if (ok) u->pd_hint = static_cast<uint8_t>(n); }
         else if (k == "dhcp-prio") ok = parse_prio(x, u->dhcp_prio);
         else if (k == "nd-prio") ok = parse_prio(x, u->nd_prio);
+        else if (k == "dhcp-release") ok = parse_onoff(x, u->dhcp_release);
         else if (k == "gw6" && val == "auto") { ok = u->gw6_auto = true; u->gw6 = In6{}; }
         else if (k == "gw") ok = parse_ip(x, u->gw);
         else if (k == "nat") ok = parse_ip(x, u->nat_ip);
@@ -414,7 +423,7 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
 enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UDPD, TCPE, TCPT, ICMPT,
        MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
        LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
-       WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO,
+       WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO, DHCPREL, LEASEFILE,
        CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
@@ -446,7 +455,8 @@ static const option opts[] = {
     {"wan-mac", required_argument, nullptr, WANMAC}, {"wan-dhcp-option", required_argument, nullptr, DHCPOPT},
     {"wan-dhcp6", required_argument, nullptr, DHCP6}, {"wan-dhcp6-option", required_argument, nullptr, DHCP6OPT},
     {"wan-pd-hint", required_argument, nullptr, PDHINT}, {"wan-dhcp-prio", required_argument, nullptr, DHCPPRIO},
-    {"wan-nd-prio", required_argument, nullptr, NDPRIO},
+    {"wan-nd-prio", required_argument, nullptr, NDPRIO}, {"wan-dhcp-release", required_argument, nullptr, DHCPREL},
+    {"lease-file", required_argument, nullptr, LEASEFILE},
     {"config", required_argument, nullptr, CONFIG},
     {"help", no_argument, nullptr, HELP},
     {nullptr, 0, nullptr, 0}};
@@ -472,7 +482,7 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     Uplink* wan = nullptr;
     switch (id) {
     case WANP: case WANIP: case GW: case NATIP: case UP: case DOWN: case WANIP6: case GW6: case WANVLAN:
-    case WANMAC: case DHCPOPT: case DHCP6: case DHCP6OPT: case PDHINT: case DHCPPRIO: case NDPRIO:
+    case WANMAC: case DHCPOPT: case DHCP6: case DHCP6OPT: case PDHINT: case DHCPPRIO: case NDPRIO: case DHCPREL:
         if (!(wan = uplink_named(c, "wan", true))) return bad("too many uplinks");
         break;
     default: break;
@@ -498,6 +508,11 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     }
     case DHCPPRIO: if (!parse_prio(v, wan->dhcp_prio)) return bad("0 to 7"); break;
     case NDPRIO: if (!parse_prio(v, wan->nd_prio)) return bad("0 to 7"); break;
+    case DHCPREL: if (!parse_onoff(v, wan->dhcp_release)) return bad(); break;
+    case LEASEFILE:
+        if (!*v) return bad("a path");
+        c.lease_file = v;
+        break;
     case GW: if (!parse_ip(v, wan->gw)) return bad(); break;
     case NATIP: if (!parse_ip(v, wan->nat_ip)) return bad(); break;
     case UPLINK: if (!parse_uplink(v, c, err)) return bad(err); break;
@@ -806,6 +821,11 @@ bool parse_args(int argc, char** argv, Config& c) {
             std::fprintf(stderr, "uplink %s: --wan-dhcp-prio without DHCP or DHCPv6 on the uplink\n", u.name.c_str());
             return false;
         }
+        if (u.dhcp_release && !u.dhcp && !u.dhcp6) {
+            std::fprintf(stderr, "uplink %s: --wan-dhcp-release (dhcp-release=on) without DHCP or DHCPv6 on the uplink\n",
+                         u.name.c_str());
+            return false;
+        }
         // The answers of the DHCP server come to UDP port 68 of the address it gave.
         if (u.dhcp && (c.nat_port_first <= 68 || c.snat.reserved(i, P_UDP, 68))) {
             std::fprintf(stderr, "uplink %s takes its address by DHCP: UDP port 68 is the client's, keep it out of "
@@ -837,6 +857,14 @@ bool parse_args(int argc, char** argv, Config& c) {
         if (!u.nat_ip) c.wan[i].nat_ip = u.ip;
         if (u.dhcp6 && u.gw6.zero()) c.wan[i].gw6_auto = true;
         c.dyn = c.dyn || u.dhcp || u.dhcp6 || c.wan[i].gw6_auto;
+    }
+    if (!c.lease_file.empty()) {
+        bool leases = false;
+        for (unsigned i = 0; i < c.nwan; i++) leases = leases || c.wan[i].dhcp || c.wan[i].dhcp6;
+        if (!leases) {
+            std::fprintf(stderr, "--lease-file: no uplink takes an address by DHCP or a prefix by DHCPv6, there is no lease to keep\n");
+            return false;
+        }
     }
     std::string perr;
     if (!c.build_ports(perr)) {
