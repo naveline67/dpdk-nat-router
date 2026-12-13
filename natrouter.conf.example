@@ -16,6 +16,13 @@
 eal -l 0-5
 eal -a 0000:04:00.0 -a 0000:04:00.1
 
+# Memory: the EAL takes hugepages, about 250 MB for four workers and the
+# shaper with the default buffers. The service reserves them before each
+# start; by hand, see "Hugepages" in docs/MANUAL.md. The line below does
+# without them, for a first try at low rates on a machine that has none:
+# the packet path is then slower and VFIO allows about 250 MB in all.
+#eal --no-huge -m 240 --iova-mode=va --in-memory
+
 lan-port 0                  # a port number, or a device name such as 0000:04:00.0
 wan-port 1
 workers 4

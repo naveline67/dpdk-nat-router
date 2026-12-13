@@ -19,11 +19,15 @@
 #   sudo tests/live-two-port-test.sh LAN_PCI WAN_PCI HOST_IF WAN_IP/LEN GATEWAY OUT_IP [LCORES [router options]]
 #   sudo tests/live-two-port-test.sh 0000:04:00.0 0000:04:00.1 enp0s20f0u5 192.168.1.250/24 192.168.1.1 192.168.1.251
 #
+# With HUGE=1 in the environment (sudo HUGE=1 tests/live-two-port-test.sh ...)
+# the router takes the machine's hugepages, as it does in service; without,
+# it runs on ordinary memory, which any machine has.
+#
 # Both ports must already be bound to vfio-pci. WAN_IP (the router) and OUT_IP
 # (the outside host) must be two free addresses of the WAN network.
 set -u
 export LC_ALL=C
-[ $# -ge 6 ] || { sed -n '2,24p' "$0"; exit 2; }
+[ $# -ge 6 ] || { sed -n '2,27p' "$0"; exit 2; }
 LANPCI=$1; WANPCI=$2; HOSTIF=$3; WANCIDR=$4; GW=$5; OUTIP=$6; LCORES=${7:-2-6}
 WANIP=${WANCIDR%/*}
 BIN=$(dirname "$0")/../build/natrouter
@@ -275,8 +279,10 @@ ip -n nr-out -6 route add $L6::/64 via $W6
 $OUT python3 "$TMP/blast.py" server "$OUTIP" 5201 & SRV_PIDS=$!
 $OUT python3 "$TMP/blast.py" server $H6 5201 & SRV_PIDS="$SRV_PIDS $!"
 
-# No hugepages: VFIO then allows about 250 MB, hence the small session table.
-"$BIN" -l "$LCORES" --no-huge -m 240 --iova-mode=va --in-memory --no-telemetry --log-level 5 \
+# Without hugepages VFIO allows about 250 MB, hence the small session table.
+# With HUGE=1 the EAL takes hugepages, which must be free (about 250 MB).
+MEM="--no-huge -m 240 --iova-mode=va"; [ "${HUGE:-0}" = 1 ] && MEM=
+"$BIN" -l "$LCORES" $MEM --in-memory --no-telemetry --log-level 5 \
     -a "$LANPCI" -a "$WANPCI" -- \
     --lan-port "$LANPCI" --wan-port "$WANPCI" --lan-ip $LANNET.1/24 --wan-ip "$WANCIDR" --wan-gw "$GW" \
     --lan-ip6 $L6::1/64 --wan-ip6 $W6/64 --wan-gw6 $H6 --ra off \

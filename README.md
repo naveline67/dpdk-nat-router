@@ -52,6 +52,7 @@ configuration and start:
 ip route show default      # must NOT be a port you are about to bind
 sudo modprobe vfio-pci
 sudo dpdk-devbind.py -b vfio-pci 0000:04:00.0 0000:04:00.1
+echo 256 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages   # 512 MB of hugepages
 
 cp natrouter.conf.example natrouter.conf     # then edit it
 sudo build/natrouter -- --config natrouter.conf
@@ -74,11 +75,19 @@ shape-down 900
 In the statistics it prints, `rss_mismatch` must stay at 0: that is the
 proof that the card steers as the router expects.
 
+The router takes its memory from hugepages (about 250 MB). The line above
+reserves them until the next boot; the manual has the lasting way, and
+the way to run without any ("Hugepages" in [docs/MANUAL.md](docs/MANUAL.md)).
+
 ## Where it stands
 
 - The steering and the two-port router are verified on an Intel X710, at
   1 Gbit/s. Other cards should work when they take an RSS key and a
   redirection table; run `build/hw-steer-test` on them first.
+- Speed, from the benchmark of the packet path (`build/bench`, one core of
+  a Xeon w7-2595X, no card in it): 39 to 67 ns per packet of an established
+  flow with hugepages, about 10 ns more without. Not measured on a card
+  above 1 Gbit/s.
 - Several uplinks and the DHCP clients have only run on TAP devices so far,
   never on a real card or against a real provider.
 - Not built: PPPoE, UPnP IGD.

@@ -1,7 +1,7 @@
 // Packet-path benchmark. Runs the real worker code on one core, on synthetic
 // traffic of established flows, with no NIC, no root and no hugepages:
 //
-//   build/bench [lcore] [nocsum] [instr]   (default lcore 3)
+//   build/bench [lcore] [nocsum] [instr] [huge]   (default lcore 3)
 //
 // The frames carry what the X710 writes in a received buffer: "IPv4 header
 // checksum good" and the packet type. With "nocsum" they carry no verdict, as
@@ -21,8 +21,14 @@
 // (timed). 8192 packets do not fit in the L1 cache, so the worker finds each
 // packet in L2 or L3, about where a NIC leaves a received packet. Flows are
 // picked at random, so with many flows the NAT tables are out of the caches
-// as well. Without hugepages the big tables also miss in the TLB, which makes
-// the last rows worse than on a router started with hugepages.
+// as well.
+//
+// With "huge" the EAL takes its memory (the buffers and the hash tables) from
+// the machine's hugepages, as a router started without --no-huge does; they
+// must be free (512 pages of 2 MB), root is not needed. Without it, from
+// ordinary memory, which is what the reference numbers of the SPEC were
+// measured with. The session and mapping arrays are ordinary memory either
+// way, in the router as here.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -231,19 +237,25 @@ struct Bench {
 
 int main(int argc, char** argv) {
     std::string lcore = argc > 1 ? argv[1] : "3";
-    bool instr = false;
+    bool instr = false, huge = false;
     for (int i = 2; i < argc; i++) {
         if (std::string(argv[i]) == "nocsum") g_nic_csum = false;
         else if (std::string(argv[i]) == "instr") instr = true;
+        else if (std::string(argv[i]) == "huge") huge = true;
+        else die("usage: bench [lcore] [nocsum] [instr] [huge]");
     }
-    const char* eal[] = {"bench", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry", "-l", lcore.c_str(),
-                         "-m", "1024", "--log-level", "5"};
-    if (rte_eal_init(RTE_DIM(eal), const_cast<char**>(eal)) < 0) die("EAL init failed");
+    std::vector<const char*> eal{"bench", "--no-pci", "--in-memory", "--no-telemetry", "-l", lcore.c_str(),
+                                 "-m", "1024", "--log-level", "5"};
+    if (!huge) eal.push_back("--no-huge");
+    if (rte_eal_init(static_cast<int>(eal.size()), const_cast<char**>(eal.data())) < 0)
+        die(huge ? "EAL init failed (are 512 hugepages of 2 MB free?)" : "EAL init failed");
     g_pool = rte_pktmbuf_pool_create("bench_pool", 16383, 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     if (!g_pool || !shaper_register_meta()) die("pool setup failed");
     const double ns_per_cycle = 1e9 / static_cast<double>(rte_get_tsc_hz());
-    std::printf("lcore %s, %u packets per round, median of %u rounds, bursts of %u, IPv4 header checksum verified by %s\n",
-                lcore.c_str(), ROUND, ROUNDS, BURST, g_nic_csum ? "the NIC" : "the worker");
+    std::printf("lcore %s, %u packets per round, median of %u rounds, bursts of %u, IPv4 header checksum verified by %s, "
+                "EAL memory in %s\n",
+                lcore.c_str(), ROUND, ROUNDS, BURST, g_nic_csum ? "the NIC" : "the worker",
+                huge ? "hugepages" : "ordinary pages (no hugepages)");
     {   // The clock a worker reads once per loop.
         uint64_t sum = 0, t0 = rte_rdtsc();
         for (unsigned i = 0; i < 10000000; i++) sum += clock_ms();

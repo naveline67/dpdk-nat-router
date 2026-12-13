@@ -6,10 +6,13 @@
 #   sudo tests/live-wan-test.sh PCI_ADDR WAN_IP/LEN GATEWAY [LCORES [router options]]
 #   sudo tests/live-wan-test.sh 0000:04:00.1 192.168.1.250/24 192.168.1.1
 #
+# With HUGE=1 in the environment (sudo HUGE=1 tests/live-wan-test.sh ...) the
+# router takes the machine's hugepages; without, it runs on ordinary memory.
+#
 # The port must already be bound to vfio-pci. WAN_IP must be a free address.
 set -u
 export LC_ALL=C
-[ $# -ge 3 ] || { sed -n '2,9p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,12p' "$0"; exit 2; }
 PCI=$1; WANIP=$2; GW=$3; LCORES=${4:-2-6}
 BIN=$(dirname "$0")/../build/natrouter
 TMP=$(mktemp -d); FAILS=0; ROUTER_PID=
@@ -30,8 +33,10 @@ NS="ip netns exec nr-lan"
 
 ip netns del nr-lan 2>/dev/null; ip netns add nr-lan; ip -n nr-lan link set lo up
 mkdir -p /etc/netns/nr-lan; echo "nameserver 1.1.1.1" >/etc/netns/nr-lan/resolv.conf
-# No hugepages: VFIO then allows about 250 MB, hence the small session table.
-"$BIN" -l "$LCORES" --no-huge -m 240 --iova-mode=va --in-memory --no-telemetry --log-level 5 \
+# Without hugepages VFIO allows about 250 MB, hence the small session table.
+# With HUGE=1 the EAL takes hugepages, which must be free (about 250 MB).
+MEM="--no-huge -m 240 --iova-mode=va"; [ "${HUGE:-0}" = 1 ] && MEM=
+"$BIN" -l "$LCORES" $MEM --in-memory --no-telemetry --log-level 5 \
     -a "$PCI" --vdev net_tap0,iface=nrtap-lan -- \
     --lan-port net_tap0 --wan-port "$PCI" --lan-ip 192.168.77.1/24 --wan-ip "$WANIP" --wan-gw "$GW" \
     --max-sessions 65536 --stats-interval 0 "${@:5}" >"$TMP/router.log" 2>&1 &

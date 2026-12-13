@@ -57,7 +57,8 @@ meson configure build -Db_lto=true -Db_ndebug=true
 
 ```sh
 ./build/unit-tests              # no privileges, no hugepages, no NIC
-./build/bench [LCORE] [instr]   # cost of the packet path per packet, no NIC; instr: in instructions (SPEC, section 3)
+./build/bench [LCORE] [instr] [huge]   # cost of the packet path per packet, no NIC; instr: in instructions;
+                                # huge: with the EAL's memory in hugepages, as in a router (SPEC, section 3)
 sudo tests/e2e-netns.sh         # real traffic through TAP devices and network namespaces
 sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sharing, rules, failover, failback
 sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation, against a made-up provider (3 minutes)
@@ -130,8 +131,11 @@ once, saying so, when the LAN host cannot reach the LAN port. Nothing is
 configured on the host interface itself, and the machine's firewall is not
 in the path. Results on the X710: SPEC, section 8, item 1.
 
-`--no-huge -m 200` is for a machine whose hugepages are taken (here, by a
-VM). Without hugepages VFIO limits DPDK to about 250 MB.
+`--no-huge -m 200` runs the EAL on ordinary memory, so that these tests
+work on a machine that has no hugepages; VFIO then limits DPDK to about
+250 MB. The two live tests take the machine's hugepages instead when
+`HUGE=1` is in their environment (`sudo HUGE=1 tests/live-two-port-test.sh
+...`). The router itself should have them: see "Hugepages" under "Run".
 
 The end-to-end test creates two namespaces (`nr-lan`, `nr-wan`), runs the
 router between them and removes everything when it ends. It does not touch
@@ -213,6 +217,36 @@ stats-interval 0                             # statistics only on SIGUSR1 and at
 
 `natrouter.conf.example` has the remaining settings (IPv6, jumbo frames, the
 DMZ host), commented out, and `build/natrouter -- --help` lists them all.
+
+**Hugepages.** The EAL takes its memory (the packet buffers, the hash
+tables, the rings, the driver's memory) from the machine's hugepages
+unless told `--no-huge`: about 250 MB for four workers and the shaper with
+the default buffers, more with jumbo frames, more workers or more buffers.
+The service reserves them itself ("Run as a service"). By hand:
+
+```sh
+grep Huge /proc/meminfo                  # what the machine has: HugePages_Total, HugePages_Free
+
+# 256 pages of 2 MB = 512 MB, until the next boot
+echo 256 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+
+# the same at every boot, when the memory is still easy to find
+echo 'vm.nr_hugepages = 256' | sudo tee /etc/sysctl.d/40-natrouter-hugepages.conf
+sudo sysctl --system
+
+dist/natrouter-hugepages status natrouter.conf   # the pools, and what the service would add for this file
+```
+
+- The pool is the machine's: where another program takes hugepages, add
+  its share to the number. On a machine that has been up for long the
+  kernel may give fewer pages than asked: read the number back.
+- Add `eal --in-memory` when the router is started by hand, so that it
+  leaves no page files behind in `/dev/hugepages`.
+- Without any hugepages, `eal --no-huge -m 240 --iova-mode=va --in-memory`
+  runs the router on ordinary memory. That is for a first try at low
+  rates: VFIO then allows about 250 MB in all, and the packet path is
+  slower, by 8 to 10 ns per packet in the benchmark, where it costs 39 to
+  67 ns with hugepages (SPEC, section 3).
 
 - One setting per line: its name, then its value up to the end of the
   line. A `#` at the start of a line or after a space starts a comment. A

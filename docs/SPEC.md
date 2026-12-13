@@ -1001,11 +1001,41 @@ Checked with the new defaults: the unit tests, the three end-to-end tests
 on TAP devices and the package build (section 9). Not run again: anything
 on the X710.
 
+Hugepages (2026-12-13). Every number above was measured with the EAL on
+ordinary memory (`--no-huge`), which is not how a router in service runs.
+`build/bench LCORE huge` gives the EAL the machine's hugepages instead:
+the packet buffers and the hash tables are then on 2 MB pages; the session
+and mapping arrays are ordinary memory either way, in the router as in
+the benchmark. Same build, same day, without → with (the median of three
+runs each, which agree within 2 ns):
+
+| Flows | IPv4 LAN to WAN | IPv4 WAN to LAN | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| 1,000 | 55.8 → 46.9 | 48.7 → 38.9 | 58.6 → 50.5 | 60.8 → 50.5 |
+| 60,000 | 61.1 → 51.5 | 52.6 → 42.9 | 63.0 → 55.0 | 64.7 → 54.7 |
+| 960,000 | 66.1 → 55.9 | 56.9 → 46.7 | 74.6 → 67.0 | 74.7 → 64.8 |
+
+8 to 10 ns per packet in every cell, for the same instructions per packet
+(1265.6, 1000.2, 1271.3 and 1245.3 both ways): what is saved is the
+translation of addresses, not work. The gain is the same with 1,000 flows
+as with 960,000, so it is not the size of the tables that makes it; which
+part comes from the buffers and which from the hash tables was not
+separated. To compare a change with the reference numbers of this
+section, run the benchmark without `huge`, as they were. The router
+itself started with hugepages and without root on two null devices (four
+workers and the shaper, default buffers) takes 122 pages of 2 MB and
+gives them all back when it ends. On the X710, the two-port live test
+with hugepages (`HUGE=1`) passed the same day, every check: TCP at 928
+and 927 Mbit/s (IPv6 912), `rss_mismatch` 0, `rx missed` 0, no drop
+counter moved. At the 1 Gbit/s of the switch that shows the router
+works on the card with hugepages, not what they gain there. Not run
+with them: the one-cable live test and `hw-steer-test`.
+
 What these numbers are not: a throughput of the router. The benchmark has
-no NIC in it (no driver, no buffer recycling), it runs without hugepages,
-so the big tables also miss in the TLB, and its packets sit in the L2 or L3
-cache when the worker reaches them, about where a NIC leaves them. Not
-verified on the X710: that it marks the buffers as its driver's source says
+no NIC in it (no driver, no buffer recycling), and its packets sit in the
+L2 or L3 cache when the worker reaches them, about where a NIC leaves
+them. Not verified on the X710: that it marks the buffers as its driver's
+source says
 (`csum_sw` will tell), the bulk freeing, and any gain in packets per second
 (section 8, item 1).
 
