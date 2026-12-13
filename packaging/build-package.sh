@@ -208,7 +208,7 @@ built for: linux x86-64, instruction set $MARCH (the processor must have at leas
 linked statically with DPDK $DPDK_VERSION; drivers: $DRIVERS
 source revision: ${NATROUTER_REV:-$(git -C "$SRC" describe --always --dirty 2>/dev/null || echo unknown)}
 compiler: $(gcc --version | head -1)
-install: sudo ./install.sh   (then see /usr/local/share/doc/natrouter/README.md, "Install on another machine")
+install: sudo ./install.sh   (then see /usr/local/share/doc/natrouter/MANUAL.md, "Install on another machine")
 INFO
 tar -C "$W/stage" --owner=0 --group=0 --numeric-owner -czf "$W/out/$NAME.tar.gz" "$NAME"
 ( cd "$W/out" && sha256sum "$NAME.tar.gz" >"$NAME.tar.gz.sha256" )

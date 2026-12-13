@@ -1,5 +1,5 @@
 # Alert rules for a Prometheus server that receives the router's metrics
-# (README, "Telemetry"). They watch the two ways a NAT worker runs out of
+# (docs/MANUAL.md, "Telemetry"). They watch the two ways a NAT worker runs out of
 # room for new flows. Name this file under rule_files: in prometheus.yml and
 # reload the server; `promtool check rules` verifies it.
 #

@@ -284,7 +284,7 @@ struct Named {
     const char* name;
 };
 // The value of "reason" or "kind" is the name the counter has in the printed
-// statistics, so that one description (README, "Reading a run") serves both.
+// statistics, so that one description (docs/MANUAL.md, "Run") serves both.
 const Named DROPS[] = {
     {&WorkerStats::tx_drop, "tx_drop"}, {&WorkerStats::handoff_drop, "handoff_drop"},
     {&WorkerStats::shape_drop, "shape_drop"}, {&WorkerStats::not_ip, "not_ip"}, {&WorkerStats::bad_ip, "bad_ip"},

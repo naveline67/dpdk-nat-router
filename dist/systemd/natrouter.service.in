@@ -1,6 +1,6 @@
 [Unit]
 Description=DPDK NAT router
-Documentation=file://@docdir@/README.md
+Documentation=file://@docdir@/MANUAL.md
 # The router drives its two ports itself and needs nothing of the kernel's
 # networking; the bind step below takes the ports away from the kernel.
 After=local-fs.target systemd-modules-load.service

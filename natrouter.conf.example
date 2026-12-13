@@ -35,7 +35,7 @@ wan-gw 203.0.113.1
 # box, the options it sends (CODE=VALUE, the value made of str:TEXT and
 # hex:BYTES pieces joined by commas), and an 802.1p priority for the DHCP
 # and DHCPv6 messages while the traffic keeps the priority of the VLAN.
-# The README has an example. An authentication option is a credential:
+# The manual (docs/MANUAL.md) has an example. An authentication option is a credential:
 # keep this file readable by root only.
 #wan-vlan 832
 #wan-mac AA:BB:CC:DD:EE:FF

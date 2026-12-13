@@ -588,7 +588,7 @@
       "id": 9,
       "type": "timeseries",
       "title": "Drops by reason",
-      "description": "The reasons carry the names of the printed statistics (README, Reading a run).",
+      "description": "The reasons carry the names of the printed statistics (docs/MANUAL.md, Run).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

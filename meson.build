@@ -63,4 +63,4 @@ install_data('dist/natrouter-bind', 'dist/natrouter-hugepages', install_dir : pk
 install_data('natrouter.conf.example', install_dir : datadir)
 install_data('dist/grafana/natrouter-dashboard.json', 'dist/grafana/provisioning-example.yaml', install_dir : datadir / 'grafana')
 install_data('dist/prometheus/natrouter-alerts.yml', install_dir : datadir / 'prometheus')
-install_data('README.md', 'docs/SPEC.md', install_dir : docdir)
+install_data('README.md', 'docs/MANUAL.md', 'docs/SPEC.md', install_dir : docdir)

@@ -92,7 +92,7 @@ struct MetricsInput {
 // service.instance.id and host.name (both the host name), then the
 // otlp-attr settings, which replace a default of the same name.
 std::vector<std::pair<std::string, std::string>> otlp_resource(const Config& cfg);
-// Every metric of the router (README, "Telemetry", has the list).
+// Every metric of the router (docs/MANUAL.md, "Telemetry", has the list).
 std::string otlp_metrics_json(const MetricsInput& in);
 
 uint64_t unix_ns();

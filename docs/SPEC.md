@@ -459,7 +459,7 @@ there is more than one uplink:
   by all. The main lcore prints the changes with the reason (no link, the
   gateway does not answer, the probe address does not answer).
 - Without `probe=`, an access box that is itself up but has lost its line
-  looks alive. That is the configuration's choice; the README says so.
+  looks alive. That is the configuration's choice; the manual says so.
 
 Failover and failback:
 
@@ -710,7 +710,7 @@ Verified, and not:
 - Not verified: anything on the X710. The MAC address has been set
   through the TAP driver only; the i40e driver has the operation
   (`i40e_set_default_mac_addr`) but it has not run here. Nothing has
-  been tried against a real provider. The settings in the README's
+  been tried against a real provider. The settings in the manual's
   example for Orange (VLAN 832, the options 60, 61, 77 and 90, DHCPv6
   11, 15 and 16, priority 6) come from the user's notes and public
   guides, not from a capture of a box: the encoding of each option is to
@@ -1606,7 +1606,7 @@ Router advertisements (LAN only, `--ra off` disables them):
 
 ## 7. Configuration
 
-See `natrouter -- --help` or the README for the settings. Required:
+See `natrouter -- --help` or the [manual](MANUAL.md) for the settings. Required:
 `lan-ip`, and either `wan-ip` (both with prefix length) and `wan-gw`, or
 at least one `uplink` line with `port=`, `ip=` and `gw=`. `wan-ip dhcp`
 (`ip=dhcp`) stands for the address and the gateway when the provider
@@ -1937,7 +1937,7 @@ Not built yet, in the order I would do them:
 ### Telemetry
 
 The counters of the statistics are also pushed as OpenTelemetry metrics
-(`src/telemetry.cpp`; the list is in the README, "Telemetry").
+(`src/telemetry.cpp`; the list is in the manual, "Telemetry").
 
 - **Push, as OTLP over HTTP with a JSON body.** It is the one form of the
   protocol that needs no library: the request is a JSON document and an
@@ -2100,7 +2100,7 @@ pages and changed nothing).
 
 ### The build for another machine
 
-`packaging/build-package.sh` (README, "Install on another machine").
+`packaging/build-package.sh` (manual, "Install on another machine").
 
 - **Two things tie the ordinary build to this machine**: `-march=native`,
   in the router and in the DPDK installed here, and shared libraries (the
