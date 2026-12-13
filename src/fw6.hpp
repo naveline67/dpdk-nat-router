@@ -31,10 +31,15 @@ static_assert(sizeof(Flow6Key) == 40);
 struct alignas(64) Session6 {
     Flow6Key key;
     uint8_t flags, used;
-    uint32_t next_free;
+    // A session in use has no place in the list of free ones: the same four
+    // bytes are, between LAN networks, when the other half was last told
+    // (the low bits of the clock).
+    union {
+        uint32_t next_free;
+        uint32_t note_ms;
+    };
     uint64_t last_ms;
-    uint32_t ack_wanted;  // see track (nat.hpp)
-    uint32_t note_ms;     // between LAN networks: when the other half was last told (the low bits of the clock)
+    TcpSeen seen;  // see track (nat.hpp)
 };
 static_assert(sizeof(Session6) == 64);
 
@@ -76,7 +81,7 @@ public:
     bool outside_full() const { return in_used_ >= in_max_; }
     uint32_t sessions_from_outside() const { return in_used_; }
     void touch(Session6& s, bool outbound, const uint8_t* tcp, uint64_t now) {  // tcp: see track (nat.hpp)
-        track(s.key.proto, s.flags, s.ack_wanted, outbound, tcp);
+        track(s.key.proto, s.flags, s.seen, outbound, tcp, end_doubted);
         s.last_ms = now;
     }
     void expire(uint64_t now, bool full = false);     // same pacing as Nat::expire
@@ -84,6 +89,7 @@ public:
     uint32_t sessions_in_use() const { return used_; }
     uint64_t created = 0, expired = 0, table_full = 0, in_full = 0;
     uint64_t cut = 0;  // sessions ended by a review
+    uint64_t end_doubted = 0;  // RST and FIN from outside not believed (track_rare, nat.hpp)
 
 private:
     void remove(uint32_t idx);

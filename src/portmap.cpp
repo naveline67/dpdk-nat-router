@@ -195,7 +195,8 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
     uint32_t granted = 0;
     if (map && !life) {
         if (!all) {
-            if (nat.unpin(proto, host, iport, nonce) != PinResult::OK) err = PCP_NOT_AUTHORIZED;
+            // (Not OK: the mapping was asked with a nonce, and this request has another, or none.)
+            if (nat.unpin(proto, host, iport, nonce) != PinResult::OK) err = pcp ? PCP_NOT_AUTHORIZED : PMP_REFUSED;
         } else {
             nat.unpin_host(proto, host);
             for (unsigned w = 0; w < sh_.nworkers; w++) {
@@ -231,7 +232,7 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
             else if (to < 0) err = no_room;  // tied to an uplink that is dead
             else switch (nat.pin(proto, host, iport, suggested, nonce, now_ + granted * 1000ull, pub, up)) {
                 case PinResult::OK: break;
-                case PinResult::NONCE: err = PCP_NOT_AUTHORIZED; break;
+                case PinResult::NONCE: err = refused; break;  // a NAT-PMP request for a mapping PCP holds, too
                 case PinResult::QUOTA: err = pcp ? PCP_USER_EX_QUOTA : PMP_RESOURCES; break;
                 default: err = no_room;
             }

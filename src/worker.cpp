@@ -17,6 +17,7 @@ constexpr rte_be16_t BE_ARP = RTE_BE16(RTE_ETHER_TYPE_ARP);
 constexpr rte_be16_t BE_IPV6 = RTE_BE16(RTE_ETHER_TYPE_IPV6);
 constexpr rte_be16_t BE_VLAN = RTE_BE16(RTE_ETHER_TYPE_VLAN);
 constexpr rte_be16_t BE_LAN_NOTE = RTE_BE16(LAN_NOTE_TYPE);
+constexpr rte_be16_t BE_FRAG_NOTE = RTE_BE16(FRAG_NOTE_TYPE);
 
 // Rewrites the source (dst == false) or destination address and port of a
 // packet and patches the checksums. avail is how many L4 bytes are present:
@@ -54,23 +55,26 @@ bool nic_says_good(const rte_mbuf* m) {
            RTE_ETH_IS_IPV4_HDR(m->packet_type) && !(m->packet_type & RTE_PTYPE_TUNNEL_MASK);
 }
 
+// Which queue of the shaper a packet goes to (shaper.cpp): a hash of its
+// flow that the sender cannot compute (hash.hpp), so that nobody can put
+// packets of its own into the queue of someone else's flow on purpose.
 uint32_t flow_hash(const uint8_t* ip) {
-    uint32_t h = ld32(ip + IPH_SRC) * 0x9E3779B1u ^ ld32(ip + IPH_DST) * 0x85EBCA6Bu ^ ip[IPH_PROTO];
-    if (ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP)
-        h ^= ld32(ip + (ip[0] & 0xf) * 4) * 0xC2B2AE35u;
-    return h ^ (h >> 15);
+    const bool ports = ip[IPH_PROTO] == IPPROTO_TCP || ip[IPH_PROTO] == IPPROTO_UDP;
+    return keyed_hash(ld<uint64_t>(ip + IPH_SRC), static_cast<uint64_t>(ports ? ld32(ip + (ip[0] & 0xf) * 4) : 0) << 8 | ip[IPH_PROTO]);
 }
 
 uint32_t flow_hash6(const uint8_t* ip) {
-    uint32_t h = ip[V6_NH];
-    for (unsigned o = V6_SRC; o < V6_HDR; o += 4) h = (h ^ ld32(ip + o)) * 0x9E3779B1u;
-    if (ip[V6_NH] == IPPROTO_TCP || ip[V6_NH] == IPPROTO_UDP) h ^= ld32(ip + V6_HDR) * 0xC2B2AE35u;
-    return h ^ (h >> 15);
+    uint8_t k[40];
+    std::memcpy(k, ip + V6_SRC, 32);
+    const bool ports = ip[V6_NH] == IPPROTO_TCP || ip[V6_NH] == IPPROTO_UDP;
+    put<uint64_t>(k + 32, static_cast<uint64_t>(ports ? ld32(ip + V6_HDR) : 0) << 8 | ip[V6_NH]);
+    return keyed_hash40(k);
 }
 }  // namespace
 
 Worker::Worker(unsigned id_, Shared& sh, int socket)
-    : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), lan(id_, sh.cfg, socket, true), id(id_), sh_(sh) {
+    : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), lan(id_, sh.cfg, socket, true), id(id_), sh_(sh),
+      ring_from_(id_), frag_from_(id_) {
     if (id == 0 && !sh.cfg.portmap.empty()) pm_ann_left_ = 10;
     for (Side s : {LAN, WAN})
         for (unsigned i = 0; i < sh.cfg.nets(s); i++)
@@ -660,11 +664,13 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
         Session* s = pub ? nat.session(f.proto, pub, dst, rport, false, now_, hint_->s) : nullptr;
         if (!s) {  // a new flow: the rules decide, then it gets its state
             if (!fw_pass(FW_OUT, f.proto, inside_ip, f.key_port, dst, rport, up, m->vlan_tci)) return rte_pktmbuf_free(m);
-            if (!pub && !(pub = nat.map_out(f.proto, inside_ip, f.key_port, up))) return drop(m, st.no_port);
+            if (!pub && !(pub = nat.map_out(f.proto, inside_ip, f.key_port, up)))
+                return drop(m, nat.host_refused() ? st.host_limit : st.no_port);
             s = nat.session(f.proto, pub, dst, rport, true, now_);
             if (!s) {
+                const bool host = nat.host_refused();  // the host has its share, or the table is full
                 nat.drop_if_idle(f.proto, pub);
-                return drop(m, st.no_session);
+                return drop(m, host ? st.host_limit : st.no_session);
             }
         }
         nat.touch(*s, true, p.l4, now_);
@@ -768,6 +774,11 @@ void Worker::frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to
     }
     if (ld16(p.ip + IPH_FRAG) & RTE_BE16(0x1fff)) return frag_later(m, p, k, side, from_nic);
     first_frag_ = &k;
+    // Who handed it over, when another worker did: the one to tell when it
+    // is accepted. (Not for a hairpinned one, which comes through here a
+    // second time under another key, from this worker itself.)
+    frag_from_ = ring_from_;
+    ring_from_ = id;
     if (to >= 0) lan4(m, p, static_cast<unsigned>(to), from_nic);
     else route4(m, p, side, from_nic);  // a hairpinned one comes through here a second time, from within
     first_frag_ = nullptr;
@@ -775,12 +786,58 @@ void Worker::frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to
 }
 
 void Worker::frag_translated(rte_be32_t addr, unsigned up) {
-    FragEntry* e = frags_.find(*first_frag_, now_);
-    if (!e) return;
-    e->addr = addr;
-    e->up = static_cast<uint8_t>(up);
-    e->translated = true;
+    FragEntry& e = frag_accepted();
+    e.addr = addr;
+    e.up = static_cast<uint8_t>(up);
+}
+
+// The first fragment being processed was accepted, and this worker sends it:
+// the datagram is kept (frag.hpp), with this worker as the one that sends its
+// later fragments, and the worker that handed the fragment over is told.
+FragEntry& Worker::frag_accepted() {
+    const FragKey& k = *first_frag_;
+    FragEntry& e = frags_.keep(k, now_);
+    e.owner = static_cast<uint8_t>(id);
+    e.translated = true;
     st.frag_fwd++;
+    if (frag_from_ != id) frag_note(k, frag_from_);
+    return e;
+}
+
+// Tells the worker that handed over the first fragment of a datagram that it
+// was accepted here. That worker receives every fragment of the datagram
+// from the NIC and remembered where the first one went before anyone knew
+// what would become of it; with this it keeps that memory where first
+// fragments that belong to nothing cannot push it out (frag.hpp). A few bytes
+// in a buffer, counted in `frag_note`, never a packet of the traffic.
+void Worker::frag_note(const FragKey& k, unsigned to) {
+    rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
+    auto* d = m ? reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, ETH + sizeof k)) : nullptr;
+    if (!d) return rte_pktmbuf_free(m);
+    std::memset(d, 0, ETH);
+    reinterpret_cast<rte_ether_hdr*>(d)->ether_type = BE_FRAG_NOTE;
+    std::memcpy(d + ETH, &k, sizeof k);
+    m->port = sh_.cfg.lan[0].dev;
+    st.frag_note++;
+    Buf& b = hob_[to];
+    b.p[b.n++] = m;
+    if (b.n == RTE_DIM(b.p)) flush_handoff(to);
+}
+
+// The owner of a datagram says it accepted the first fragment this worker
+// handed to it. Not when a newer datagram came under the same key meanwhile
+// and went to another worker: the note is about the older one.
+void Worker::frag_note_in(rte_mbuf* m, unsigned from) {
+    FragKey k;
+    const bool ok = rte_pktmbuf_data_len(m) >= ETH + sizeof k;
+    if (ok) std::memcpy(&k, rte_pktmbuf_mtod_offset(m, const uint8_t*, ETH), sizeof k);
+    rte_pktmbuf_free(m);
+    if (!ok) return;
+    const FragEntry* seen = frags_.seen(k, now_);
+    if (seen && seen->owner != from) return;
+    frags_.keep(k, now_).owner = static_cast<uint8_t>(from);
+    // Fragments held because nothing was known of the datagram any more follow now.
+    if (unlikely(nfheld_)) frag_release(k);
 }
 
 // A fragment other than the first. It has no ports and no checksum of its
@@ -1211,11 +1268,14 @@ unsigned Worker::drain_handoff(uint64_t now) {
         for (unsigned i = 0; i < n; i++) {
             Side side = sh_.cfg.side_of(pk[i]->port);
             const rte_be16_t type = rte_pktmbuf_mtod(pk[i], rte_ether_hdr*)->ether_type;
+            ring_from_ = from;
             if (type == BE_IPV6) ip6_in(pk[i], side);
-            else if (likely(type != BE_LAN_NOTE)) ip4_in(pk[i], side);
-            else lan_note_in(pk[i]);  // not a packet: word from the other half of a flow between LAN networks
+            else if (likely(type != BE_LAN_NOTE && type != BE_FRAG_NOTE)) ip4_in(pk[i], side);
+            else if (type == BE_LAN_NOTE) lan_note_in(pk[i]);  // not a packet: word from the other half of a flow between LAN networks
+            else frag_note_in(pk[i], from);                    // nor this: the owner of a datagram accepted its first fragment
         }
     }
+    ring_from_ = id;
     return took;
 }
 

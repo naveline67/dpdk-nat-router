@@ -9,6 +9,7 @@
 #pragma once
 #include "config.hpp"
 #include "net.hpp"
+#include "rand.hpp"
 
 namespace nr {
 
@@ -114,7 +115,11 @@ struct Dyn {
     unsigned rs_sent = 0;
     uint64_t gw6_until = 0;       // the gateway learnt is good until then: the lifetime its advertisement gave
     uint64_t next = 0;            // when the timers are looked at again
-    uint32_t rng = 0;
+    uint32_t rng = 0;             // for the waits (Worker::rnd), which nobody needs to be unable to guess
+    // For the transaction identifiers. An answer is believed for its
+    // identifier, and whoever is not on the uplink never sees one: it must
+    // not be a number that the MAC address and the time of day give away.
+    Rng ids;
 };
 
 }  // namespace nr

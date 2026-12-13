@@ -151,6 +151,10 @@ struct Config {
     uint32_t tcp_closed_timeout_s = 10;
     uint32_t icmp_timeout_s = 60;
     uint32_t max_sessions = 1u << 18;   // per worker
+    // The most one LAN host may hold of a worker's session table and of each
+    // of its pools of public ports, in percent (nat.hpp, HostUse). 100 = no
+    // limit: a single host may then take all of them.
+    uint32_t host_share = 50;
     rte_be32_t shape_host = 0;          // 0 = shape everything, else only this LAN host
     uint32_t shape_overhead = 24;       // per-packet bytes added for rate accounting
     uint32_t stats_interval_s = 10;
@@ -297,6 +301,13 @@ bool check_static(const Config& c, const StaticNat& snat, std::string& err);
 // Settings apply in the order they are read. Returns false and prints the
 // problem on error.
 bool parse_args(int argc, char** argv, Config& cfg);
+
+// Writes over, in the arguments the last parse_args read, the values that
+// are credentials (the authentication option of DHCP, 90, and of DHCPv6,
+// 11): `ps` and /proc show the command line of a process to every user of
+// the machine. It shortens the time they can be read there to the start of
+// the program, no more; the place for such a value is a file (file:PATH).
+void hide_secret_args();
 
 // A configuration file may also carry EAL options, on lines named "eal", and
 // those are needed before the EAL starts. Takes the whole command line, finds

@@ -1183,7 +1183,7 @@
       "id": 20,
       "type": "timeseries",
       "title": "New flows refused: no port, no session",
-      "description": "Packets dropped because their worker had no public port left for a new inside endpoint (no_port), or no room in its session table (no_session). Both should stay at 0.",
+      "description": "Packets dropped because their worker had no public port left for a new inside endpoint (no_port), or no room in its session table (no_session): both should stay at 0. Also the packets of one LAN host that already holds its share of either (host_limit, setting host-share): the host is refused, the others are not.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1200,7 +1200,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (worker, reason) (rate(natrouter_packets_dropped_total{job=\"natrouter\",instance=~\"$instance\",reason=~\"no_port|no_session\"}[$__rate_interval]))",
+          "expr": "sum by (worker, reason) (rate(natrouter_packets_dropped_total{job=\"natrouter\",instance=~\"$instance\",reason=~\"no_port|no_session|host_limit\"}[$__rate_interval]))",
           "legendFormat": "{{reason}}, worker {{worker}}",
           "refId": "A",
           "editorMode": "code",

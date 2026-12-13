@@ -22,18 +22,24 @@
 # With HUGE=1 in the environment (sudo HUGE=1 tests/live-two-port-test.sh ...)
 # the router takes the machine's hugepages, as it does in service; without,
 # it runs on ordinary memory, which any machine has.
+# With SERVICE=1 the router runs as a service of the system's systemd, under
+# every restriction of the unit (build/natrouter.service: one capability, the
+# system call filter, the read-only file system, the watchdog), and the
+# whole test goes through that. Nothing is installed: the unit is a transient
+# one, and the binary is copied to /run for the time of the test.
 #
 # Both ports must already be bound to vfio-pci. WAN_IP (the router) and OUT_IP
 # (the outside host) must be two free addresses of the WAN network.
 set -u
 export LC_ALL=C
-[ $# -ge 6 ] || { sed -n '2,27p' "$0"; exit 2; }
+[ $# -ge 6 ] || { sed -n '2,32p' "$0"; exit 2; }
 LANPCI=$1; WANPCI=$2; HOSTIF=$3; WANCIDR=$4; GW=$5; OUTIP=$6; LCORES=${7:-2-6}
 WANIP=${WANCIDR%/*}
 BIN=$(dirname "$0")/../build/natrouter
 LANNET=192.168.10          # the LAN subnet, a /24
 H6=fd77:1::11; W6=fd77:1::250; L6=fd77:10    # the outside host, the router's WAN address, the LAN prefix (a /64)
 TMP=$(mktemp -d); FAILS=0; ROUTER_PID=; SRV_PIDS=
+UNIT=natrouter-live-test; UNITFILE=$(dirname "$0")/../build/natrouter.service; SVCDIR=/run/$UNIT; SVC_UP=; SINCE=; MADE=
 NS="ip netns exec nr-lan"; OUT="ip netns exec nr-out"
 
 ok()   { echo "  ok    $*"; }
@@ -47,9 +53,39 @@ expect() {
     if [ $? -eq 0 ] && [ "$got" = "$want" ]; then ok "$name"; else fail "$name (got '${got}', expected '$want')"; fi
 }
 refused() { local name=$1; shift; if "$@" >/dev/null 2>&1; then fail "$name"; else ok "$name"; fi; }
+# The router as a transient service with the lines of the unit: all of its
+# [Service] section but what names the program, starts it again, or makes
+# /var/lib/natrouter (nothing here keeps leases).
+start_service() {
+    local props=() line d
+    while IFS= read -r line; do props+=(-p "$line"); done < <(
+        sed -n '/^\[Service\]/,/^\[Install\]/p' "$UNITFILE" | grep -E '^[A-Z][A-Za-z]*=' |
+        grep -vE '^(Exec[A-Za-z]*|EnvironmentFile|Restart|RestartSec|StateDirectory)=')
+    [ ${#props[@]} -ge 40 ] || { echo "cannot read the unit $UNITFILE"; exit 1; }
+    for d in /run/dpdk /run/natrouter; do [ -e $d ] || MADE="$MADE $d"; done   # RuntimeDirectory= makes them
+    # ProtectHome hides the build directory: the program runs from /run, as it would from /usr/local/bin.
+    mkdir -p "$SVCDIR" && cp "$BIN" "$SVCDIR/natrouter" || exit 1
+    systemctl reset-failed "$UNIT" 2>/dev/null
+    SINCE=$(date '+%Y-%m-%d %H:%M:%S')
+    systemd-run --quiet --no-block --unit "$UNIT" "${props[@]}" "$SVCDIR/natrouter" "$@" || { echo "systemd-run refused the unit"; exit 1; }
+    SVC_UP=1
+    journalctl -u "$UNIT" --since "$SINCE" -o cat -f --no-pager >"$TMP/router.log" 2>/dev/null &
+    JOURNAL_PID=$!
+}
+router_alive() {
+    if [ -n "$SVC_UP" ]; then [[ $(systemctl show -p ActiveState --value "$UNIT") == activ* ]]; else kill -0 "$ROUTER_PID" 2>/dev/null; fi
+}
 stop_router() {
     [ -n "$ROUTER_PID" ] && kill -INT "$ROUTER_PID" 2>/dev/null && wait "$ROUTER_PID" 2>/dev/null
     ROUTER_PID=
+    if [ -n "$SVC_UP" ]; then
+        systemctl stop "$UNIT"; SVC_UP=
+        kill $JOURNAL_PID 2>/dev/null; wait $JOURNAL_PID 2>/dev/null
+        journalctl --sync; journalctl -u "$UNIT" --since "$SINCE" -o cat --no-pager >"$TMP/router.log" 2>/dev/null
+        systemctl reset-failed "$UNIT" 2>/dev/null
+        rm -rf "$SVCDIR"
+        for d in $MADE; do rm -rf "$d"; done
+    fi
 }
 cleanup() {
     stop_router
@@ -282,18 +318,23 @@ $OUT python3 "$TMP/blast.py" server $H6 5201 & SRV_PIDS="$SRV_PIDS $!"
 # Without hugepages VFIO allows about 250 MB, hence the small session table.
 # With HUGE=1 the EAL takes hugepages, which must be free (about 250 MB).
 MEM="--no-huge -m 240 --iova-mode=va"; [ "${HUGE:-0}" = 1 ] && MEM=
-"$BIN" -l "$LCORES" $MEM --in-memory --no-telemetry --log-level 5 \
+ARGS=(-l "$LCORES" $MEM --no-telemetry --log-level 5 \
     -a "$LANPCI" -a "$WANPCI" -- \
     --lan-port "$LANPCI" --wan-port "$WANPCI" --lan-ip $LANNET.1/24 --wan-ip "$WANCIDR" --wan-gw "$GW" \
     --lan-ip6 $L6::1/64 --wan-ip6 $W6/64 --wan-gw6 $H6 --ra off \
     --forward tcp:8022:$LANNET.10:2222 --forward udp:5354:$LANNET.10:5353 --dmz-host $LANNET.11 \
     --fw "in deny tcp to any port 2223" --fw "in allow tcp to $L6::/64 port 2222" \
-    --max-sessions 65536 --stats-interval 0 "${@:8}" >"$TMP/router.log" 2>&1 &
-ROUTER_PID=$!
+    --max-sessions 65536 --stats-interval 0 "${@:8}")
+if [ "${SERVICE:-0}" = 1 ]; then
+    start_service "${ARGS[@]}"      # with the EAL's files in /run/dpdk, as the service has them
+else
+    "$BIN" --in-memory "${ARGS[@]}" >"$TMP/router.log" 2>&1 &
+    ROUTER_PID=$!
+fi
 # Link negotiation on a copper port takes several seconds.
 for _ in $(seq 300); do
     grep -q '^LAN port link up' "$TMP/router.log" && grep -q '^WAN port link up' "$TMP/router.log" && break
-    kill -0 $ROUTER_PID 2>/dev/null || break
+    router_alive || break
     sleep 0.1
 done
 grep -E ' port |worker\(s\)|^IPv6|^forward|^DMZ|^firewall' "$TMP/router.log"
@@ -323,6 +364,16 @@ else
 fi
 UP=$(wait_for "$GW") && echo "  gateway first answered $UP s after link-up" || echo "  gateway never answered"
 
+if [ -n "$SVC_UP" ]; then
+    echo "== the router as a service, with what the unit leaves of root =="
+    P=$(systemctl show -p MainPID --value "$UNIT")
+    expect "the service is active: the router said READY" active systemctl show -p ActiveState --value "$UNIT"
+    expect "capabilities, in force and at most: CAP_IPC_LOCK alone" "0000000000004000 0000000000004000" \
+        awk '/^Cap(Eff|Bnd)/ {printf "%s%s", s, $2; s = " "}' "/proc/$P/status"
+    expect "the system call filter is in force" 2 awk '/^Seccomp:/ {print $2}' "/proc/$P/status"
+    expect "no new privileges" 1 awk '/^NoNewPrivs:/ {print $2}' "/proc/$P/status"
+fi
+
 echo "== IPv4: LAN port -> NAT -> WAN port -> the network =="
 check "ping the router's LAN address"   $NS ping -c 2 -W 2 $LANNET.1
 check "ping the gateway $GW"            $NS ping -c 4 -W 2 "$GW"
@@ -345,6 +396,55 @@ measure "32 datagrams of 60000 bytes, 41 fragments each" \
     $NS python3 "$TMP/blast.py" bigudp "$OUTIP" 5202 60000 2 $SRC4
 measure "TCP upload, 16 streams, 6 s"   $NS python3 "$TMP/blast.py" tcp up "$OUTIP" 5201 6 100 $SRC4
 measure "TCP download, 16 streams, 6 s" $NS python3 "$TMP/blast.py" tcp down "$OUTIP" 5201 6 100 $SRC4
+# Someone who knows the two addresses and the two ports of a connection, and
+# not where its sequence numbers stand, sends resets in the server's name:
+# far ahead, one byte behind, and half the number space away. The server's
+# real number is read from the LAN host's acknowledgment on the wire, so that
+# none of the three falls right by chance. A session with a reset is
+# forgotten after 10 s (18 s with the expiry round); what the server sends
+# 20 s later arrives only when the router did not believe them.
+check "3 resets with made-up sequence numbers: the connection still works 20 s later" \
+    $OUT python3 - "$OUTIP" $LANNET.20 <<'PY'
+import socket, struct, subprocess, sys, time
+host, lan = sys.argv[1:3]
+PORT = 5203
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); l.bind((host, PORT)); l.listen(1); l.settimeout(5)
+sniff = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800)); sniff.bind(("nr-mo", 0)); sniff.settimeout(0.5)
+cli = subprocess.Popen(["ip", "netns", "exec", "nr-lan", "python3", "-c",
+    "import socket\n"
+    "s = socket.socket(); s.settimeout(30); s.bind(('%s', 0)); s.connect(('%s', %d)); s.sendall(b'a')\n"
+    "d = s.recv(10)\n"
+    "s.sendall(b'k' if d == b'z' else b'?')" % (lan, host, PORT)], stderr=subprocess.DEVNULL)
+try:
+    c, peer = l.accept(); c.settimeout(5)
+    if c.recv(1) != b"a": raise OSError("nothing from the LAN host")
+    nxt = None; end = time.monotonic() + 3
+    while nxt is None and time.monotonic() < end:
+        try: d = sniff.recv(2048)
+        except OSError: continue
+        ihl = (d[0] & 15) * 4
+        if d[9] != 6 or socket.inet_ntoa(d[12:16]) != peer[0] or len(d) < ihl + 14: continue
+        sp, dp, seq, ack, off, fl = struct.unpack("!HHIIBB", d[ihl:ihl + 14])
+        if sp == peer[1] and dp == PORT and fl & 0x10 and not fl & 0x02: nxt = ack
+    if nxt is None: raise OSError("the LAN host's packets were not seen on the wire")
+    def csum(b):
+        if len(b) & 1: b += b"\0"
+        n = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+        while n >> 16: n = (n & 0xffff) + (n >> 16)
+        return ~n & 0xffff
+    raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP); raw.bind((host, 0))
+    for seq in (nxt + 0x40000000, nxt - 1, nxt + 0x80000000):
+        t = struct.pack("!HHIIBBHHH", PORT, peer[1], seq & 0xffffffff, 0, 0x50, 0x04, 0, 0, 0)
+        ph = socket.inet_aton(host) + socket.inet_aton(peer[0]) + struct.pack("!BBH", 0, 6, len(t))
+        raw.sendto(t[:16] + struct.pack("!H", csum(ph + t)) + t[18:], (peer[0], 0))
+    time.sleep(20)
+    c.sendall(b"z")
+    got = c.recv(1)
+    print("the LAN host answered %r" % got)
+    sys.exit(0 if got == b"k" else 1)
+except OSError as e:
+    print("failed:", e); cli.kill(); sys.exit(1)
+PY
 URL="https://speed.cloudflare.com/__down?bytes=25000000"   # this server answers 429 after a few runs in a row
 PIDS=; T0=$(date +%s.%N)
 for i in $(seq 8); do $NS curl -s --max-time 120 -o /dev/null -w '%{size_download} %{time_total} %{http_code}\n' "$URL" >"$TMP/dl$i" & PIDS="$PIDS $!"; done
@@ -408,6 +508,18 @@ if [ "${FWD:-0}" -ge 1000 ] && [ "${FDROP:-x}" = 0 ]; then ok "$FWD fragments fo
 elif [ "${FWD:-0}" -ge 1000 ] && [ "$CRC" -gt 0 ] && [ "${FDROP:-x}" = "${FWAIT:-y}" ]; then
     ok "$FWD fragments forwarded; $FDROP waited for a first fragment that never came (the card received $CRC damaged frames: rx_crc_errors)"
 else fail "${FWD:-no} fragments forwarded, ${FDROP:-?} dropped (${FWAIT:-?} had waited for their first fragment, $CRC damaged frames received)"; fi
+# The three forged resets, and the ends of the hundred real connections of this test beside them.
+DOUBT=$(grep -o 'tcp: [0-9]* reset' "$TMP/router.log" | tail -1 | awk '{print $2}')
+if [ "${DOUBT:-0}" = 3 ]; then ok "ends from outside not believed: the 3 forged resets, and none of a real connection"
+elif [ "${DOUBT:-0}" -gt 3 ]; then ok "ends from outside not believed: $DOUBT, the 3 forged resets and $((DOUBT - 3)) of real connections"
+else fail "ends from outside not believed: ${DOUBT:-0}, where 3 forged resets were sent"; fi
+if [ "${SERVICE:-0}" = 1 ]; then
+    grep -q "Deactivated successfully" "$TMP/router.log" && ok "the service stopped cleanly, after $(( $(date +%s) - $(date -d "$SINCE" +%s) )) s under a watchdog of $(sed -n 's/^WatchdogSec=//p' "$UNITFILE") s" \
+        || { fail "the service stopped cleanly"; grep -iE "natrouter-live-test|fatal|EAL" "$TMP/router.log" | tail -5 | sed 's/^/        /'; }
+    if grep -iE "not permitted|permission denied" "$TMP/router.log" >"$TMP/refused"; then
+        fail "something the router asked for was refused:"; sed 's/^/        /' "$TMP/refused"
+    else ok "nothing the router asked for was refused"; fi
+fi
 for c in tx_drop "rx missed" "rx no-buffer" "tx errors"; do
     N=$(grep -o "$c [0-9]*" "$TMP/router.log" | awk '{s += $NF} END {print s + 0}')
     [ "$N" = 0 ] && ok "$c is 0" || fail "$c is $N"

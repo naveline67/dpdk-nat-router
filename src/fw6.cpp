@@ -6,7 +6,6 @@
 #include <string>
 
 #include <rte_hash.h>
-#include <rte_hash_crc.h>
 #include <rte_prefetch.h>
 
 #include "nat.hpp"
@@ -25,7 +24,7 @@ Fw6::Fw6(unsigned id, const Config& cfg, int socket, bool lan) : cfg_(cfg), lan_
     p.name = name;
     p.entries = cfg.max_sessions;
     p.key_len = sizeof(Flow6Key);
-    p.hash_func = rte_hash_crc;
+    p.hash_func = keyed_hash_40;
     p.socket_id = socket;
     h_ = rte_hash_create(&p);
     if (!h_) throw std::runtime_error(std::string("rte_hash_create failed for ") + name);
@@ -69,7 +68,7 @@ Session6* Fw6::open(const Flow6Key& k, uint64_t now, bool from_outside) {
     Session6& s = ses_[idx];
     free_head_ = s.next_free;
     s = Session6{k, static_cast<uint8_t>(from_outside && k.proto == P_TCP && !lan_ ? S_NEW_IN : 0),
-                 static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), UINT32_MAX, now, 0, 0};
+                 static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), {0}, now, {}};  // note_ms 0
     in_used_ += from_outside;
     used_++;
     created++;

@@ -39,12 +39,20 @@ LimitNOFILE=65536
 # (control-socket /run/natrouter/control, where `natrouter ctl` looks).
 RuntimeDirectory=dpdk natrouter
 RuntimeDirectoryPreserve=yes
+# The service manager names these directories to the service in the variable
+# RUNTIME_DIRECTORY, both in one value with a colon between them. The EAL
+# reads that variable, takes the whole value for one directory, cannot make
+# its own under it and stops ("Cannot create runtime directory"; seen on the
+# X710, 2026-12-13). Without the variable the EAL uses /run/dpdk, as in any
+# DPDK program that root starts.
+UnsetEnvironment=RUNTIME_DIRECTORY
 # /var/lib/natrouter, the one place the router may write to: the leases of
 # its uplinks, kept from one run to the next (lease-file).
 StateDirectory=natrouter
 
-# The router runs as root: it needs the VFIO devices and locked memory. It
-# gets the file system read-only, /run/dpdk, /dev and /sys apart.
+# The router runs as root, for the VFIO devices, with the file system
+# read-only (/run/dpdk, /run/natrouter, /var/lib/natrouter, /dev and /sys
+# apart) and little of what root can do (further down).
 # Left out on purpose: PrivateDevices and anything that sets a device
 # policy (ProtectClock), which would hide /dev/vfio and /dev/hugepages.
 NoNewPrivileges=yes
@@ -59,6 +67,34 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+
+# What is left of root. The router opens its devices and its files as their
+# owner, which takes no capability; of the forty-odd that root has it keeps
+# one:
+#   CAP_IPC_LOCK   memory that stays in RAM whatever the limits say: the
+#                  hugepages, and the pages VFIO pins for the card
+# Two setups need more, in a drop-in (systemctl edit natrouter):
+#   TAP devices (eal --vdev net_tap...)       CAP_IPC_LOCK CAP_NET_ADMIN
+#   no IOMMU (vfio in no-IOMMU mode, physical addresses)
+#                                             CAP_IPC_LOCK CAP_SYS_RAWIO CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_IPC_LOCK
+# The system calls of an ordinary service: none that mounts, loads a module,
+# sets the clock, opens the I/O ports, reboots, swaps or traces. One that is
+# left out fails with EPERM (the EAL tries iopl() at start, and goes on
+# without it).
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Sockets: the service manager and the control socket (unix), the push of
+# the metrics (IPv4, IPv6), netlink for TAP devices.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# These three ran on TAP devices (tests/systemd-test.sh) and, as a transient
+# service with the lines of this unit, on an Intel X710 on vfio-pci
+# (tests/live-two-port-test.sh with SERVICE=1). Should the router not start
+# with them on another machine, the journal shows what was refused, and a
+# drop-in with the three lines "CapabilityBoundingSet=~", "SystemCallFilter="
+# and "RestrictAddressFamilies=" gives back what it had before.
 
 [Install]
 WantedBy=multi-user.target

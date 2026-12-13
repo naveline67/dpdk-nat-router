@@ -59,8 +59,9 @@ meson configure build -Db_lto=true -Db_ndebug=true
 
 ```sh
 ./build/unit-tests              # no privileges, no hugepages, no NIC
-./build/bench [LCORE] [instr] [huge]   # cost of the packet path per packet, no NIC; instr: in instructions;
-                                # huge: with the EAL's memory in hugepages, as in a router (SPEC, section 3)
+./build/bench [LCORE] [instr] [huge] [tcp]   # cost of the packet path per packet, no NIC; instr: in instructions;
+                                # huge: with the EAL's memory in hugepages, as in a router (SPEC, section 3);
+                                # tcp: TCP segments in place of UDP datagrams
 sudo tests/e2e-netns.sh         # real traffic through TAP devices and network namespaces
 sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sharing, rules, failover, failback
 sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation, against a made-up provider (3 minutes)
@@ -73,7 +74,8 @@ unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
 # read-only check that a NIC hashes the way the steering assumes (kernel driver)
 sudo ethtool -x eno3np0 | tests/nic-rss-check.py eno3np0 192.168.1.15
 
-tests/systemd-test.sh           # the router as a service of the user's systemd: READY, status, watchdog, stop
+tests/systemd-test.sh           # the router as a service of the user's systemd: READY, status, watchdog, stop;
+                                # then under what the unit leaves of root (capabilities, system call filter)
 tests/bind-helper-test.sh       # natrouter-bind against a made-up /sys
 tests/hugepages-helper-test.sh  # natrouter-hugepages against a made-up /sys
 tests/telemetry-check.sh        # read-only: the router's series in the Prometheus it exports to
@@ -125,8 +127,9 @@ sudo tests/live-two-port-test.sh 0000:04:00.0 0000:04:00.1 enp0s20f0u5 192.168.1
 ```
 
 The last two addresses must be free on the WAN network. It checks ping, DNS,
-512 UDP flows, TCP in both directions at the speed of the wire, downloads
-from the Internet, port forwards, the DMZ host, a firewall rule,
+512 UDP flows, TCP in both directions at the speed of the wire, three resets
+with made-up sequence numbers that must not end a connection (a pause of
+20 s comes with them), downloads from the Internet, port forwards, the DMZ host, a firewall rule,
 hairpinning, and IPv6 between the two namespaces (private prefixes, router
 advertisements off, since the LAN port sits on the real network during this
 test). It ends on the counters: `rss_mismatch` 0, no drops, every worker
@@ -134,6 +137,15 @@ used. The three switch ports must be in the same VLAN; the test stops at
 once, saying so, when the LAN host cannot reach the LAN port. Nothing is
 configured on the host interface itself, and the machine's firewall is not
 in the path. Results on the X710: SPEC, section 8, item 1.
+
+With `SERVICE=1` in its environment (`sudo SERVICE=1 HUGE=1
+tests/live-two-port-test.sh ...`) the same test runs the router as a
+service of the system's systemd, under every restriction of the unit
+(`build/natrouter.service`): one capability, the system call filter, the
+read-only file system, the watchdog. Nothing is installed for it: the unit
+is a transient one (`natrouter-live-test`), and the program is copied to
+`/run` for the time of the test. It is the way to try the unit's
+restrictions on a card before installing the service.
 
 `--no-huge -m 200` runs the EAL on ordinary memory, so that these tests
 work on a machine that has no hugepages; VFIO then limits DPDK to about
@@ -338,6 +350,32 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
     has. A TCP connection opened from outside is forgotten after 30 s
     without a packet for as long as the outside has not acknowledged
     the answer of the LAN host, then it is a connection like any other.
+  - A reset or a FIN from outside ends a TCP session for the router only
+    when its sequence number is one the LAN host would take (where the
+    host stands, or up to a megabyte further). Any other is forwarded
+    to the host, which decides for itself, and changes nothing in the
+    router. When there are any, the statistics say how many: `tcp: N
+    reset(s) or FIN from outside forwarded but not believed`. Ordinary
+    traffic gives none or few (one that comes for a connection already
+    closed is not counted); many, on connections that go on, are someone
+    guessing.
+- One LAN host holds at most half of what a worker has: half of its
+  session table, counting the flows the host opened, and half of each of
+  its pools of public ports. What the host asks beyond that is dropped
+  (`host_limit` among the drops) and the other hosts go on, where before
+  one machine that opened flows without end (a scan, a program gone
+  wrong) left `no_port` or `no_session` to everyone.
+
+  ```sh
+      --host-share 50      # per cent, the default; 1 to 100
+      --host-share 100     # no limit: one host may take everything
+  ```
+
+  With four workers and the defaults that is 131,072 sessions and about
+  8,000 ports per protocol on each worker for one host. A LAN of one
+  machine, or of one machine that does nearly all the traffic (a server
+  behind the router, a crawler), wants `--host-share 100`. `host_limit`
+  growing names no host: look for the one with the most flows.
 - The first packets to a neighbour whose address is not resolved yet wait
   for the ARP or neighbour discovery answer, up to 8 per worker and
   neighbour, for 3 s at most. `neigh_wait` counts the packets that waited,
@@ -437,7 +475,7 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   | `--wan-pd-hint LEN` (`pd-hint=`) | the length asked for, 48 to 64, or 0 to name none (default 56) |
   | `--wan-gw6 auto` (`gw6=auto`) | the IPv6 gateway is the router of the uplink that advertises itself. The default with `--wan-dhcp6`; a `--wan-gw6 ADDR` is used as given |
   | `--wan-mac AA:BB:CC:DD:EE:FF` (`mac=`) | the MAC address of the uplink's port, instead of the card's own |
-  | `--wan-dhcp-option CODE=VALUE` (`opt=`) | an option the DHCP client sends as given; several times for several options |
+  | `--wan-dhcp-option CODE=VALUE` (`opt=`) | an option the DHCP client sends as given; several times for several options. VALUE is `str:TEXT`, `hex:BYTES` or `file:PATH` (the value is the first line of that file, written the same way), or several of them joined by commas |
   | `--wan-dhcp6-option CODE=VALUE` (`opt6=`) | the same for DHCPv6 |
   | `--wan-dhcp-prio N` (`dhcp-prio=`) | 802.1p priority (0 to 7) of the DHCP and DHCPv6 messages the router sends, when it is not the priority of the VLAN |
   | `--wan-nd-prio N` (`nd-prio=`) | the same for its ARP and neighbour discovery on the uplink |
@@ -466,6 +504,14 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
     ...`, `LAN network 0: IPv6 address 2001:db8:aa00::1/64, ...`), and
     the statistics have a line `from the provider:` with the address,
     the prefix and the gateway of the moment, `dhcp tx` and `dhcp rx`.
+  - Not every answer is taken (`not believed N` in that line,
+    `dhcp_stray` in the metrics): an answer to a request made to one
+    server must name that server; an answer to a renewal must be for
+    the address in use; a DHCPv6 answer must be sent to the link-local
+    address of the port. A few of these are harmless (two servers that
+    answer for each other: the lease is then renewed a little later, by
+    the request to everyone); many of them are someone answering in the
+    provider's place (SPEC, section 3, "Addresses from the provider").
   - Until the address is there, and again if the lease runs out, nothing
     is forwarded by that uplink (`no_addr` among the drops); with several
     uplinks its hosts use the others meanwhile. When the provider gives
@@ -545,14 +591,34 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   wan-dhcp-prio 6                   # DHCP and DHCPv6 with priority 6
   wan-dhcp-option 60=str:sagem
   wan-dhcp-option 77=hex:2b,str:FSVDSL_livebox.Internet.softathome.Livebox7
-  wan-dhcp-option 90=hex:...        # the authentication string of the line, kept secret
+  wan-dhcp-option 90=file:/etc/natrouter/option90   # the authentication string of the line, kept secret
   wan-dhcp6 on
-  wan-dhcp6-option 11=hex:...       # the same bytes as option 90
+  wan-dhcp6-option 11=file:/etc/natrouter/option90  # the same bytes as option 90
   wan-dhcp6-option 15=hex:002b,str:FSVDSL_livebox.Internet.softathome.Livebox7
   wan-dhcp6-option 16=hex:0000040E0005736167656D
   lan-ip6 pd
   lease-file /var/lib/natrouter/leases   # the same address and prefix after a restart
   ```
+
+  The authentication string is a credential of the line: whoever has it
+  can be you to the provider. Keep it out of the command line, which
+  `ps` shows to every user of the machine and which a shell history or a
+  journal may keep. Two places are right for it: the configuration file
+  of the service (the installer makes it readable by root alone), or a
+  file of its own, named as above, which lets the configuration be shown
+  around or kept in a repository:
+
+  ```sh
+  sudo install -m 600 /dev/null /etc/natrouter/option90
+  sudoedit /etc/natrouter/option90      # one line: hex:00:00:... (or str:..., or both joined by commas)
+  ```
+
+  The router reads the first line once, at start, and warns when the
+  file can be read by everyone. It never prints the value: an error
+  about option 90 or 11 shows `x` in its place. Given as an argument all
+  the same, the value is written over in what `ps` shows once the router
+  has read it, about a second after start; that is a last resort, not a
+  place to keep it.
 
   Options 61 and 1 need no line: what the client sends by itself is the
   `01:` and `00:03:00:01:` followed by the MAC address that such guides
@@ -628,7 +694,11 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   (held because they came before the first fragment of their datagram),
   and `frag` among the drops (the first fragment never came, or was
   refused). Fragments reach their core through the hand-off rings, so
-  `handoff` grows with them (SPEC, section 4, "Fragments").
+  `handoff` grows with them (SPEC, section 4, "Fragments"). `frag_note`
+  counts what one worker tells another about a datagram it accepted: at
+  most one per datagram, none for what is refused. First fragments that
+  belong to nothing, however many, do not make the router forget a
+  datagram it is forwarding.
 - Jumbo frames on the LAN: `--lan-mtu 9000` (1500 to 9000; the WAN stays at
   1500). Use it when the hosts of the LAN run with that MTU among
   themselves, so that the router is not the one device on the link that
@@ -686,7 +756,12 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   the client's listening port, and the client is told. `--fw in` rules
   still apply to what comes in. The statistics get a `port mappings on
   request:` line: granted, refused, dropped, and how many are held (SPEC,
-  section 4, "Port mappings on request").
+  section 4, "Port mappings on request"). A mapping asked by PCP belongs
+  to whoever has the nonce of that request: a NAT-PMP request for it is
+  refused, since NAT-PMP has nothing to show and any LAN host can write
+  another's address on one. A client that speaks both keeps to one of
+  them for a port. A mapping also counts in its host's share of the
+  public ports (`--host-share`).
 
   A rule is `out|in|lan allow|deny [tcp|udp|icmp|all] [from WHO [port
   N[-M]]] [to WHO [port N[-M]]]`, then any of the conditions below. `WHO`
@@ -793,8 +868,8 @@ above).
 | Metric (OpenTelemetry name) | In Prometheus | Attributes |
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
-| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `tx_drop`, `fw_in`, `fw_lan`, `no_uplink`, `no_addr`, ...) |
-| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, ...) |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `host_limit`, `tx_drop`, `fw_in`, `fw_lan`, `no_uplink`, `no_addr`, `dhcp_stray`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `frag_note`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
 | `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
@@ -802,6 +877,7 @@ above).
 | `natrouter.ipv6.sessions` | `natrouter_ipv6_sessions` | `worker`; with IPv6 on |
 | `natrouter.lan.sessions` | `natrouter_lan_sessions` | `worker`; with `lan-routing on`. Flows between LAN networks, the direction of each that the worker receives: a flow counts on two workers |
 | `natrouter.sessions.cut` | `natrouter_sessions_cut_total` | `worker`. Sessions ended because the rules changed or a rule with hours began |
+| `natrouter.tcp.ends.doubted` | `natrouter_tcp_ends_doubted_total` | `worker`. TCP resets and FINs from outside that were forwarded but not believed: their sequence number was not one the LAN host waits for |
 | `natrouter.uplink.up` | `natrouter_uplink_up` | `uplink` (its name). 1 while it is found alive; with several uplinks |
 | `natrouter.uplink.mappings` | `natrouter_uplink_mappings` | `worker`, `uplink`; with several uplinks |
 | `natrouter.port.packets`, `natrouter.port.io` | `natrouter_port_packets_total`, `natrouter_port_io_bytes_total` | `port` (`lan`, `wan`; with more ports `lan2`, ... and the name of the uplink), `direction` |
@@ -870,6 +946,30 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
   router and starts it again (`Restart=on-failure`).
 - The router runs as root with the file system read-only (`/run/dpdk`,
   `/dev` and `/sys` apart). Its output goes to the journal line by line.
+- Of what root can do it keeps little: one capability (`CAP_IPC_LOCK`,
+  memory that stays in RAM), the system calls of an ordinary service
+  (none that mounts, loads a module, sets the clock or opens the I/O
+  ports), and unix, IPv4, IPv6 and netlink sockets. The two steps before
+  the start are not concerned. These lines have run on TAP devices
+  (`tests/systemd-test.sh`) and on an Intel X710 on vfio-pci, the
+  two-port live test passing whole with the router as a service under
+  them (`SERVICE=1`, below); the installed unit itself, with its two
+  helpers, has not been started on a card yet. Should the router not
+  start with them on your machine, the journal shows what was refused;
+  `sudo systemctl edit natrouter`, then
+
+  ```ini
+  [Service]
+  CapabilityBoundingSet=~
+  SystemCallFilter=
+  RestrictAddressFamilies=
+  ```
+
+  gives back what the service had before, and I would like to know.
+  Two setups need more than the unit gives, the same way: TAP devices
+  among the ports (`CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_ADMIN`),
+  and a machine without an IOMMU, where vfio runs in its no-IOMMU mode
+  (`CapabilityBoundingSet=CAP_IPC_LOCK CAP_SYS_RAWIO CAP_SYS_ADMIN`).
 - The one directory it may write to is `/var/lib/natrouter`, which
   systemd makes for it (`StateDirectory=`): the place for the leases of
   uplinks by DHCP (`lease-file /var/lib/natrouter/leases`, section

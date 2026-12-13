@@ -12,6 +12,10 @@
 #include <fstream>
 #include <cmath>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include <sys/stat.h>
 
 #include <rte_ethdev.h>
 
@@ -66,6 +70,9 @@ static void usage(const char* prog) {
         "                          an option the DHCP client sends in every message (may be repeated). VALUE is\n"
         "                          str:TEXT or hex:BYTES (colons allowed), or several of them joined by commas,\n"
         "                          e.g. 60=str:sagem or 77=hex:2b,str:FSVDSL_livebox.Internet.softathome.Livebox7\n"
+        "                          file:PATH takes the value from the first line of a file, written the same way:\n"
+        "                          the place for a value that is a credential (the authentication option, 90\n"
+        "                          here and 11 in DHCPv6), which a command line shows to every user of the machine\n"
         "                          An option the client sends by itself (55, 61) is replaced by the one given\n"
         "  --wan-dhcp6 on|off      ask the provider for an IPv6 prefix (DHCPv6 prefix delegation); the LAN\n"
         "                          networks whose IPv6 is \"pd\" get a /64 of it each (default off)\n"
@@ -146,6 +153,9 @@ static void usage(const char* prog) {
         "  --tcp-trans-timeout S   (default 240)\n"
         "  --icmp-timeout S        (default 60)\n"
         "  --max-sessions N        per worker (default 262144)\n"
+        "  --host-share PERCENT    the most one LAN host may hold of a worker's sessions and of each of its pools\n"
+        "                          of public ports; what it asks beyond is refused, the other hosts go on\n"
+        "                          (default 50; 100 = no limit, as a network of one host wants)\n"
         "  --shape-up MBIT         shape LAN->WAN traffic; uses one extra lcore\n"
         "  --shape-down MBIT       shape WAN->LAN traffic; uses one extra lcore\n"
         "  --shape-host A.B.C.D    shape only this LAN host (default: all traffic)\n"
@@ -261,9 +271,74 @@ static bool parse_lan6(const char* s, Net& n) {
 }
 
 // CODE=VALUE: an option a DHCP (v6 == false) or DHCPv6 client sends as given.
-// VALUE is made of pieces joined by commas, each str:TEXT or hex:BYTES. A
-// second one with the same code replaces the first. Refused: the options the
-// client itself fills in for each message.
+// The authentication option of DHCP and of DHCPv6: what it carries is a
+// credential of the subscriber.
+static bool secret_opt(unsigned long code, bool v6) { return code == (v6 ? 11u : 90u); }
+
+// The value of an option, pieces joined by commas: str:TEXT, hex:BYTES, or
+// (not from within a file) file:PATH, the first line of that file being
+// pieces again. Appends the bytes to `data`.
+static bool opt_pieces(const std::string& rest, bool in_file, std::vector<uint8_t>& data, std::string& err) {
+    for (size_t a = 0; a <= rest.size();) {
+        size_t e = RTE_MIN(rest.find(',', a), rest.size());
+        const std::string piece = rest.substr(a, e - a);
+        if (piece.compare(0, 4, "str:") == 0) {
+            data.insert(data.end(), piece.begin() + 4, piece.end());
+        } else if (piece.compare(0, 5, "file:") == 0 && !in_file) {
+            // Nothing of what the file holds is ever printed, not even when it is wrong.
+            const std::string path = piece.substr(5);
+            std::ifstream f(path);
+            std::string line;
+            if (!f || !std::getline(f, line)) { err = "cannot read a value from " + path; return false; }
+            while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+            std::string why;
+            if (line.empty() || !opt_pieces(line, true, data, why)) {
+                err = path + ": its first line is not str:TEXT or hex:BYTES, or several joined by commas";
+                return false;
+            }
+            struct stat st;
+            if (stat(path.c_str(), &st) == 0 && (st.st_mode & S_IROTH))
+                std::fprintf(stderr, "warning: %s can be read by every user of this machine (chmod 600 or 640)\n", path.c_str());
+        } else if (piece.compare(0, 4, "hex:") == 0) {
+            int hi = -1;
+            for (size_t i = 4; i < piece.size(); i++) {
+                const char ch = piece[i];
+                if (ch == ':' && hi < 0) continue;
+                if (!std::isxdigit(static_cast<unsigned char>(ch))) { err = "bad hexadecimal value"; return false; }
+                const int d = std::isdigit(static_cast<unsigned char>(ch)) ? ch - '0' : (ch | 0x20) - 'a' + 10;
+                if (hi < 0) hi = d;
+                else { data.push_back(static_cast<uint8_t>(hi << 4 | d)); hi = -1; }
+            }
+            if (hi >= 0) { err = "an odd number of hexadecimal digits"; return false; }
+        } else {
+            err = "a value is str:TEXT, hex:BYTES or file:PATH, or several joined by commas";
+            return false;
+        }
+        a = e + 1;
+    }
+    return true;
+}
+
+// The text of a setting with the values of the authentication options
+// written over (the kind of piece and its length stay): `s` is CODE=VALUE,
+// up to the first blank. What comes from a file is not in the text.
+static void hide_opt(char* s, bool v6) {
+    char* end;
+    const unsigned long code = std::strtoul(s, &end, 10);
+    if (end == s || *end != '=' || !secret_opt(code, v6)) return;
+    for (char* p = end + 1; *p && *p != ' ' && *p != '\t';) {
+        char* e = p;
+        while (*e && *e != ',' && *e != ' ' && *e != '\t') e++;
+        if (std::strncmp(p, "file:", 5) != 0)
+            for (char* q = p + RTE_MIN(e - p, 4); q < e; q++) *q = 'x';
+        p = *e == ',' ? e + 1 : e;
+    }
+}
+static void hide_secrets(int id, char* v);
+
+// --wan-dhcp-option CODE=VALUE, and the same for DHCPv6. A second one with
+// the same code replaces the first. Refused: the options the client itself
+// fills in for each message.
 static bool parse_dhcp_opt(const char* s, bool v6, std::vector<DhcpOpt>& opts, std::string& err) {
     char* end;
     const unsigned long code = std::strtoul(s, &end, 10);
@@ -273,29 +348,7 @@ static bool parse_dhcp_opt(const char* s, bool v6, std::vector<DhcpOpt>& opts, s
     for (unsigned c : own6) if (v6 && code == c) { err = "the client fills in that option itself"; return false; }
     DhcpOpt o;
     o.code = static_cast<uint16_t>(code);
-    std::string rest(end + 1);
-    for (size_t a = 0; a <= rest.size();) {
-        size_t e = RTE_MIN(rest.find(',', a), rest.size());
-        const std::string piece = rest.substr(a, e - a);
-        if (piece.compare(0, 4, "str:") == 0) {
-            o.data.insert(o.data.end(), piece.begin() + 4, piece.end());
-        } else if (piece.compare(0, 4, "hex:") == 0) {
-            int hi = -1;
-            for (size_t i = 4; i < piece.size(); i++) {
-                const char ch = piece[i];
-                if (ch == ':' && hi < 0) continue;
-                if (!std::isxdigit(static_cast<unsigned char>(ch))) { err = "bad hexadecimal value"; return false; }
-                const int d = std::isdigit(static_cast<unsigned char>(ch)) ? ch - '0' : (ch | 0x20) - 'a' + 10;
-                if (hi < 0) hi = d;
-                else { o.data.push_back(static_cast<uint8_t>(hi << 4 | d)); hi = -1; }
-            }
-            if (hi >= 0) { err = "an odd number of hexadecimal digits"; return false; }
-        } else {
-            err = "a value is str:TEXT or hex:BYTES, or several joined by commas";
-            return false;
-        }
-        a = e + 1;
-    }
+    if (!opt_pieces(end + 1, false, o.data, err)) return false;
     if (o.data.empty() || o.data.size() > (v6 ? 1024u : 255u)) { err = "the value is empty or too long"; return false; }
     for (DhcpOpt& have : opts)
         if (have.code == o.code) { have = o; return true; }
@@ -423,7 +476,12 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
         else if (k == "mac") ok = u->mac_set = parse_mac(x, u->mac);
         else if (k == "opt" || k == "opt6") {
             ok = parse_dhcp_opt(x, k == "opt6", k == "opt6" ? u->dhcp6_opts : u->dhcp_opts, oerr);
-            if (!ok) { err = "bad value: " + t[i] + ": " + oerr; return false; }
+            if (!ok) {
+                std::string shown = t[i];
+                hide_opt(shown.data() + k.size() + 1, k == "opt6");
+                err = "bad value: " + shown + ": " + oerr;
+                return false;
+            }
         }
         else if (k == "dhcp6") ok = parse_onoff(x, u->dhcp6);
         else if (k == "pd-hint") { ok = parse_u32(x, n) && (n == 0 || (n >= 48 && n <= 64)); if (ok) u->pd_hint = static_cast<uint8_t>(n); }
@@ -451,7 +509,7 @@ enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UD
        MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
        LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
        WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO, DHCPREL, LEASEFILE,
-       LANROUTE, FWLOGRATE, CTLSOCK,
+       LANROUTE, FWLOGRATE, CTLSOCK, HOSTSHARE,
        CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
@@ -464,7 +522,8 @@ static const option opts[] = {
     {"udp-timeout", required_argument, nullptr, UDPT}, {"tcp-est-timeout", required_argument, nullptr, TCPE},
     {"udp-unanswered-timeout", required_argument, nullptr, UDPU}, {"udp-dns-timeout", required_argument, nullptr, UDPD},
     {"tcp-trans-timeout", required_argument, nullptr, TCPT}, {"icmp-timeout", required_argument, nullptr, ICMPT},
-    {"max-sessions", required_argument, nullptr, MAXS}, {"shape-up", required_argument, nullptr, UP},
+    {"max-sessions", required_argument, nullptr, MAXS}, {"host-share", required_argument, nullptr, HOSTSHARE},
+    {"shape-up", required_argument, nullptr, UP},
     {"shape-down", required_argument, nullptr, DOWN}, {"shape-host", required_argument, nullptr, HOST},
     {"shape-overhead", required_argument, nullptr, OVH}, {"stats-interval", required_argument, nullptr, STATS},
     {"idle-sleep", required_argument, nullptr, IDLE},
@@ -497,14 +556,30 @@ struct Origin {
     unsigned line = 0;
 };
 
+// The value of a setting with what is a credential in it written over: the
+// authentication options of the DHCP clients, given by themselves or among
+// the keys of an uplink.
+static void hide_secrets(int id, char* v) {
+    if (id == DHCPOPT || id == DHCP6OPT) return hide_opt(v, id == DHCP6OPT);
+    if (id != UPLINK) return;
+    for (char* p = v; *p;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (std::strncmp(p, "opt=", 4) == 0) hide_opt(p + 4, false);
+        else if (std::strncmp(p, "opt6=", 5) == 0) hide_opt(p + 5, true);
+        while (*p && *p != ' ' && *p != '\t') p++;
+    }
+}
+
 // Applies one setting. Prints the problem and returns false when the value is not valid.
 static bool apply(int id, const char* v, Config& c, const Origin& at) {
     auto bad = [&](const std::string& why = "") {
         const char* name = "?";
         for (const option* o = opts; o->name; o++) if (o->val == id) name = o->name;
         const char* sep = why.empty() ? "" : ": ";
-        if (at.file) std::fprintf(stderr, "%s:%u: invalid %s: %s%s%s\n", at.file, at.line, name, v, sep, why.c_str());
-        else std::fprintf(stderr, "invalid --%s: %s%s%s\n", name, v, sep, why.c_str());
+        std::string shown(v);  // what is printed ends in the journal: not a credential
+        hide_secrets(id, shown.data());
+        if (at.file) std::fprintf(stderr, "%s:%u: invalid %s: %s%s%s\n", at.file, at.line, name, shown.c_str(), sep, why.c_str());
+        else std::fprintf(stderr, "invalid --%s: %s%s%s\n", name, shown.c_str(), sep, why.c_str());
         return false;
     };
     std::string err;
@@ -582,6 +657,7 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     case TCPT: if (!parse_u32(v, c.tcp_trans_timeout_s)) return bad(); break;
     case ICMPT: if (!parse_u32(v, c.icmp_timeout_s)) return bad(); break;
     case MAXS: if (!parse_u32(v, c.max_sessions)) return bad(); break;
+    case HOSTSHARE: if (!parse_u32(v, c.host_share) || c.host_share < 1 || c.host_share > 100) return bad("1 to 100 (per cent)"); break;
     case UP: if (!parse_mbit(v, wan->shape_bps[WAN])) return bad(); break;
     case DOWN: if (!parse_mbit(v, wan->shape_bps[LAN])) return bad(); break;
     case HOST: if (!parse_ip(v, c.shape_host)) return bad(); break;
@@ -807,10 +883,20 @@ bool eal_args_from_config(int argc, char** argv, std::vector<std::string>& out) 
     return ok;
 }
 
+// The arguments of the last parse_args that may hold a credential.
+static std::vector<std::pair<int, char*>> g_secret_args;
+
+void hide_secret_args() {
+    for (auto& [id, v] : g_secret_args) hide_secrets(id, v);
+    g_secret_args.clear();
+}
+
 bool parse_args(int argc, char** argv, Config& c) {
     optind = 1;
     int o;
+    g_secret_args.clear();
     while ((o = getopt_long(argc, argv, "", opts, nullptr)) != -1) {
+        if (o == DHCPOPT || o == DHCP6OPT || o == UPLINK) g_secret_args.emplace_back(o, optarg);
         if (o == CONFIG) {
             if (!apply_file(optarg, c)) return false;
         } else if (o == HELP || o == '?') {

@@ -297,14 +297,15 @@ const Named DROPS[] = {
     {&WorkerStats::too_big, "too_big"}, {&WorkerStats::fw_out, "fw_out"}, {&WorkerStats::fw_in, "fw_in"},
     {&WorkerStats::fw_lan, "fw_lan"},
     {&WorkerStats::portmap_drop, "portmap_drop"}, {&WorkerStats::no_uplink, "no_uplink"},
-    {&WorkerStats::no_addr, "no_addr"},
+    {&WorkerStats::no_addr, "no_addr"}, {&WorkerStats::host_limit, "host_limit"},
+    {&WorkerStats::dhcp_stray, "dhcp_stray"},
 };
 const Named HANDLED[] = {
     {&WorkerStats::hairpin, "hairpin"}, {&WorkerStats::arp_rx, "arp_rx"}, {&WorkerStats::arp_req_tx, "arp_req_tx"},
     {&WorkerStats::neigh_wait, "neigh_wait"}, {&WorkerStats::local_echo, "local_echo"},
     {&WorkerStats::icmp_err, "icmp_err"}, {&WorkerStats::shaped, "shaped"}, {&WorkerStats::csum_sw, "csum_sw"},
     {&WorkerStats::frag_fwd, "frag_fwd"}, {&WorkerStats::frag_wait, "frag_wait"},
-    {&WorkerStats::frag_out, "frag_out"}, {&WorkerStats::fwd, "forward"}, {&WorkerStats::dmz, "dmz"},
+    {&WorkerStats::frag_out, "frag_out"}, {&WorkerStats::frag_note, "frag_note"}, {&WorkerStats::fwd, "forward"}, {&WorkerStats::dmz, "dmz"},
     {&WorkerStats::v6_fwd, "v6_fwd"}, {&WorkerStats::nd_rx, "nd_rx"}, {&WorkerStats::ns_tx, "ns_tx"},
     {&WorkerStats::ra_tx, "ra_tx"}, {&WorkerStats::portmap, "portmap"},
     {&WorkerStats::portmap_refused, "portmap_refused"}, {&WorkerStats::failover, "failover"},
@@ -385,6 +386,9 @@ std::string otlp_metrics_json(const MetricsInput& in) {
     m.sum("natrouter.sessions.cut", "{session}", "Sessions ended because the firewall rules changed or a rule with hours began to apply");
     for (size_t w = 0; w < nw; w++)
         m.point(in.workers[w]->nat.st.sess_cut + in.workers[w]->fw6.cut + in.workers[w]->lan.cut, {{"worker", wid[w]}});
+    m.sum("natrouter.tcp.ends.doubted", "{packet}",
+          "TCP resets and FINs from outside that were forwarded but not believed: their sequence number was not one the inside host waits for");
+    for (size_t w = 0; w < nw; w++) m.point(in.workers[w]->nat.st.end_doubted + in.workers[w]->fw6.end_doubted, {{"worker", wid[w]}});
 
     const unsigned nwan = in.cfg->nwan;
     if (nwan > 1) {

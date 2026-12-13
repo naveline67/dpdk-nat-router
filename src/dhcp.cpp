@@ -158,6 +158,9 @@ uint32_t Worker::rnd() {
     return x;
 }
 
+// A transaction identifier: 32 bits that only the kernel's key gives.
+uint32_t Worker::new_xid() { return static_cast<uint32_t>(dyn_->ids.next() >> 32); }
+
 // A packet for the clients, from whichever worker has it, to worker 0. Worker
 // 0 itself queues what it receives too: the clients run between two bursts.
 void Worker::ctl_pass(rte_mbuf* m) {
@@ -359,7 +362,7 @@ void Worker::dhcp4_run(unsigned up) {
         return;
     case Dhcp4::INIT:
         if (now_ < d.next) return;
-        d.xid = rnd();
+        d.xid = new_xid();
         d.since = now_;
         d.tries = 0;
         if (d.saved.addr) {
@@ -399,7 +402,7 @@ void Worker::dhcp4_run(unsigned up) {
     case Dhcp4::BOUND:
         if (now_ < d.t1) return;
         d.state = Dhcp4::RENEWING;
-        d.xid = rnd();
+        d.xid = new_xid();
         d.since = now_;
         d.next = now_;
         [[fallthrough]];
@@ -598,8 +601,16 @@ void Worker::dhcp4_in(rte_mbuf* m) {
     const bool reboot = d.state == Dhcp4::REBOOT;  // any server may answer for the lease of the last run
     if (!reboot && d.state != Dhcp4::REQUESTING && d.state != Dhcp4::RENEWING && d.state != Dhcp4::REBINDING) return;
     const bool asked = reboot || d.state == Dhcp4::REQUESTING;  // for d.offer, which is not in use
+    // A REQUEST to one server (the one that offered, the one that gave the
+    // lease) is answered by that server, which names itself (RFC 2131, table
+    // 3: the server identifier is a MUST in both answers). An answer that
+    // names another, or none, is not an answer to it. Where everyone was
+    // asked (the address of the last run, a lease past T2) anyone may answer.
+    if ((type == ACK || type == NAK) && (d.state == Dhcp4::REQUESTING || d.state == Dhcp4::RENEWING) && server != d.server) {
+        st.dhcp_stray++;
+        return;
+    }
     if (type == NAK) {
-        if (!reboot && d.state != Dhcp4::REBINDING && server && server != d.server) return;  // not the server that was asked
         sh_.events.say("uplink %s: the DHCP server %s refused %s", u.name.c_str(), Ip4Text(server ? server : d.server).s,
                        Ip4Text(asked ? d.offer : d.addr).s);
         d.saved = Lease4{};
@@ -611,7 +622,14 @@ void Worker::dhcp4_in(rte_mbuf* m) {
         }
         return dhcp4_start(up, reboot ? 0 : 10000);  // the lease of the last run is gone: from the start, at once
     }
-    if (type != ACK || !usable || !lease || (asked && yi != d.offer)) return;
+    // The address is the one asked for: the one offered, or the one in use.
+    // A lease is never moved to another address by the answer to a renewal
+    // (a server that wants that refuses, and the client starts again).
+    if (type != ACK || !usable || !lease) return;
+    if (yi != (asked ? d.offer : d.addr)) {
+        st.dhcp_stray++;
+        return;
+    }
     d.saved = Lease4{};
     // What makes a lease unusable here is said, and asked again later: the
     // provider's answer may change, the router's configuration will not.
@@ -861,7 +879,7 @@ void Worker::dhcp6_run() {
     };
     auto begin = [this, &d](Dhcp6::State s) {
         d.state = s;
-        d.xid = rnd() & 0xffffff;
+        d.xid = new_xid() & 0xffffff;
         d.since = now_;
         d.tries = 0;
         d.rt_ms = 0;
@@ -1063,6 +1081,14 @@ void Worker::dhcp6_in(rte_mbuf* m) {
     }
     if (!mine || !server) return;
     st.dhcp_rx++;
+    // The client speaks from its link-local address, and a server or a relay
+    // answers to it: an answer to any other address of the router did not
+    // come that way. No router forwards to a link-local address, so one
+    // sent to it comes from the uplink's own link.
+    if (std::memcmp(p.ip + V6_DST, sh_.ll6[u.port].b, 16) != 0) {
+        st.dhcp_stray++;
+        return;
+    }
     const bool usable = have && !status && !ia_status && valid && pref <= valid && plen >= 1 && plen <= 64 &&
                         !prefix.multicast() && !prefix.link_local() && !prefix.zero();
     if (d.state == Dhcp6::SOLICIT) {
@@ -1072,7 +1098,7 @@ void Worker::dhcp6_in(rte_mbuf* m) {
         d.want = prefix;
         d.want_len = plen;
         d.state = Dhcp6::REQUEST;
-        d.xid = rnd() & 0xffffff;
+        d.xid = new_xid() & 0xffffff;
         d.since = now_;
         d.tries = 0;
         d.rt_ms = 0;
@@ -1081,6 +1107,13 @@ void Worker::dhcp6_in(rte_mbuf* m) {
     }
     const bool reboot = d.state == Dhcp6::REBOOT;
     if ((!reboot && d.state != Dhcp6::REQUEST && d.state != Dhcp6::RENEW && d.state != Dhcp6::REBIND) || type != D6_REPLY) return;
+    // A REQUEST and a RENEW name the server they are for, and only that one
+    // answers them (RFC 8415, 18.3.2 and 18.3.4). A REBIND is for anyone.
+    if ((d.state == Dhcp6::REQUEST || d.state == Dhcp6::RENEW) &&
+        (server_len != d.server_len || std::memcmp(server, d.server_id, server_len) != 0)) {
+        st.dhcp_stray++;
+        return;
+    }
     // An answer about the prefix of the last run settles it: the same prefix
     // again, or it is gone, with or without another one in its place.
     const Lease6 last = d.saved;
@@ -1153,7 +1186,7 @@ void Worker::release(uint64_t now_ms) {
         const Uplink& u = c.wan[up];
         Dhcp4& d = dyn_->v4[up];
         if (!u.dhcp || !u.dhcp_release || !d.addr) continue;
-        d.xid = rnd();
+        d.xid = new_xid();
         d.since = now_;
         if (d.server && dhcp4_send(up, RELEASE))
             sh_.events.say("uplink %s: %s given back to the DHCP server %s", u.name.c_str(), Ip4Text(d.addr).s, Ip4Text(d.server).s);
@@ -1168,7 +1201,7 @@ void Worker::release(uint64_t now_ms) {
     const Uplink& u6 = c.wan[c.up6];
     Dhcp6& d = dyn_->v6;
     if (c.v6 && u6.dhcp6 && u6.dhcp_release && d.plen) {
-        d.xid = rnd() & 0xffffff;
+        d.xid = new_xid() & 0xffffff;
         d.since = now_;
         if (d.server_len) {
             dhcp6_send(D6_RELEASE);

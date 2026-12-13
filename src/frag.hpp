@@ -11,9 +11,19 @@
 //     datagram, and passes the later fragments to it;
 //   - the owner remembers the translation.
 // Nothing is reassembled and no fragment is copied.
+//
+// Anyone can send first fragments, under any source address and to any
+// port, and each of them is remembered before anything is known of its
+// fate. So the table has two parts of the same shape. A datagram is `seen`
+// from its first fragment on, and `kept` once that fragment was accepted:
+// translated by this worker, or by the owner, who then says so (a note over
+// the hand-off ring, Worker::frag_note). First fragments that belong to
+// nothing only ever push each other out of `seen`; what is `kept` makes room
+// for what is kept after it, and for nothing else.
 #pragma once
 #include <memory>
 
+#include "hash.hpp"
 #include "net.hpp"
 
 namespace nr {
@@ -38,43 +48,78 @@ struct FragEntry {
     rte_be32_t addr;      // translated: the new source (from the LAN) or destination (from the WAN)
     uint8_t owner;        // the worker that owns the flow of the datagram
     uint8_t up;           // from the LAN: the uplink the datagram leaves by
-    bool used, translated;
+    bool used, translated;  // translated: by this worker, which then sends the later fragments itself
     bool lan;             // between two LAN networks: nothing is translated, the fragments are forwarded as they are
     uint64_t until;
 };
 
 class FragTable {
 public:
-    FragTable() : e_(new FragEntry[BUCKETS * WAYS]()) {}
+    FragTable() : seen_(new FragEntry[BUCKETS * WAYS]()), kept_(new FragEntry[BUCKETS * WAYS]()) {}
 
+    // What is remembered of the datagram of a fragment, or null.
     FragEntry* find(const FragKey& k, uint64_t now) {
-        FragEntry* b = bucket(k);
-        for (unsigned i = 0; i < WAYS; i++)
-            if (b[i].used && b[i].k == k) return now < b[i].until ? &b[i] : nullptr;
-        return nullptr;
+        const unsigned b = bucket(k);
+        FragEntry* e = same(&kept_[b], k);
+        if (!e) e = same(&seen_[b], k);
+        return e && now < e->until ? e : nullptr;
     }
     // The entry of a datagram whose first fragment has just arrived, emptied.
-    // When its four places are taken by datagrams still remembered, the one
-    // closest to its end makes room.
+    // It is a new datagram: what was kept under the same key was about an
+    // older one, and is forgotten. When the four places of its group are
+    // taken by datagrams still remembered, the one closest to its end makes
+    // room.
     FragEntry& first(const FragKey& k, uint64_t now) {
-        FragEntry* b = bucket(k);
-        FragEntry* e = &b[0];
-        auto ends = [now](const FragEntry& x) { return x.used && now < x.until ? x.until : 0; };  // 0: free
-        for (unsigned i = 0; i < WAYS; i++) {
-            if (b[i].used && b[i].k == k) { e = &b[i]; break; }
-            if (ends(b[i]) < ends(*e)) e = &b[i];
+        const unsigned b = bucket(k);
+        if (FragEntry* old = same(&kept_[b], k)) old->used = false;
+        FragEntry& e = place(&seen_[b], k, now);
+        e = FragEntry{k, 0, 0, 0, true, false, false, now + FRAG_STATE_MS};
+        return e;
+    }
+    // The first fragment of a datagram was accepted: its entry moves to the
+    // part that first fragments alone cannot push it out of. When it is not
+    // (or no longer) among those seen, it is made.
+    FragEntry& keep(const FragKey& k, uint64_t now) {
+        const unsigned b = bucket(k);
+        FragEntry made{k, 0, 0, 0, true, false, false, now + FRAG_STATE_MS};
+        if (FragEntry* s = same(&seen_[b], k)) {
+            if (now < s->until) made = *s;
+            s->used = false;
         }
-        *e = FragEntry{k, 0, 0, 0, true, false, false, now + FRAG_STATE_MS};
-        return *e;
+        FragEntry& e = place(&kept_[b], k, now);
+        e = made;
+        return e;
+    }
+    // The entry of a datagram that was seen and is not kept yet, or null.
+    const FragEntry* seen(const FragKey& k, uint64_t now) const {
+        const FragEntry* e = same(&seen_[bucket(k)], k);
+        return e && now < e->until ? e : nullptr;
     }
 
 private:
     static constexpr unsigned BUCKETS = 1024, WAYS = 4;
-    FragEntry* bucket(const FragKey& k) {
-        uint32_t h = (k.src * 0x9E3779B1u) ^ (k.dst * 0x85EBCA6Bu) ^ ((static_cast<uint32_t>(k.id) << 8 | k.proto) * 0xC2B2AE35u) ^ k.side;
-        return &e_[((h ^ (h >> 15)) & (BUCKETS - 1)) * WAYS];
+    // A hash nobody outside can compute (hash.hpp): which datagrams share a
+    // group is not for their sender to choose.
+    static unsigned bucket(const FragKey& k) {
+        return (keyed_hash(hash_detail::w64(&k), hash_detail::w32(&k.id)) & (BUCKETS - 1)) * WAYS;
     }
-    std::unique_ptr<FragEntry[]> e_;
+    template <class E> static E* same(E* b, const FragKey& k) {
+        for (unsigned i = 0; i < WAYS; i++)
+            if (b[i].used && b[i].k == k) return &b[i];
+        return nullptr;
+    }
+    // Where an entry for k goes in a group: the place it has, else a free
+    // one, else the place of the datagram closest to its end.
+    static FragEntry& place(FragEntry* b, const FragKey& k, uint64_t now) {
+        FragEntry* e = &b[0];
+        auto ends = [now](const FragEntry& x) { return x.used && now < x.until ? x.until : 0; };  // 0: free
+        for (unsigned i = 0; i < WAYS; i++) {
+            if (b[i].used && b[i].k == k) return b[i];
+            if (ends(b[i]) < ends(*e)) e = &b[i];
+        }
+        return *e;
+    }
+    std::unique_ptr<FragEntry[]> seen_, kept_;
 };
 
 }  // namespace nr

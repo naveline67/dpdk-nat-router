@@ -53,6 +53,7 @@ namespace {
 constexpr unsigned ROUND = 8192, ROUNDS = 41, HOSTS = 250, FRAME = 60, FRAME6 = 74;
 rte_mempool* g_pool;
 bool g_nic_csum = true;
+bool g_tcp = false;     // "tcp": the flows are TCP connections in the middle of their life, instead of UDP
 int g_instr_fd = -1;  // "instr": the counter of instructions of this thread, user space only
 uint64_t ticks() {
     if (g_instr_fd < 0) return rte_rdtsc();
@@ -145,7 +146,9 @@ struct Bench {
         m->data_len = static_cast<uint16_t>(len);
         m->pkt_len = len;
         m->ol_flags = g_nic_csum && (k == OUT4 || k == IN4) ? RTE_MBUF_F_RX_IP_CKSUM_GOOD : 0;
-        m->packet_type = k == OUT4 || k == IN4 ? RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_UDP : 0;
+        const uint8_t l4proto = g_tcp ? IPPROTO_TCP : IPPROTO_UDP;
+        m->packet_type = k == OUT4 || k == IN4 ? RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN |
+                                                     (g_tcp ? RTE_PTYPE_L4_TCP : RTE_PTYPE_L4_UDP) : 0;
         m->vlan_tci = 0;
         m->port = sh.cfg.ports[side].id;
         uint8_t* d = rte_pktmbuf_mtod(m, uint8_t*);
@@ -159,7 +162,7 @@ struct Bench {
             ip[0] = 0x45;
             put<uint16_t>(ip + IPH_TOTLEN, rte_cpu_to_be_16(static_cast<uint16_t>(len - 14)));
             ip[IPH_TTL] = 64;
-            ip[IPH_PROTO] = IPPROTO_UDP;
+            ip[IPH_PROTO] = l4proto;
             rte_be32_t inside = IP4(10, 0, 0, 2 + h), remote = IP4(198, 18, 0, 1 + r);
             put(ip + IPH_SRC, out ? inside : remote);
             put(ip + IPH_DST, out ? remote : WAN_IP);
@@ -171,7 +174,7 @@ struct Bench {
             uint8_t* ip = d + 14;
             ip[0] = 0x60;
             put<uint16_t>(ip + V6_PLEN, rte_cpu_to_be_16(static_cast<uint16_t>(len - 14 - V6_HDR)));
-            ip[V6_NH] = IPPROTO_UDP;
+            ip[V6_NH] = l4proto;
             ip[V6_HLIM] = 64;
             put(ip + V6_SRC, out ? host6(h) : remote6(r));
             put(ip + V6_DST, out ? remote6(r) : host6(h));
@@ -179,6 +182,16 @@ struct Bench {
         }
         put<uint16_t>(l4, rte_cpu_to_be_16(out ? iport : rport));
         put<uint16_t>(l4 + 2, rte_cpu_to_be_16(out ? rport : iport));
+        if (g_tcp) {
+            // A segment in the middle of a connection: ACK alone. (The
+            // acknowledgment number is where the UDP payload has f.)
+            put<uint32_t>(l4 + TCP_SEQ, rte_cpu_to_be_32(7));
+            put<uint32_t>(l4 + 8, f);
+            l4[12] = 0x50;
+            l4[TCP_FLAGS] = TCP_ACK;
+            put<uint16_t>(l4 + TCP_CSUM, 0x1234);
+            return;
+        }
         put<uint16_t>(l4 + 4, rte_cpu_to_be_16(static_cast<uint16_t>(len - static_cast<unsigned>(l4 - d))));
         put<uint16_t>(l4 + UDP_CSUM, 0x1234);  // not the right value: nobody verifies it, the router only updates it
         put<uint32_t>(l4 + 8, f);
@@ -240,15 +253,17 @@ int main(int argc, char** argv) {
     bool instr = false, huge = false;
     for (int i = 2; i < argc; i++) {
         if (std::string(argv[i]) == "nocsum") g_nic_csum = false;
+        else if (std::string(argv[i]) == "tcp") g_tcp = true;
         else if (std::string(argv[i]) == "instr") instr = true;
         else if (std::string(argv[i]) == "huge") huge = true;
-        else die("usage: bench [lcore] [nocsum] [instr] [huge]");
+        else die("usage: bench [lcore] [nocsum] [instr] [huge] [tcp]");
     }
     std::vector<const char*> eal{"bench", "--no-pci", "--in-memory", "--no-telemetry", "-l", lcore.c_str(),
                                  "-m", "1024", "--log-level", "5"};
     if (!huge) eal.push_back("--no-huge");
     if (rte_eal_init(static_cast<int>(eal.size()), const_cast<char**>(eal.data())) < 0)
         die(huge ? "EAL init failed (are 512 hugepages of 2 MB free?)" : "EAL init failed");
+    hash_key_for_tests();  // a given key for the tables: the same instruction counts at every run
     g_pool = rte_pktmbuf_pool_create("bench_pool", 16383, 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     if (!g_pool || !shaper_register_meta()) die("pool setup failed");
     const double ns_per_cycle = 1e9 / static_cast<double>(rte_get_tsc_hz());
@@ -256,6 +271,7 @@ int main(int argc, char** argv) {
                 "EAL memory in %s\n",
                 lcore.c_str(), ROUND, ROUNDS, BURST, g_nic_csum ? "the NIC" : "the worker",
                 huge ? "hugepages" : "ordinary pages (no hugepages)");
+    if (g_tcp) std::printf("TCP segments (ACK alone) instead of UDP datagrams\n");
     {   // The clock a worker reads once per loop.
         uint64_t sum = 0, t0 = rte_rdtsc();
         for (unsigned i = 0; i < 10000000; i++) sum += clock_ms();

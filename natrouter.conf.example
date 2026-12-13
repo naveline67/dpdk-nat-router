@@ -42,13 +42,16 @@ wan-gw 203.0.113.1
 # box, the options it sends (CODE=VALUE, the value made of str:TEXT and
 # hex:BYTES pieces joined by commas), and an 802.1p priority for the DHCP
 # and DHCPv6 messages while the traffic keeps the priority of the VLAN.
-# The manual (docs/MANUAL.md) has an example. An authentication option is a credential:
-# keep this file readable by root only.
+# The manual (docs/MANUAL.md) has an example. An authentication option is a
+# credential: put its value in a file of its own that only root reads, and
+# name the file here (file:PATH, the first line of the file is the value,
+# written with str: and hex: pieces as it would be here).
 #wan-vlan 832
 #wan-mac AA:BB:CC:DD:EE:FF
 #wan-dhcp-prio 6
 #wan-nd-prio 6                  # the same for ARP and neighbour discovery
 #wan-dhcp-option 60=str:sagem
+#wan-dhcp-option 90=file:/etc/natrouter/option90
 #wan-dhcp6-option 16=hex:0000040E0005736167656D
 #wan-pd-hint 56                 # the prefix length asked for
 # The leases, kept in a file from one run to the next: a router that starts
@@ -116,6 +119,12 @@ dmz-host 192.168.10.9
 #udp-timeout 120
 #udp-unanswered-timeout 30
 #udp-dns-timeout 10
+
+# The share of a worker's sessions, and of its public ports of a protocol,
+# that one LAN host may hold, in per cent: a host that opens connections
+# without end stops at its share and the others keep theirs. 50 is the
+# default; 100 is no limit (a LAN of one machine that needs every port).
+#host-share 50
 
 # LAN hosts that may ask the router for a public port themselves (NAT-PMP
 # and PCP, as torrent clients do): on for every LAN network, or ranges.

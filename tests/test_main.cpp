@@ -2,6 +2,10 @@
 // TX function and a manual clock, on an EAL started without hugepages or
 // devices, so no privileges or NICs are needed.
 #include <algorithm>
+#include <fcntl.h>
+#include <fstream>
+#include <iterator>
+#include <set>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -75,6 +79,7 @@ struct Harness {
         c.wan[0].ip = WAN_IP; c.wan[0].mask = IP4(255, 255, 255, 0);
         c.wan[0].gw = GW; c.wan[0].nat_ip = WAN_IP; c.eif = eif;
         c.nat_port_first = first; c.nat_port_last = last; c.max_sessions = 4096;
+        c.host_share = 100;  // one host may fill a worker here; test_host_share has the limit
         c.v6 = true; c.fw6 = fw6;
         c.lan[0].ip6 = LAN6; c.lan[0].plen6 = 64;
         c.wan[0].ip6 = WAN6; c.wan[0].plen6 = 64;
@@ -175,11 +180,11 @@ struct Harness {
             t.fwd += x->st.fwd; t.dmz += x->st.dmz; t.fw_out += x->st.fw_out; t.fw_in += x->st.fw_in;
             t.wrong_vlan += x->st.wrong_vlan; t.bad_csum += x->st.bad_csum; t.csum_sw += x->st.csum_sw;
             t.too_big += x->st.too_big; t.frag_out += x->st.frag_out; t.local_echo += x->st.local_echo;
-            t.frag_fwd += x->st.frag_fwd; t.frag_wait += x->st.frag_wait;
+            t.frag_fwd += x->st.frag_fwd; t.frag_wait += x->st.frag_wait; t.frag_note += x->st.frag_note;
             t.no_uplink += x->st.no_uplink; t.failover += x->st.failover; t.probe_tx += x->st.probe_tx;
-            t.no_addr += x->st.no_addr; t.dhcp_tx += x->st.dhcp_tx; t.dhcp_rx += x->st.dhcp_rx;
+            t.no_addr += x->st.no_addr; t.dhcp_tx += x->st.dhcp_tx; t.dhcp_rx += x->st.dhcp_rx; t.dhcp_stray += x->st.dhcp_stray;
             t.handoff_drop += x->st.handoff_drop; t.arp_req_tx += x->st.arp_req_tx;
-            t.in_limit += x->st.in_limit;
+            t.in_limit += x->st.in_limit; t.host_limit += x->st.host_limit; t.portmap_refused += x->st.portmap_refused;
             t.fw_lan += x->st.fw_lan; t.lan_fwd += x->st.lan_fwd; t.lan_note += x->st.lan_note;
             t.fw_log_lost += x->st.fw_log_lost;
         }
@@ -4493,9 +4498,31 @@ static void test_portmap() {
         r = gask({1, 1, 0, 0});
         CHECK(r.size() == 24 && r[0] == 2 && r[1] == 0x81 && r[3] == 1);
         CHECK(pins(g) == 1);  // the TCP one made with the optional option
-        // NAT-PMP may renew what PCP made: it has no nonce to show.
+        // NAT-PMP has no nonce to show, and anyone on the LAN can write A's address on such a request:
+        // it neither renews nor removes what PCP made with a nonce, alone or with all the mappings of
+        // the host. What NAT-PMP made itself it still removes.
+        const uint64_t refused = g.total().portmap_refused;
         r = gask(pmp_map(2, 6901, 0, 300));
-        CHECK(r.size() == 16 && r16(r, 2) == 0 && r32(r, 12) == 300 && pins(g) == 1);
+        CHECK(r.size() == 16 && r[1] == 130 && r16(r, 2) == 2 && pins(g) == 1 && g.total().portmap_refused == refused + 1);
+        r = gask(pmp_map(2, 6901, 0, 0));
+        CHECK(r.size() == 16 && r16(r, 2) == 2 && pins(g) == 1);
+        r = gask(pmp_map(2, 6950, 0, 600));
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && pins(g) == 2);
+        r = gask(pmp_map(2, 0, 0, 0));
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && pins(g) == 1);
+        // PCP with another nonce does no better; with the nonce of the mapping it is removed.
+        r = gask(pcp_map(A, 0x33, IPPROTO_TCP, 6901, 0, 0));
+        CHECK(r.size() == 60 && r[3] == 2 && pins(g) == 1);
+        r = gask(pcp_map(A, 0x11, IPPROTO_TCP, 6901, 0, 0));
+        CHECK(r.size() == 60 && r[3] == 0 && pins(g) == 0);
+        // A mapping NAT-PMP made has no nonce: the first PCP request for it gives it one, and from
+        // then on it is that client's alone.
+        r = gask(pmp_map(1, 6960, 0, 600));
+        CHECK(r.size() == 16 && r16(r, 2) == 0 && pins(g) == 1);
+        r = gask(pcp_map(A, 0x44, IPPROTO_UDP, 6960, 0, 600));
+        CHECK(r.size() == 60 && r[3] == 0 && pins(g) == 1);
+        r = gask(pmp_map(1, 6960, 0, 0));
+        CHECK(r.size() == 16 && r16(r, 2) == 2 && pins(g) == 1);
     }
 
     // After its start the router tells the hosts, ten times, that it knows no
@@ -6272,18 +6299,18 @@ static Bytes ia_pd(uint32_t t1, uint32_t t2, const Bytes& inside) {
 static const Bytes SRV_DUID{0, 3, 0, 1, 2, 0, 0, 0, 0xaa, 0x99};
 // What the provider's DHCPv6 server (at the link-local address `sip`) answers the router, on its IPv6 uplink.
 static rte_mbuf* mk_dhcp6(Harness& h, uint8_t type, uint32_t xid, const Bytes& client, const Bytes& opts, uint8_t smac = 0x99,
-                          const In6& sip = GW6) {
+                          const In6& sip = GW6, const Bytes& server = SRV_DUID, const In6* to = nullptr) {
     const unsigned up = h.sh.cfg.up6;
     Bytes b{type, static_cast<uint8_t>(xid >> 16), static_cast<uint8_t>(xid >> 8), static_cast<uint8_t>(xid)};
     o6(b, 1, client);
-    o6(b, 2, SRV_DUID);
+    o6(b, 2, server);
     b = cat(b, opts);
     Bytes l4(8 + b.size());
     put<uint16_t>(&l4[0], RTE_BE16(547));
     put<uint16_t>(&l4[2], RTE_BE16(546));
     put<uint16_t>(&l4[4], rte_cpu_to_be_16(static_cast<uint16_t>(l4.size())));
     std::memcpy(&l4[8], b.data(), b.size());
-    return by(h, up, seal6(mk_ip6(h, WAN, smac, sip, h.sh.ll6[h.sh.cfg.wan[up].port], IPPROTO_UDP, l4.data(),
+    return by(h, up, seal6(mk_ip6(h, WAN, smac, sip, to ? *to : h.sh.ll6[h.sh.cfg.wan[up].port], IPPROTO_UDP, l4.data(),
                                   static_cast<unsigned>(l4.size()))));
 }
 // A router advertisement of the provider's router, to all nodes of the uplink.
@@ -9184,6 +9211,691 @@ static void test_lan_config() {
     CHECK(parse_forward("tcp:81:192.168.10.6", s, err, 1) && !check_static(c, s, err));  // an uplink that does not exist
 }
 
+// ---- what the security review left (SPEC section 8, item 11) -------------------
+
+// The end of a TCP connection, said from outside, is believed only with a
+// sequence number the inside host would take: anyone can write the two
+// addresses and ports of someone else's connection on a packet. Such a
+// packet is forwarded all the same (the host is the judge of its own
+// connection); what it does not do is shorten the life of the session.
+static void test_tcp_end_checked() {
+    {
+        Harness h(1);
+        auto open = [&h](uint16_t sp, uint32_t isn) {
+            h.clear();
+            h.in(0, mk_tcp(h, LAN, 0x25, A, sp, R1, 443, TCP_SYN, isn));
+            const uint16_t pp = h.out.size() == 1 ? sport(h.out[0].m) : 0;
+            h.clear();
+            return pp;
+        };
+        auto wan = [&h](uint16_t pp, uint8_t flags, uint32_t seq, uint32_t ack = 0) {
+            h.in(0, mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, pp, flags, seq, ack));
+        };
+        auto later = [&h] { h.clear(); h.advance(11000); h.expire_all(); return h.sessions(); };  // past the 10 s of a closed connection
+        // Its sequence numbers are A's 5000 and the server's 900000.
+        const uint32_t NXT = 900001;
+        auto established = [&](uint16_t sp) {
+            const uint16_t pp = open(sp, 5000);
+            wan(pp, TCP_SYN | TCP_ACK, 900000, 5001);
+            h.in(0, mk_tcp(h, LAN, 0x25, A, sp, R1, 443, TCP_ACK, 5001, NXT));
+            h.clear();
+            return pp;
+        };
+
+        // A has sent its SYN and nothing else: only a reset that acknowledges that SYN is the server's.
+        uint16_t pp = open(40001, 1000);
+        CHECK(pp != 0);
+        wan(pp, TCP_RST, 7);
+        wan(pp, TCP_RST | TCP_ACK, 0, 0x12345678);
+        wan(pp, TCP_RST | TCP_ACK, 0, 1000);  // one short
+        CHECK(h.out.size() == 3);
+        for (Out& o : h.out) CHECK(dst(o.m) == A && dport(o.m) == 40001 && (l4h(o.m)[TCP_FLAGS] & TCP_RST) && csums_ok(o.m));
+        CHECK(later() == 1);
+        wan(pp, TCP_RST | TCP_ACK, 0, 1001);  // "connection refused"
+        CHECK(later() == 0);
+
+        // An established connection: a reset from where A stands up to a megabyte further, and nowhere else.
+        pp = established(40002);
+        for (uint32_t seq : {NXT - 1, NXT + TCP_END_WINDOW + 1, NXT + 0x80000000u, 0u, 5001u}) wan(pp, TCP_RST, seq);
+        // A FIN is taken a little behind as well (one sent again, which A has acknowledged since), no further.
+        wan(pp, TCP_FIN | TCP_ACK, NXT - TCP_ACK_SLACK - 1, 5001);
+        wan(pp, TCP_FIN | TCP_ACK, NXT + TCP_END_WINDOW + 1, 5001);
+        CHECK(h.out.size() == 7);
+        // A closes its side. Had one of those FIN been believed, the connection would now be closed for the router.
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 40002, R1, 443, TCP_FIN | TCP_ACK, 5001, NXT));
+        CHECK(later() == 1);
+        wan(pp, TCP_FIN | TCP_ACK, NXT, 5002);  // the server's own
+        CHECK(later() == 0);
+
+        pp = established(40003);
+        wan(pp, TCP_RST, NXT + TCP_END_WINDOW);  // the far edge
+        CHECK(later() == 0);
+        pp = established(40004);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 40004, R1, 443, TCP_FIN | TCP_ACK, 5001, NXT));
+        wan(pp, TCP_FIN | TCP_ACK, NXT - TCP_ACK_SLACK, 5002);  // the near edge of a FIN
+        CHECK(later() == 0);
+
+        // The place moves with what A acknowledges: after three megabytes received, a reset at the
+        // start of the connection is an old one, and one at the new place is taken.
+        pp = established(40005);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 40005, R1, 443, TCP_ACK, 5001, NXT + 3000000));
+        wan(pp, TCP_RST, NXT);
+        wan(pp, TCP_RST, NXT + 10);
+        CHECK(later() == 1);
+        wan(pp, TCP_RST, NXT + 3000000 + 10);
+        CHECK(later() == 0);
+        // Across the end of the sequence space.
+        h.clear();
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 40006, R1, 443, TCP_SYN, 5000));
+        pp = h.out.size() == 1 ? sport(h.out[0].m) : 0;
+        wan(pp, TCP_SYN | TCP_ACK, 0xfffffff0u, 5001);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 40006, R1, 443, TCP_ACK, 5001, 0xfffffff1u));
+        wan(pp, TCP_RST, 0xfffffff0u);
+        CHECK(later() == 1);
+        wan(pp, TCP_RST, 0x00000100u);  // 0x10f past where A stands
+        CHECK(later() == 0);
+        // What the live test on the card showed: A resets its own connection (a reset carries no
+        // acknowledgment), and the server answers A's last packets with resets of its own. The
+        // connection is closed already: they are forwarded, and there is nothing in them to count.
+        pp = established(40007);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 40007, R1, 443, TCP_RST, 5001));
+        const uint64_t counted = h.w[0]->nat.st.end_doubted;
+        h.clear();
+        wan(pp, TCP_RST, NXT);
+        wan(pp, TCP_RST, 0x33333333);
+        wan(pp, TCP_FIN | TCP_ACK, 0x33333333, 5001);
+        CHECK(h.out.size() == 3 && h.w[0]->nat.st.end_doubted == counted);
+        CHECK(later() == 0);
+        CHECK(h.mappings() == 0);
+        // Counted: 3 on the SYN, 5 resets and 2 FINs on the second connection, 2, and 1.
+        CHECK(h.w[0]->nat.st.end_doubted == 13 && h.w[0]->fw6.end_doubted == 0);
+    }
+    {
+        // A connection opened from outside that the inside host never answered: there is nothing
+        // of the host to compare with, and nothing of the host to protect. The reset ends it.
+        Harness h(1, true);
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R1, 443, TCP_SYN));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pp = sport(h.out[0].m);
+        h.clear();
+        h.in(0, mk_tcp(h, WAN, 0x99, R2, 1111, WAN_IP, pp, TCP_SYN, 100));
+        CHECK(h.out.size() == 1 && h.sessions() == 2);
+        h.in(0, mk_tcp(h, WAN, 0x99, R2, 1111, WAN_IP, pp, TCP_RST, 0x55555555));
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions() == 1);
+    }
+    {
+        // The same rule in the IPv6 firewall.
+        Harness h(1);
+        const uint32_t NXT = 900001;
+        h.in(0, mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_SYN, 5000));
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_SYN | TCP_ACK, 900000, 5001));
+        h.in(0, mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_ACK, 5001, NXT));
+        CHECK(h.out.size() == 3 && h.sessions6() == 1);
+        h.clear();
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_RST, NXT + TCP_END_WINDOW + 1));
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_RST, NXT - 1));
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_FIN | TCP_ACK, NXT + 0x40000000u, 5001));
+        CHECK(h.out.size() == 3);
+        for (Out& o : h.out) CHECK(dst6(o.m) == A6 && csum6_ok(o.m));
+        h.clear();
+        h.in(0, mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_FIN | TCP_ACK, 5001, NXT));
+        h.clear();
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions6() == 1);
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_RST, NXT + 5));
+        h.clear();
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions6() == 0);
+        // A SYN alone, then the server's refusal and a made-up one.
+        h.in(0, mk_tcp6(h, LAN, 0x25, A6, 40001, R6a, 443, TCP_SYN, 1000));
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40001, TCP_RST | TCP_ACK, 0, 0x12345678));
+        h.clear();
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions6() == 1);
+        h.in(0, mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40001, TCP_RST | TCP_ACK, 0, 1001));
+        h.clear();
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions6() == 0 && h.w[0]->fw6.end_doubted == 4 && h.w[0]->nat.st.end_doubted == 0);
+    }
+}
+
+// First fragments of datagrams that belong to nothing, as many as one
+// likes, do not make a worker forget a datagram it is forwarding.
+static void test_frag_flood() {
+    auto junk = [](Harness& h, unsigned i, uint16_t port) {  // a first fragment, from a source of its own
+        return mk_udp(h, WAN, 0x99, IP4(9, static_cast<uint8_t>(i >> 16), static_cast<uint8_t>(i >> 8), static_cast<uint8_t>(i)), 53,
+                      WAN_IP, port, 64, 0x2000);
+    };
+    {
+        Harness h(1);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id;
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pub = sport(h.out[0].m), dead = pub == 40000 ? 40001 : 40000;
+        h.clear();
+        const std::vector<uint8_t> d = datagram(R1, 53, WAN_IP, pub, 4000, 900);
+        std::vector<rte_mbuf*> f = cut(h, WAN, 0x99, d);
+        h.in(0, f[0]);
+        CHECK(h.out.size() == 1);
+        h.advance(1);  // the datagram is now the oldest of all: the first to go, were it among the others
+        const uint64_t nm = h.total().no_mapping;
+        for (unsigned i = 0; i < 20000; i++) h.in(0, junk(h, i, dead));  // five times what the table holds
+        CHECK(h.out.size() == 1 && h.total().no_mapping == nm + 20000);
+        h.in(0, f[1]);
+        h.in(0, f[2]);
+        const std::vector<uint8_t> r = reassemble(h, LANP, 900);
+        CHECK(h.out.size() == 3 && datagram_ok(r) && ddst(r) == A && ddport(r) == 5000 && same_data(r, d));
+        CHECK(h.total().frag_wait == 0 && h.total().frag == 0 && h.total().frag_note == 0);
+    }
+    // Four workers. The NIC gives the fragments of a datagram to one worker, by their addresses
+    // alone; the flow belongs to another, which translates. Both remember, and both must keep it.
+    auto setup = [](Harness& h, rte_be32_t& remote, unsigned& rxq, unsigned& owner, uint16_t& pub) {
+        owner = h.sh.steer.inside(A, RTE_BE16(5000));
+        rxq = owner;
+        for (uint8_t x = 1; x < 250 && rxq == owner; x++) {
+            remote = IP4(8, 8, 4, x);
+            const rte_be32_t t[2] = {remote, WAN_IP};
+            rxq = h.sh.steer.queue_of(WAN, toeplitz(h.sh.steer.key[WAN], 52, reinterpret_cast<const uint8_t*>(t), 8));
+        }
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, 5000, remote, 53));
+        pub = h.out.size() == 1 ? sport(h.out[0].m) : 0;
+        h.clear();
+        return rxq != owner && pub != 0;
+    };
+    {
+        Harness h(4);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id;
+        rte_be32_t R = 0;
+        unsigned rxq = 0, owner = 0;
+        uint16_t pub = 0;
+        CHECK(setup(h, R, rxq, owner, pub));
+        const uint16_t dead = pub == 40000 ? 40001 : 40000;
+        const std::vector<uint8_t> d = datagram(R, 53, WAN_IP, pub, 4000, 901);
+        std::vector<rte_mbuf*> f = cut(h, WAN, 0x99, d);
+        CHECK(nic_rx_frag(h, WAN, f[0]) == rxq);
+        // The owner accepted it and said so to the worker that handed it over.
+        CHECK(h.out.size() == 1 && h.total().frag_note == 1 && h.w[owner]->st.frag_note == 1);
+        h.advance(1);
+        for (unsigned i = 0; i < 80000; i++) nic_rx_frag(h, WAN, junk(h, i, dead));
+        CHECK(h.out.size() == 1 && h.total().frag_note == 1);  // what is refused is told to nobody
+        CHECK(nic_rx_frag(h, WAN, f[1]) == rxq);
+        nic_rx_frag(h, WAN, f[2]);
+        const std::vector<uint8_t> r = reassemble(h, LANP, 901);
+        CHECK(h.out.size() == 3 && datagram_ok(r) && ddst(r) == A && ddport(r) == 5000 && same_data(r, d));
+        CHECK(h.total().frag_wait == 0 && h.total().frag == 0 && mismatches(h) == 0 && h.total().handoff_drop == 0);
+    }
+    {
+        // The worst moment: the worker that received the first fragment has forgotten it before the
+        // owner's word comes back, and a later fragment arrives meanwhile. It is held, and the
+        // owner's word sends it on. (Four datagrams made to fall where the first one is remembered:
+        // with the key of the tests their place can be computed, outside the router it cannot.)
+        Harness h(4);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id;
+        rte_be32_t R = 0;
+        unsigned rxq = 0, owner = 0;
+        uint16_t pub = 0;
+        CHECK(setup(h, R, rxq, owner, pub));
+        const uint16_t dead = pub == 40000 ? 40001 : 40000;
+        const std::vector<uint8_t> d = datagram(R, 53, WAN_IP, pub, 4000, 902);
+        std::vector<rte_mbuf*> f = cut(h, WAN, 0x99, d);
+        auto group = [](rte_be32_t from, uint16_t ident) {
+            const FragKey k{from, WAN_IP, rte_cpu_to_be_16(ident), IPPROTO_UDP, 1};
+            return keyed_hash(hash_detail::w64(&k), hash_detail::w32(&k.id)) & 1023;
+        };
+        Worker& rx = *h.w[rxq];
+        auto give = [&](rte_mbuf* m) { rx.sync(); rx.burst(&m, 1, h.now); };  // the worker alone: nothing crosses a ring yet
+        give(f[0]);
+        h.advance(1);
+        unsigned fell = 0;
+        for (unsigned i = 1; fell < 4 && i < 2000000; i++) {
+            const rte_be32_t from = IP4(9, static_cast<uint8_t>(i >> 16), static_cast<uint8_t>(i >> 8), static_cast<uint8_t>(i));
+            if (group(from, 0) != group(R, 902)) continue;
+            give(junk(h, i, dead));
+            fell++;
+        }
+        CHECK(fell == 4);
+        give(f[1]);
+        CHECK(h.out.empty() && rx.st.frag_wait == 1);
+        h.pump();
+        CHECK(h.out.size() == 2 && h.total().frag_note == 1 && h.total().frag == 0);
+        nic_rx_frag(h, WAN, f[2]);
+        const std::vector<uint8_t> r = reassemble(h, LANP, 902);
+        CHECK(h.out.size() == 3 && datagram_ok(r) && ddst(r) == A && same_data(r, d));
+        // A new datagram under the same identification, later: the old memory does not send it astray.
+        h.clear();
+        h.advance(500);
+        const std::vector<uint8_t> d2 = datagram(R, 53, WAN_IP, pub, 3000, 902);
+        for (rte_mbuf* m : cut(h, WAN, 0x99, d2)) nic_rx_frag(h, WAN, m);
+        const std::vector<uint8_t> r2 = reassemble(h, LANP, 902);
+        CHECK(h.out.size() == 3 && datagram_ok(r2) && same_data(r2, d2) && h.total().frag_note == 2);
+    }
+}
+
+// What the router's own DHCP and DHCPv6 clients believe of an answer.
+static void pd_fixed(Config& c) {
+    must(conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "pd", "--max-sessions", "4096", "--wan-ip", "203.0.113.2/24",
+                  "--wan-gw", "203.0.113.1", "--wan-ip6", "2001:db8:113::2/64", "--wan-gw6", "fe80::99", "--wan-dhcp6", "on"}),
+         "pd_fixed");
+}
+static void test_dhcp_answers() {
+    const rte_be32_t OTHER = IP4(100, 64, 0, 2), ELSE = IP4(100, 64, 3, 8);
+    {
+        Harness h(1, false, 1024, 65535, true, dhcp_wan);
+        const Config& c = h.sh.cfg;
+        const Dhcp4& d = h.w[0]->dhcp4(0);
+        const Opts lease = lease_opts(MASK22, SRV, 3600);
+        auto say = [&h](rte_mbuf* m) { to_worker(h, 0, 0, m, true); };
+        jump(h, 100);
+        auto disc = sent4(h, DISCOVER);
+        CHECK(disc.size() == 1);
+        if (disc.size() != 1) return;
+        h.clear();
+        say(mk_dhcp(h, 0, OFFER, disc[0].xid, LEASED, SRV, lease, true));
+        h.step();
+        auto req = sent4(h, REQUEST);
+        CHECK(req.size() == 1 && d.state == Dhcp4::REQUESTING);
+        if (req.size() != 1) return;
+        h.clear();
+        h.events();
+        // The address was asked of SRV: an answer that names another server, or none, is not its answer.
+        say(mk_dhcp(h, 0, ACK, req[0].xid, LEASED, OTHER, lease, true));
+        say(mk_dhcp(h, 0, ACK, req[0].xid, LEASED, 0, lease, true));
+        say(mk_dhcp(h, 0, NAK, req[0].xid, 0, OTHER, {}, true));
+        say(mk_dhcp(h, 0, NAK, req[0].xid, 0, 0, {}, true));
+        h.step();
+        CHECK(d.state == Dhcp4::REQUESTING && !c.wan[0].ip && h.total().dhcp_stray == 4 && h.events().empty());
+        say(mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, true));
+        h.step();
+        CHECK(d.state == Dhcp4::BOUND && c.wan[0].ip == LEASED && h.total().dhcp_stray == 4);
+        h.sh.neigh.learn(1, SRV, Harness::gw_mac(0), h.now, true);
+        h.clear();
+        h.events();
+
+        // The renewal is asked of SRV, for the address in use. Nobody else ends the lease, and
+        // nobody at all moves it to another address.
+        jump(h, 1801000);
+        req = sent4(h, REQUEST);
+        CHECK(req.size() == 1 && d.state == Dhcp4::RENEWING);
+        if (req.size() != 1) return;
+        h.clear();
+        say(mk_dhcp(h, 0, ACK, req[0].xid, ELSE, SRV, lease, true));
+        say(mk_dhcp(h, 0, ACK, req[0].xid, LEASED, OTHER, lease, true));
+        say(mk_dhcp(h, 0, NAK, req[0].xid, 0, OTHER, {}, true));
+        say(mk_dhcp(h, 0, NAK, req[0].xid, 0, 0, {}, true));
+        h.step();
+        CHECK(d.state == Dhcp4::RENEWING && c.wan[0].ip == LEASED && h.total().dhcp_stray == 8 && h.events().empty());
+        // Past T2 everyone is asked, and anyone may answer: a provider whose servers answer for
+        // each other keeps its customer, a little later. Still for that address and no other.
+        h.clear();
+        jump(h, 1350000);
+        req = sent4(h, REQUEST);
+        CHECK(!req.empty() && d.state == Dhcp4::REBINDING);
+        if (req.empty()) return;
+        say(mk_dhcp(h, 0, ACK, req.back().xid, ELSE, OTHER, lease, true));
+        h.step();
+        CHECK(d.state == Dhcp4::REBINDING && c.wan[0].ip == LEASED && h.total().dhcp_stray == 9);
+        say(mk_dhcp(h, 0, ACK, req.back().xid, LEASED, OTHER, lease, true));
+        h.step();
+        CHECK(d.state == Dhcp4::BOUND && c.wan[0].ip == LEASED && d.server == OTHER && h.total().dhcp_stray == 9);
+    }
+    {
+        // An answer is believed for the identifier of its exchange: two routers alike in everything
+        // (MAC address, time of start) do not ask under the same one, nor one router twice.
+        Harness a(1, false, 1024, 65535, true, dhcp_wan), b(1, false, 1024, 65535, true, dhcp_wan);
+        jump(a, 100);
+        jump(b, 100);
+        auto da = sent4(a, DISCOVER), db = sent4(b, DISCOVER);
+        CHECK(da.size() == 1 && db.size() == 1);
+        if (da.size() == 1 && db.size() == 1) CHECK(da[0].xid != db[0].xid && same_mac(da[0].chaddr, db[0].chaddr));
+        std::set<uint32_t> ids;
+        for (unsigned i = 0; i < 200; i++) ids.insert(a.w[0]->new_xid());
+        CHECK(ids.size() == 200);
+    }
+    {
+        // DHCPv6. The uplink has a global address here: a packet to it can come from anywhere.
+        Harness h(1, false, 1024, 65535, true, pd_fixed);
+        const Dhcp6& d = h.w[0]->dhcp6();
+        const Bytes duid = cat({0, 3, 0, 1}, mac_bytes(h.sh.mac[1]));
+        const Bytes offer = ia_pd(300, 480, ia_prefix(P56, 56, 600, 1200));
+        const Bytes other{0, 3, 0, 1, 2, 0, 0, 0, 0xaa, 0x98};
+        const In6 global = IP6("2001:db8:113::2"), far = IP6("2001:db8:66::1");
+        run_for(h, 300);
+        auto sol = sent6(h, SOLICIT);
+        CHECK(sol.size() == 1 && d.state == Dhcp6::SOLICIT);
+        if (sol.size() != 1) return;
+        h.clear();
+        // The client speaks from its link-local address: an answer sent to another one is not an answer to it.
+        h.in(0, mk_dhcp6(h, ADVERTISE, sol[0].xid, duid, offer, 0x99, far, SRV_DUID, &global));
+        h.step();
+        CHECK(d.state == Dhcp6::SOLICIT && h.total().dhcp_stray == 1 && h.out.empty());
+        h.in(0, mk_dhcp6(h, ADVERTISE, sol[0].xid, duid, offer));
+        h.step();
+        auto rq = sent6(h, REQUEST6);
+        CHECK(rq.size() == 1 && d.state == Dhcp6::REQUEST);
+        if (rq.size() != 1) return;
+        h.clear();
+        // The prefix was asked of one server, by its name: no other gives it.
+        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, offer, 0x99, GW6, other));
+        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, offer, 0x99, far, SRV_DUID, &global));
+        h.step();
+        CHECK(d.state == Dhcp6::REQUEST && !d.plen && h.total().dhcp_stray == 3);
+        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, offer));
+        h.step();
+        CHECK(d.state == Dhcp6::BOUND && d.plen == 56 && d.prefix == P56);
+        h.clear();
+        h.events();
+        // The renewal: another server neither moves the delegation to a prefix of its own nor ends it.
+        jump(h, 300500);
+        auto rn = sent6(h, RENEW);
+        CHECK(rn.size() == 1 && d.state == Dhcp6::RENEW);
+        if (rn.size() != 1) return;
+        h.clear();
+        h.in(0, mk_dhcp6(h, REPLY, rn[0].xid, duid, ia_pd(300, 480, ia_prefix(Q56, 56, 600, 1200)), 0x99, GW6, other));
+        h.in(0, mk_dhcp6(h, REPLY, rn[0].xid, duid, ia_pd(0, 0, ia_prefix(P56, 56, 0, 0)), 0x99, GW6, other));
+        h.step();
+        CHECK(d.state == Dhcp6::RENEW && d.prefix == P56 && d.plen == 56 && h.total().dhcp_stray == 5 && h.events().empty());
+        // Past T2 anyone is asked and anyone may answer, on the link.
+        h.clear();
+        jump(h, 180500);
+        auto rb = sent6(h, REBIND);
+        CHECK(!rb.empty() && d.state == Dhcp6::REBIND);
+        if (rb.empty()) return;
+        h.in(0, mk_dhcp6(h, REPLY, rb.back().xid, duid, offer, 0x99, far, other, &global));
+        h.step();
+        CHECK(d.state == Dhcp6::REBIND && h.total().dhcp_stray == 6);
+        h.in(0, mk_dhcp6(h, REPLY, rb.back().xid, duid, offer, 0x99, GW6, other));
+        h.step();
+        CHECK(d.state == Dhcp6::BOUND && d.prefix == P56 && h.total().dhcp_stray == 6);
+    }
+    {
+        Harness a(1, false, 1024, 65535, true, pd_fixed), b(1, false, 1024, 65535, true, pd_fixed);
+        run_for(a, 300);
+        run_for(b, 300);
+        auto sa = sent6(a, SOLICIT), sb = sent6(b, SOLICIT);
+        CHECK(sa.size() == 1 && sb.size() == 1);
+        if (sa.size() == 1 && sb.size() == 1) CHECK(sa[0].xid != sb[0].xid);
+    }
+}
+
+// One LAN host does not take more than its share of a worker's public ports
+// and sessions (host-share, in per cent): what it asks beyond is refused
+// and counted, and the others go on.
+static void test_host_share() {
+    const rte_be32_t C = IP4(192, 168, 10, 27);
+    CHECK(Config{}.host_share == 50);
+    {
+        Harness h(1, false, 2000, 2009, true, [](Config& c) { c.host_share = 50; });
+        Nat& nat = h.w[0]->nat;
+        CHECK(nat.pool_ports(P_UDP) == 10 && nat.hosts_in_use() == 0);
+        for (uint16_t p = 0; p < 7; p++) h.in(0, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 53));
+        CHECK(h.out.size() == 5 && h.total().host_limit == 2 && h.total().no_port == 0 && h.mappings() == 5);
+        CHECK(nat.host_use(A).maps[P_UDP] == 5 && nat.host_use(A).sessions == 5 && nat.hosts_in_use() == 1 && nat.free_ports(P_UDP) == 5);
+        // Each pool is counted by itself, and a flow more on a mapping it has costs no port.
+        h.in(0, mk_tcp(h, LAN, 0x25, A, 6000, R1, 443, TCP_SYN));
+        h.in(0, mk_udp(h, LAN, 0x25, A, 6000, R2, 53));
+        CHECK(h.out.size() == 7 && h.total().host_limit == 2 && nat.host_use(A).maps[P_TCP] == 1);
+        // A mapping asked by NAT-PMP or PCP is a port like another.
+        uint16_t pub = 0;
+        CHECK(nat.pin(P_UDP, A, RTE_BE16(6100), 0, nullptr, h.now + 600000, pub, 0) == PinResult::QUOTA && nat.pins_in_use() == 0);
+        h.clear();
+        // The other half is there for the others.
+        for (uint16_t p = 0; p < 6; p++) h.in(0, mk_udp(h, LAN, 0x26, B, static_cast<uint16_t>(7000 + p), R1, 53));
+        CHECK(h.out.size() == 5 && h.total().host_limit == 3 && nat.free_ports(P_UDP) == 0 && nat.hosts_in_use() == 2);
+        h.clear();
+        // With the pool empty a third host is refused for that reason, and is not counted as holding anything.
+        h.in(0, mk_udp(h, LAN, 0x27, C, 8000, R1, 53));
+        CHECK(h.out.empty() && h.total().no_port == 1 && h.total().host_limit == 3 && nat.hosts_in_use() == 2 && nat.host_use(C).none());
+        // What a host held is its again once it is released.
+        h.advance(300000);
+        h.expire_all();
+        CHECK(h.mappings() == 0 && h.sessions() == 0 && nat.hosts_in_use() == 0 && nat.host_use(A).none() && nat.free_ports(P_UDP) == 10);
+        for (uint16_t p = 0; p < 7; p++) h.in(0, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 53));
+        CHECK(h.out.size() == 5 && h.total().host_limit == 5);
+    }
+    {
+        // Sessions: 64 in the table, 32 for one host. Those made from outside to its mapping are
+        // not its doing and are counted with the outside's (in_limit), not against it.
+        Harness h(1, true, 1024, 65535, true, [](Config& c) { c.host_share = 50; c.max_sessions = 64; });
+        Nat& nat = h.w[0]->nat;
+        for (uint8_t i = 0; i < 40; i++) h.in(0, mk_udp(h, LAN, 0x25, A, 5000, IP4(9, 9, 9, static_cast<uint8_t>(i + 1)), 4000));
+        CHECK(h.out.size() == 32 && h.total().host_limit == 8 && h.total().no_session == 0 && h.sessions() == 32 && h.mappings() == 1);
+        CHECK(nat.host_use(A).sessions == 32 && nat.host_use(A).maps[P_UDP] == 1);
+        if (h.out.size() != 32) return;
+        const uint16_t pub = sport(h.out[0].m);
+        h.clear();
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, IP4(9, 9, 9, 1), 4000));  // a flow it has
+        CHECK(h.out.size() == 1 && h.total().host_limit == 8);
+        // Refused from a port it has no mapping for yet: the mapping made for it is not left behind.
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5001, R1, 4000));
+        CHECK(h.out.size() == 1 && h.total().host_limit == 9 && h.mappings() == 1 && nat.host_use(A).maps[P_UDP] == 1);
+        h.clear();
+        h.in(0, mk_udp(h, WAN, 0x99, R2, 4000, WAN_IP, pub));
+        CHECK(h.out.size() == 1 && h.sessions() == 33 && nat.host_use(A).sessions == 32 && nat.sessions_from_outside() == 1);
+        h.clear();
+        for (uint8_t i = 0; i < 31; i++) h.in(0, mk_udp(h, LAN, 0x26, B, 5000, IP4(9, 9, 9, static_cast<uint8_t>(i + 1)), 4000));
+        CHECK(h.out.size() == 31 && h.sessions() == 64 && h.total().host_limit == 9 && h.total().no_session == 0);
+        h.clear();
+        h.advance(31000);  // flows nobody answered: 30 s
+        h.expire_all();
+        CHECK(h.sessions() == 0 && nat.hosts_in_use() == 0);
+        for (uint8_t i = 0; i < 33; i++) h.in(0, mk_udp(h, LAN, 0x25, A, 5000, IP4(9, 9, 9, static_cast<uint8_t>(i + 1)), 4000));
+        CHECK(h.out.size() == 32 && h.total().host_limit == 10);
+    }
+    {
+        // host-share 100: no limit, and nothing is refused for it (one host may have all there is).
+        Harness h(1, false, 2000, 2009, true, [](Config& c) { c.host_share = 100; c.max_sessions = 64; });
+        for (uint16_t p = 0; p < 11; p++) h.in(0, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 53));
+        CHECK(h.out.size() == 10 && h.total().host_limit == 0 && h.total().no_port == 1);
+    }
+    {
+        // Four workers: each counts what the host holds with it, as each has its own table and pools.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) { c.host_share = 50; c.max_sessions = 64; });
+        unsigned sent = 0;
+        for (uint16_t p = 0; p < 400; p++) { nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 4000)); sent++; }
+        uint64_t held = 0;
+        for (auto& x : h.w) {
+            CHECK(x->nat.host_use(A).sessions == 32 && x->st.host_limit > 0);
+            held += x->nat.host_use(A).sessions;
+        }
+        CHECK(h.out.size() == held && held == 128 && h.total().host_limit == sent - held && mismatches(h) == 0);
+        h.clear();
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x26, B, 7000, R1, 4000));
+        CHECK(h.out.size() == 1);
+    }
+    {
+        // The setting.
+        auto args = [](std::vector<const char*> more, Config& c) {
+            std::vector<const char*> a{"t", "--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1"};
+            a.insert(a.end(), more.begin(), more.end());
+            return parse_args(static_cast<int>(a.size()), const_cast<char**>(a.data()), c);
+        };
+        Config c, d, e, f;
+        CHECK(args({}, c) && c.host_share == 50);
+        CHECK(args({"--host-share", "30"}, d) && d.host_share == 30);
+        CHECK(args({"--host-share", "100"}, e) && e.host_share == 100);
+        CHECK(!args({"--host-share", "0"}, f) && !args({"--host-share", "101"}, f) && !args({"--host-share", "half"}, f));
+    }
+}
+
+// The tables hash under a key nobody outside has: which keys fall together
+// depends on it, and it is new at every start.
+static void test_keyed_hash() {
+    const HashKey of_tests = g_hash_key;
+    const HashKey k1 = HashKey::fresh(), k2 = HashKey::fresh();
+    CHECK(std::memcmp(&k1, &k2, sizeof k1) != 0 && std::memcmp(&k1, &of_tests, sizeof k1) != 0);
+    // Keys that fall together under one key (the same 10 low bits, a group of a table) do not under another.
+    auto low = [](uint32_t h) { return h & 1023; };
+    for (unsigned form = 0; form < 3; form++) {
+        auto hash = [form](uint64_t i) {
+            if (form == 0) return keyed_hash(i, 4);
+            uint8_t b[40] = {};
+            std::memcpy(b + (form == 1 ? 4 : 30), &i, 8);
+            return form == 1 ? keyed_hash_12(b, 12, 0) : keyed_hash_40(b, 40, 0);
+        };
+        g_hash_key = k1;
+        std::vector<uint64_t> together;
+        const uint32_t want = low(hash(0));
+        for (uint64_t i = 1; together.size() < 64 && i < 1000000; i++)
+            if (low(hash(i)) == want) together.push_back(i);
+        CHECK(together.size() == 64);
+        g_hash_key = k2;
+        std::set<uint32_t> groups;
+        for (uint64_t i : together) groups.insert(low(hash(i)));
+        CHECK(groups.size() > 56);  // 64 keys over 1024 groups: about 62
+        // And under any one key the keys spread: 16384 of them over 1024 groups, none with three times its share.
+        std::vector<unsigned> load(1024, 0);
+        for (uint64_t i = 0; i < 16384; i++) load[low(hash(i * 0x10001))]++;
+        CHECK(*std::max_element(load.begin(), load.end()) < 48 && *std::min_element(load.begin(), load.end()) > 0);
+    }
+    // Every byte of a key counts.
+    g_hash_key = k1;
+    uint8_t key[40];
+    for (unsigned i = 0; i < 40; i++) key[i] = static_cast<uint8_t>(i * 29 + 3);
+    const uint32_t h4 = keyed_hash_4(key, 4, 0), h8 = keyed_hash_8(key, 8, 0), h12 = keyed_hash_12(key, 12, 0),
+                   h40 = keyed_hash_40(key, 40, 0);
+    for (unsigned i = 0; i < 40; i++) {
+        key[i] ^= 0x40;
+        if (i < 4) CHECK(keyed_hash_4(key, 4, 0) != h4);
+        if (i < 8) CHECK(keyed_hash_8(key, 8, 0) != h8);
+        if (i < 12) CHECK(keyed_hash_12(key, 12, 0) != h12);
+        CHECK(keyed_hash_40(key, 40, 0) != h40);
+        key[i] ^= 0x40;
+    }
+    g_hash_key = of_tests;
+    // A router works the same under any key: the same flows, there and back.
+    for (int round = 0; round < 2; round++) {
+        g_hash_key = round ? k2 : k1;
+        {
+            Harness h(4);
+            unsigned back = 0;
+            for (uint16_t p = 0; p < 500; p++) {
+                nic_rx(h, LAN, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(6000 + p), R1, 53));
+                if (h.out.size() != 1) break;
+                const uint16_t pub = sport(h.out[0].m);
+                h.clear();
+                nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pub));
+                back += h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 6000 + p;
+                h.clear();
+                nic_rx6(h, LAN, mk_udp6(h, LAN, 0x25, A6, static_cast<uint16_t>(6000 + p), R6a, 53));
+                nic_rx6(h, WAN, mk_udp6(h, WAN, 0x99, R6a, 53, A6, static_cast<uint16_t>(6000 + p)));
+                back += h.out.size() == 2;
+                h.clear();
+            }
+            CHECK(back == 1000 && h.sessions() == 500 && h.sessions6() == 500 && mismatches(h) == 0 && h.total().handoff == 0);
+        }
+        g_hash_key = of_tests;
+    }
+}
+
+// A DHCP option whose value is a credential (the authentication option: 90,
+// and 11 in DHCPv6) can come from a file, and is not left where `ps` shows it.
+static void test_secret_options() {
+    const Bytes value{1, 2, 'f', 't', 'i', '/', 'a', 'b', 'c'};
+    auto args = [](std::vector<std::string>& own, Config& c) {
+        std::vector<char*> a;
+        for (std::string& x : own) a.push_back(x.data());
+        return parse_args(static_cast<int>(a.size()), a.data(), c);
+    };
+    auto file_with = [](const char* text) {
+        char path[] = "/tmp/nr-opt-XXXXXX";
+        const int fd = mkstemp(path);
+        CHECK(fd >= 0 && write(fd, text, std::strlen(text)) == static_cast<ssize_t>(std::strlen(text)));
+        close(fd);
+        return std::string(path);
+    };
+    const std::string path = file_with("hex:01:02,str:fti/abc  \n# what follows the first line is not read\n");
+    const std::vector<std::string> base{"t", "--lan-ip", "192.168.10.1/24", "--wan-ip", "dhcp", "--wan-dhcp6", "on", "--lan-ip6", "pd"};
+    {
+        // From a file, alone or among other pieces; in the keys of an uplink as well.
+        std::vector<std::string> own = base;
+        for (const char* x : {"--wan-dhcp-option", "", "--wan-dhcp6-option", "", "--wan-dhcp-option", "60=str:sagem"}) own.push_back(x);
+        own[10] = "90=file:" + path;
+        own[12] = "11=str:x,file:" + path + ",hex:ff";
+        Config c;
+        CHECK(args(own, c));
+        CHECK(c.wan[0].dhcp_opts.size() == 2 && c.wan[0].dhcp_opts[0].code == 90 && c.wan[0].dhcp_opts[0].data == value);
+        CHECK(c.wan[0].dhcp6_opts.size() == 1 && c.wan[0].dhcp6_opts[0].data == cat(cat({'x'}, value), {0xff}));
+        hide_secret_args();
+        CHECK(own[10] == "90=file:" + path && own[12] == "11=str:x,file:" + path + ",hex:xx" && own[14] == "60=str:sagem");
+        std::vector<std::string> up{"t", "--lan-ip", "192.168.10.1/24", "--uplink", "fibre port=1 ip=dhcp opt=90=file:" + path};
+        Config u;
+        CHECK(args(up, u) && u.wan[0].dhcp_opts.size() == 1 && u.wan[0].dhcp_opts[0].data == value);
+    }
+    {
+        // Given as arguments all the same: written over once read, the other options left as they are.
+        std::vector<std::string> own = base;
+        for (const char* x : {"--wan-dhcp-option", "90=hex:01:02,str:fti/abc", "--wan-dhcp6-option", "11=hex:0102,str:fti/abc",
+                              "--wan-dhcp-option", "60=str:sagem", "--wan-dhcp6-option", "16=hex:0000040e,str:sagem"})
+            own.push_back(x);
+        Config c;
+        CHECK(args(own, c) && c.wan[0].dhcp_opts.size() == 2 && c.wan[0].dhcp_opts[0].data == value &&
+              c.wan[0].dhcp6_opts[0].data == value);
+        CHECK(own[10] == "90=hex:01:02,str:fti/abc");  // parse_args alone changes nothing: the tests give it constants
+        hide_secret_args();
+        CHECK(own[10] == "90=hex:xxxxx,str:xxxxxxx" && own[12] == "11=hex:xxxx,str:xxxxxxx" && own[14] == "60=str:sagem" &&
+              own[16] == "16=hex:0000040e,str:sagem");
+        CHECK(c.wan[0].dhcp_opts[0].data == value);
+        hide_secret_args();  // once: nothing is kept of the arguments after it
+        std::vector<std::string> up{"t", "--lan-ip", "192.168.10.1/24", "--lan-ip6", "pd", "--uplink",
+                                    "fibre port=1 ip=dhcp dhcp6=on opt=90=str:fti/abc opt=60=str:sagem opt6=11=hex:0102 weight=2"};
+        Config u;
+        CHECK(args(up, u) && u.wan[0].dhcp_opts.size() == 2 && u.wan[0].dhcp6_opts.size() == 1);
+        hide_secret_args();
+        CHECK(up[6] == "fibre port=1 ip=dhcp dhcp6=on opt=90=str:xxxxxxx opt=60=str:sagem opt6=11=hex:xxxx weight=2");
+    }
+    {
+        // Refused: no file, an empty one, one that is not a value, one that names a file. A value that
+        // is wrong is not shown when it is a credential: what the router prints is kept in a journal.
+        const std::string empty = file_with("\n"), bad = file_with("fti/abc\n"), nested = file_with(("file:" + path + "\n").c_str());
+        for (const std::string& v : {std::string("90=file:/nonexistent/nr-opt"), "90=file:" + empty, "90=file:" + bad, "90=file:" + nested,
+                                     std::string("90=hex:010,str:fti/abc")}) {
+            std::vector<std::string> own = base;
+            own.push_back("--wan-dhcp-option");
+            own.push_back(v);
+            Config c;
+            std::fflush(stderr);
+            const int keep = dup(2);
+            const std::string log = file_with("");
+            const int to = open(log.c_str(), O_WRONLY | O_TRUNC);
+            dup2(to, 2);
+            const bool ok = args(own, c);
+            std::fflush(stderr);
+            dup2(keep, 2);
+            close(keep);
+            close(to);
+            std::ifstream in(log);
+            const std::string said((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(!ok && said.find("invalid --wan-dhcp-option: 90=") == 0 && said.find("fti/abc") == std::string::npos);
+            unlink(log.c_str());
+        }
+        std::vector<std::string> up{"t", "--lan-ip", "192.168.10.1/24", "--uplink", "fibre port=1 ip=dhcp opt=90=hex:010,str:fti/abc"};
+        Config u;
+        std::fflush(stderr);
+        const int keep = dup(2);
+        const std::string log = file_with("");
+        const int to = open(log.c_str(), O_WRONLY | O_TRUNC);
+        dup2(to, 2);
+        const bool ok = args(up, u);
+        std::fflush(stderr);
+        dup2(keep, 2);
+        close(keep);
+        close(to);
+        std::ifstream in(log);
+        const std::string said((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(!ok && said.find("opt=90=hex:xxx,str:xxxxxxx") != std::string::npos && said.find("fti/abc") == std::string::npos);
+        for (const std::string& f : {log, empty, bad, nested}) unlink(f.c_str());
+    }
+    unlink(path.c_str());
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -9191,6 +9903,7 @@ int main() {
         std::printf("EAL init failed\n");
         return 2;
     }
+    hash_key_for_tests();  // the tables hash under a given key: a run is like the one before
     g_pool = rte_pktmbuf_pool_create("test_pool", 32767, 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     g_big = rte_pktmbuf_pool_create("test_big", 255, 0, 0, RTE_PKTMBUF_HEADROOM + 9088, SOCKET_ID_ANY);
     if (!g_pool || !g_big || !shaper_register_meta()) {
@@ -9249,6 +9962,12 @@ int main() {
     test_port_choice();
     test_wan_source();
     test_outside_sessions();
+    test_tcp_end_checked();
+    test_frag_flood();
+    test_dhcp_answers();
+    test_host_share();
+    test_keyed_hash();
+    test_secret_options();
     test_fw_conditions();
     test_lan_routing();
     test_lan_rules();

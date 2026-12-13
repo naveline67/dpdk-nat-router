@@ -51,6 +51,10 @@ constexpr uint32_t LAN_NOTE_MS = 5000;
 // What marks such a note among the packets of a hand-off ring: an EtherType
 // for local experiments (IEEE 802), which nothing the router forwards has.
 constexpr uint16_t LAN_NOTE_TYPE = 0x88B5;
+// The same for the note of a worker that accepted the first fragment of a
+// datagram another worker handed to it (Worker::frag_note): the other of the
+// two EtherTypes for local experiments.
+constexpr uint16_t FRAG_NOTE_TYPE = 0x88B6;
 
 // The rules and forwards the control socket asks for (control.hpp), made by
 // the main lcore and put in place by worker 0, which leaves the old ones here.
@@ -219,6 +223,9 @@ struct WorkerStats {
     // translated and forwarded, first fragments and later ones. frag_wait:
     // held because they came before the first fragment.
     uint64_t frag = 0, frag_fwd = 0, frag_wait = 0;
+    // Notes sent to the worker that handed over a first fragment, to say it
+    // was accepted (not packets of the traffic).
+    uint64_t frag_note = 0;
     uint64_t bad_csum = 0;      // IPv4 header checksum wrong
     uint64_t csum_sw = 0;       // IPv4 headers whose checksum was computed here, for want of a "good" from the NIC
     uint64_t wrong_vlan = 0;    // received with tags that are not those of a network of the port
@@ -226,6 +233,9 @@ struct WorkerStats {
     // New flows from outside refused because the sessions created from
     // outside already fill their share of the worker's table (Nat::session).
     uint64_t in_limit = 0;
+    // New flows refused to a LAN host that already holds its share of the
+    // worker's sessions, or of a pool of public ports (Config::host_share).
+    uint64_t host_limit = 0;
     // Several uplinks. no_uplink: from a host a rule ties to one uplink only,
     // while that uplink is dead. failover: mappings moved to another uplink.
     // probe_tx: echo requests sent to watch the uplinks.
@@ -235,6 +245,11 @@ struct WorkerStats {
     // because their uplink has no address yet, or IPv6 no gateway. dhcp_tx,
     // dhcp_rx: DHCP and DHCPv6 messages sent, and received for the clients.
     uint64_t no_addr = 0, dhcp_tx = 0, dhcp_rx = 0;
+    // Answers to the clients that were not believed, although they carried
+    // the identifier of the exchange: from another server than the one
+    // asked, for another address than the one asked for, or (DHCPv6) not
+    // sent to the link-local address the client speaks from.
+    uint64_t dhcp_stray = 0;
     // Jumbo frames on the LAN (--lan-mtu): packets from the LAN that the WAN
     // link cannot take. too_big: not forwarded, and answered with an ICMP
     // error when their kind allows one. frag_out: sent as fragments.
@@ -281,6 +296,8 @@ public:
     void sync() { if (unlikely(gen_ != sh_.gen.load(std::memory_order_acquire))) resync(); }
     const Dhcp4& dhcp4(unsigned up) const { return dyn_->v4[up]; }  // worker 0 of a router with Config::dyn
     const Dhcp6& dhcp6() const { return dyn_->v6; }
+    // A transaction identifier for the clients: from a key the kernel gave (Dyn::ids).
+    uint32_t new_xid();
     // Worker 0, from one run to the next (dhcp.cpp): the leases of the last
     // run, given before the first round; and at stop, what the provider gave
     // is given back on the uplinks that ask for it.
@@ -400,6 +417,9 @@ private:
     void frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to = -1);
     void frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, bool from_nic);
     void frag_translated(rte_be32_t addr, unsigned up);  // the first fragment being processed was translated: remember how
+    FragEntry& frag_accepted();                          // the first fragment being processed was accepted
+    void frag_note(const FragKey& k, unsigned to);       // tells the worker that handed it over
+    void frag_note_in(rte_mbuf* m, unsigned from);
     void frag_release(const FragKey& k);
     // The network a received frame came in on (valid once untag() accepted
     // it), or the one a frame is about to leave on: m->vlan_tci names it.
@@ -529,6 +549,9 @@ private:
     uint64_t wait_next_ = 0;  // when to look at them again without an answer
     FragTable frags_;
     const FragKey* first_frag_ = nullptr;  // set while the first fragment of a datagram is being processed
+    // The worker whose hand-off ring the packet being processed came from
+    // (this worker: none), and the same for the first fragment in first_frag_.
+    unsigned ring_from_, frag_from_;
     HeldFrag fheld_[FRAG_HOLD];
     unsigned nfheld_ = 0;
     uint64_t fheld_next_ = 0;  // when to look for held fragments that waited too long

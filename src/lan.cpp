@@ -134,10 +134,7 @@ void Worker::lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic) {
         if (!s) return;  // kept for later, or refused
         lan_touch(*s, p.l4);
     }
-    if (unlikely(first_frag_)) {
-        if (FragEntry* e = frags_.find(*first_frag_, now_)) e->translated = e->lan = true;
-        st.frag_fwd++;
-    }
+    if (unlikely(first_frag_)) frag_accepted().lan = true;
     ip_dec_ttl(p.ip);
     st.lan_fwd++;
     (void)to;  // the network of the destination: emit_lan finds it again, as it must for a packet that waited

@@ -259,7 +259,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
     const Config& c = g_sh.cfg;
     WorkerStats t;
     uint64_t sessions = 0, mappings = 0, sessions6 = 0, pinned = 0, on_up[MAX_WAN] = {};
-    uint64_t lan_flows = 0, cut = 0;
+    uint64_t lan_flows = 0, cut = 0, doubted = 0;
     std::fprintf(out, "workers rx:");
     for (auto& w : ws) {
         const WorkerStats& s = w->st;
@@ -272,7 +272,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.wrong_vlan += s.wrong_vlan;
         t.not_for_us += s.not_for_us; t.spoof += s.spoof; t.unsupported += s.unsupported;
         t.no_mapping += s.no_mapping; t.filtered += s.filtered; t.no_port += s.no_port;
-        t.no_session += s.no_session; t.in_limit += s.in_limit; t.ttl += s.ttl; t.local_echo += s.local_echo; t.icmp_err += s.icmp_err;
+        t.no_session += s.no_session; t.in_limit += s.in_limit; t.host_limit += s.host_limit; t.frag_note += s.frag_note; t.ttl += s.ttl; t.local_echo += s.local_echo; t.icmp_err += s.icmp_err;
         t.too_big += s.too_big; t.frag_out += s.frag_out; t.frag_fwd += s.frag_fwd; t.frag_wait += s.frag_wait;
         sessions += w->nat.sessions_in_use(); mappings += w->nat.mappings_in_use();
         sessions6 += w->fw6.sessions_in_use();
@@ -281,18 +281,19 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.fw_lan += s.fw_lan; t.lan_fwd += s.lan_fwd; t.lan_note += s.lan_note; t.fw_log_lost += s.fw_log_lost;
         lan_flows += w->lan.sessions_in_use();
         cut += w->nat.st.sess_cut + w->fw6.cut + w->lan.cut;
+        doubted += w->nat.st.end_doubted + w->fw6.end_doubted;
         t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
         t.no_uplink += s.no_uplink; t.failover += s.failover; t.probe_tx += s.probe_tx;
-        t.no_addr += s.no_addr; t.dhcp_tx += s.dhcp_tx; t.dhcp_rx += s.dhcp_rx;
+        t.no_addr += s.no_addr; t.dhcp_tx += s.dhcp_tx; t.dhcp_rx += s.dhcp_rx; t.dhcp_stray += s.dhcp_stray;
         pinned += w->nat.pins_in_use();
         for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w->nat.mappings_on(u);
     }
     std::fprintf(out, "\n  rx %lu tx %lu tx_drop %lu | handoff %lu (of which from WAN port %lu, drop %lu) rss_mismatch %lu hairpin %lu | sessions %lu mappings %lu\n",
                 t.rx, t.tx, t.tx_drop, t.handoff, t.handoff_wan, t.handoff_drop, t.rss_mismatch, t.hairpin, sessions, mappings);
     std::fprintf(out, "  drops: not_ip %lu bad_ip %lu bad_csum %lu frag %lu not_for_us %lu spoof %lu unsupported %lu no_mapping %lu "
-                "filtered %lu no_port %lu no_session %lu in_limit %lu ttl %lu neigh_miss %lu wrong_vlan %lu too_big %lu\n",
+                "filtered %lu no_port %lu no_session %lu in_limit %lu host_limit %lu ttl %lu neigh_miss %lu wrong_vlan %lu too_big %lu\n",
                 t.not_ip, t.bad_ip, t.bad_csum, t.frag, t.not_for_us, t.spoof, t.unsupported, t.no_mapping, t.filtered,
-                t.no_port, t.no_session, t.in_limit, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
+                t.no_port, t.no_session, t.in_limit, t.host_limit, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
     std::fprintf(out, "  arp rx %lu req_tx %lu neigh_wait %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
                 t.arp_rx, t.arp_req_tx, t.neigh_wait, t.local_echo, t.icmp_err, t.shaped, t.shape_drop, t.csum_sw);
     // A worker's pool of public ports runs dry on its own, whatever the others
@@ -313,12 +314,16 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         std::fprintf(out, " %s %zu of %zu (worker %u%s%s)%s", proto[p], low, of, at, c.nwan > 1 ? ", " : "",
                     c.nwan > 1 ? c.wan[on].name.c_str() : "", p + 1 < P_COUNT ? "," : "\n");
     }
-    std::fprintf(out, "  fragments: frag_fwd %lu frag_wait %lu frag_out %lu\n", t.frag_fwd, t.frag_wait, t.frag_out);
+    std::fprintf(out, "  fragments: frag_fwd %lu frag_wait %lu frag_out %lu frag_note %lu\n", t.frag_fwd, t.frag_wait, t.frag_out, t.frag_note);
     // Rules may come and go while the router runs: the line stays once it has had something to say.
     if (g_sh.cfg.snat.active() || !g_sh.cfg.fw.empty() || t.fwd || t.dmz || t.fw_out || t.fw_in || t.fw_lan || cut)
         std::fprintf(out, "  rules: port forwards %lu dmz host %lu | firewall drops out %lu in %lu lan %lu | sessions ended by a "
                           "change of the rules %lu | log lines lost %lu\n",
                      t.fwd, t.dmz, t.fw_out, t.fw_in, t.fw_lan, cut, t.fw_log_lost);
+    // A few of these come with ordinary traffic (a reset far ahead of what the host has acknowledged);
+    // many of them, to connections that go on, are someone guessing.
+    if (doubted)
+        std::fprintf(out, "  tcp: %lu reset(s) or FIN from outside forwarded but not believed (sequence number out of place)\n", doubted);
     if (c.lan_routing)
         std::fprintf(out, "  between LAN networks: forwarded %lu, flows %lu (each counted on the two workers that see it), notes %lu\n",
                      t.lan_fwd, lan_flows, t.lan_note);
@@ -344,8 +349,8 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
             if (g_sh.status4[u][0]) line += std::string(line.empty() ? "" : ", ") + g_sh.status4[u];
         if (g_sh.status6[0]) line += std::string(line.empty() ? "" : ", ") + g_sh.status6;
         rte_spinlock_unlock(&g_sh.status_lock);
-        std::fprintf(out, "  from the provider: %s | dhcp tx %lu rx %lu, no_addr %lu\n", line.empty() ? "nothing yet" : line.c_str(),
-                    t.dhcp_tx, t.dhcp_rx, t.no_addr);
+        std::fprintf(out, "  from the provider: %s | dhcp tx %lu rx %lu (not believed %lu), no_addr %lu\n",
+                    line.empty() ? "nothing yet" : line.c_str(), t.dhcp_tx, t.dhcp_rx, t.dhcp_stray, t.no_addr);
     }
     for (unsigned p = 0; p < c.nports; p++) {
         const uint16_t dev = c.ports[p].id;
@@ -548,6 +553,7 @@ int main(int argc, char** argv) {
         rte_eal_cleanup();
         return 1;
     }
+    hide_secret_args();  // a credential given as an argument is no longer in what `ps` shows
 
     std::vector<unsigned> lcores;
     unsigned lc;

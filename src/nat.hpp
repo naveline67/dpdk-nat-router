@@ -18,6 +18,7 @@
 #include <rte_prefetch.h>
 
 #include "config.hpp"
+#include "hash.hpp"
 #include "rand.hpp"
 #include "steer.hpp"
 
@@ -61,7 +62,10 @@ enum class PinResult : uint8_t { OK, NO_PORT, FULL, QUOTA, NONCE };
 // packet of the handshake, which acknowledges the sequence number of the
 // second). Anyone can send a SYN, and an ACK after it, under any source
 // address; only who receives the answers knows the number to acknowledge.
-enum : uint8_t { S_OUT = 1, S_IN = 2, S_FIN_OUT = 4, S_FIN_IN = 8, S_RST = 16, S_NEW_IN = 32 };
+// S_ACK_OUT: the last packet of the inside host had the ACK flag, so the
+// acknowledgment number kept of it (TcpSeen) is one.
+enum : uint8_t { S_OUT = 1, S_IN = 2, S_FIN_OUT = 4, S_FIN_IN = 8, S_RST = 16, S_NEW_IN = 32, S_ACK_OUT = 64 };
+static_assert(S_ACK_OUT == TCP_ACK << 2);  // track moves the flag of the packet there
 // Session::used and Session6::used: free, or who created the session. A
 // session is created from outside on a mapping that is open to the outside
 // (endpoint-independent filtering, a mapping its host asked for) or, for
@@ -74,29 +78,47 @@ constexpr uint32_t TCP_NEW_IN_TIMEOUT_S = 30;
 // outside may acknowledge: the bytes that packet can carry. One guess in
 // 65536 falls in there.
 constexpr uint32_t TCP_ACK_SLACK = 65535;
+// How far beyond the last acknowledgment of the inside host the sequence
+// number of a RST or a FIN from outside may be, for the session to be ended
+// by it: what the outside may have sent that the inside host had not yet
+// acknowledged when its last packet went by. A megabyte is 8 ms of a
+// gigabit per second. One guess in 4096 falls in there (track_end).
+constexpr uint32_t TCP_END_WINDOW = 1u << 20;
+
+// What a session keeps of the last TCP packet the inside host sent on it: its
+// sequence number, plus one when it was a SYN, and its acknowledgment number
+// (meaningful with S_ACK_OUT), both as they are on the wire. The outside
+// cannot see these numbers unless it is the other end of the connection, or
+// on the path: they are what a packet from outside is compared with before
+// it is believed to open the connection (S_NEW_IN) or to end it.
+struct TcpSeen {
+    rte_be32_t seq, ack;
+};
+static_assert(sizeof(TcpSeen) == 8 && TCP_ACKNO == TCP_SEQ + 4);
 
 // Connection tracking shared by the IPv4 sessions and the IPv6 firewall:
 // track folds one packet into a session's flags, and idle_timeout_ms gives
 // the idle time after which a session in that state expires.
 //
 // tcp: the TCP header of the packet (20 bytes at least), unused for the
-// other protocols. ack_wanted belongs to the session and is used while it
-// has S_NEW_IN: the sequence number of the inside host's last packet, plus
-// one when that was a SYN.
+// other protocols. seen belongs to the session.
 //
 // track is on the path of every packet that has a session, and stays in
-// the code of its callers; what it does for a connection with S_NEW_IN is
-// rare and stays out of it (track_new_in, nat.cpp).
-void track_new_in(uint8_t& flags, uint32_t& ack_wanted, bool outbound, const uint8_t* tcp);
+// the code of its callers; what it does for a SYN, a FIN, a RST and a
+// connection with S_NEW_IN is rare and stays out of it (track_rare, nat.cpp).
+void track_rare(uint8_t& flags, TcpSeen& seen, bool outbound, const uint8_t* tcp, uint64_t& doubted);
 inline bool tcp_closed(uint8_t flags) { return (flags & S_RST) || ((flags & S_FIN_OUT) && (flags & S_FIN_IN)); }
-[[gnu::always_inline]] inline void track(uint8_t proto, uint8_t& flags, uint32_t& ack_wanted, bool outbound, const uint8_t* tcp) {
+[[gnu::always_inline]] inline void track(uint8_t proto, uint8_t& flags, TcpSeen& seen, bool outbound, const uint8_t* tcp,
+                                         uint64_t& doubted) {
     if (proto == P_TCP) {
         const uint8_t tf = tcp[TCP_FLAGS];
         // A fresh SYN on a finished connection starts a new one on the same tuple.
         if ((tf & TCP_SYN) && !(tf & TCP_ACK) && tcp_closed(flags)) flags = outbound ? 0 : S_NEW_IN;
-        if (unlikely(flags & S_NEW_IN)) track_new_in(flags, ack_wanted, outbound, tcp);
-        if (tf & TCP_FIN) flags |= outbound ? S_FIN_OUT : S_FIN_IN;
-        if (tf & TCP_RST) flags |= S_RST;
+        if (outbound) {
+            std::memcpy(&seen, tcp + TCP_SEQ, sizeof seen);
+            flags = static_cast<uint8_t>((flags & ~S_ACK_OUT) | (tf & TCP_ACK) << 2);
+        }
+        if (unlikely((flags & S_NEW_IN) | (tf & (TCP_SYN | TCP_FIN | TCP_RST)))) track_rare(flags, seen, outbound, tcp, doubted);
     }
     flags |= outbound ? S_OUT : S_IN;
 }
@@ -118,7 +140,7 @@ struct alignas(32) Session {
     uint8_t proto, flags, used, up;
     uint32_t next_free;
     uint64_t last_ms;
-    uint32_t ack_wanted;  // see track
+    TcpSeen seen;  // see track
 };
 static_assert(sizeof(Session) == 32);
 
@@ -128,12 +150,26 @@ struct MapKey { rte_be32_t ip; rte_be16_t port; uint8_t proto; uint8_t z; };
 struct SesKey { rte_be32_t rip; rte_be16_t rport; uint16_t pport; uint8_t proto; uint8_t up; uint8_t z[2]; };
 static_assert(sizeof(MapKey) == 8 && sizeof(SesKey) == 12);
 
+// What one inside host holds on a worker: the sessions it opened itself, and
+// its mappings in each protocol. No host may hold more than its share
+// (Config::host_share) of the worker's session table, nor of a pool of public
+// ports: a host that opens flows without end, by mistake or not, then stops
+// at its share and the other hosts still find room. Counted where a session
+// or a mapping is made or ends, never on the path of a packet that has one.
+struct HostUse {
+    uint32_t sessions = 0;
+    uint32_t maps[P_COUNT] = {};
+    bool none() const { return !sessions && !maps[P_TCP] && !maps[P_UDP] && !maps[P_ICMP]; }
+};
+
 struct NatStats {
     uint64_t map_created = 0, map_freed = 0, sess_created = 0, sess_expired = 0;
     uint64_t port_exhausted = 0, sess_full = 0;
+    uint64_t host_full = 0;  // mappings and sessions refused to a host that had its share
     uint64_t in_full = 0;    // sessions refused to packets from outside: their share of the table was full
     uint64_t map_moved = 0;  // mappings orphaned: their endpoint went to another uplink
     uint64_t sess_cut = 0;   // sessions ended by a review of the rules (Nat::review)
+    uint64_t end_doubted = 0;  // RST and FIN from outside not believed: their sequence number was out of place (track_rare)
 };
 
 class Nat {
@@ -171,6 +207,13 @@ public:
     }
     bool outside_full() const { return in_used_ >= in_max_; }
     uint32_t sessions_from_outside() const { return in_used_; }
+    // Why the last map_out, pin or session that made nothing made nothing:
+    // true when the inside host had its share (HostUse), false when the
+    // worker itself had no room.
+    bool host_refused() const { return host_refused_; }
+    // What an inside host holds on this worker now (all zero when nothing).
+    HostUse host_use(rte_be32_t inside_ip) const;
+    uint32_t hosts_in_use() const { return hosts_used_; }
     // Takes a mapping away from its inside endpoint, which is about to get
     // one on another uplink (see the top of this file).
     void orphan(Proto p, PubRef pub);
@@ -187,7 +230,7 @@ public:
     // Fetches the mapping of a public port: an inbound packet reads it.
     void prefetch_mapping(Proto p, PubRef pub) const { rte_prefetch0(&maps_[ref_up(pub)][p][ref_port(pub)]); }
     void touch(Session& s, bool outbound, const uint8_t* tcp, uint64_t now) {  // tcp: see track
-        track(s.proto, s.flags, s.ack_wanted, outbound, tcp);
+        track(s.proto, s.flags, s.seen, outbound, tcp, st.end_doubted);
         s.last_ms = now;
     }
     // Frees a mapping that ended up with no session (session table full).
@@ -209,6 +252,7 @@ public:
     // session is looked at again, a share of the table at each call, and the
     // ones `denied` says so of are ended (Worker::review). denied gets the
     // session and its mapping, which names the inside endpoint.
+    // (A session on an orphan is left alone: it is on its way out already.)
     void review_start() { review_left_ = static_cast<uint32_t>(ses_.size()); }
     bool reviewing() const { return review_left_ != 0; }
     template <class F> void review(uint32_t budget, F&& denied) {
@@ -232,13 +276,17 @@ public:
     // is free in this worker's pool, else the port the same endpoint has in
     // the other protocol, else the next free one. nonce: 12 bytes or null.
     // A new mapping is made on uplink `up`; an existing one stays where it is
-    // (find_out says where).
+    // (find_out says where). A request without a nonce (NAT-PMP) changes
+    // nothing of a pin that has one (asked by PCP): NONCE.
     PinResult pin(Proto p, rte_be32_t inside_ip, rte_be16_t inside_port, uint16_t suggested, const uint8_t* nonce,
                   uint64_t until_ms, uint16_t& public_port, unsigned up = 0);
     // Ends a pin: the mapping goes on for as long as it has sessions, like any
-    // other. OK when there was none as well.
+    // other. OK when there was none as well. A pin that has a nonce ends
+    // only for a request with the same one.
     PinResult unpin(Proto p, rte_be32_t inside_ip, rte_be16_t inside_port, const uint8_t* nonce);
-    void unpin_host(Proto p, rte_be32_t inside_ip);  // every pin of a host in one protocol (TCP or UDP), whatever its nonce
+    // Every pin of a host in one protocol (TCP or UDP) that has no nonce:
+    // the request for this has none either (NAT-PMP).
+    void unpin_host(Proto p, rte_be32_t inside_ip);
 
     uint32_t sessions_in_use() const { return sess_used_; }
     uint32_t pins_in_use() const { return npins_; }
@@ -279,8 +327,15 @@ private:
     bool take(Proto p, PubRef pub);  // takes one given port out of the pool, if it is there
     static bool pull(PortFifo& f, uint16_t port);  // takes a port out of a queue of free ports, wherever it is in it
     Mapping& map(Proto p, PubRef pub) { return maps_[ref_up(pub)][p][ref_port(pub)]; }
-    void add_mapping(Proto p, PubRef pub, rte_be32_t ip, rte_be16_t port);
+    bool add_mapping(Proto p, PubRef pub, rte_be32_t ip, rte_be16_t port);
     void drop_pin(unsigned i);
+    // The counts of an inside host: the entry it has, or null; the same,
+    // made when it has none (null: no room); and an entry given back when it
+    // counts nothing any more.
+    HostUse* host(rte_be32_t ip) const;
+    HostUse* host_make(rte_be32_t ip);
+    void host_done(rte_be32_t ip, HostUse* h);
+    bool host_room(const HostUse* h, Proto p, unsigned up);  // may it have one more mapping in that pool?
     void expire_pins(uint64_t now);
 
     const Config& cfg_;
@@ -291,6 +346,11 @@ private:
     uint64_t pins_next_ = 0;  // when to look for pins whose time is over
     rte_hash* map_h_ = nullptr;
     rte_hash* ses_h_ = nullptr;
+    rte_hash* host_h_ = nullptr;
+    mutable std::vector<HostUse> hosts_;  // indexed by the place of the host in host_h_
+    uint32_t hosts_used_ = 0;
+    uint32_t host_sess_max_ = UINT32_MAX;  // sessions one host may open; all ones = no limit
+    bool host_refused_ = false;
     std::vector<Mapping> maps_[MAX_WAN][P_COUNT];  // per uplink, indexed by public port
     PortFifo free_[MAX_WAN][P_COUNT];
     size_t pool_[MAX_WAN][P_COUNT] = {};  // ports the queue started with: free ones and those of mappings

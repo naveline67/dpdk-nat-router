@@ -60,6 +60,7 @@ service, and the build for another machine.
 | 20 | A packet from the WAN is judged by where it goes: its source address is not looked at. A new mapping takes the public port at the head of its worker's queue, so the ports come in the order of the pool. A session is a session, whoever caused it: one table and one set of TCP states for all. | A WAN port does not hear a source address that is on the inside, the router's own, or no host's. The public port of a new mapping is chosen at random among the free ones. The sessions that packets from outside create take half of a worker's table at most, and a TCP connection opened from outside is kept 30 s until the outside has acknowledged the answer of the LAN host (section 4, "What the outside may not do"). | A review of the router as the gateway of a home, where anyone can send to the WAN port (2026-12-13). Three things cost the sender little and the LAN much: packets under made-up sources to an open mapping filled a worker's session table, and the LAN hosts then got no new flow; a public port could be told from the one before it, which is most of what a forged DNS answer or a forged reset needs; and a forward or the DMZ host passed on packets that claimed to come from the LAN or from the router. |
 | 21 | The LAN networks do not reach each other. Routing them is one of two things: forwarding without state, which is easy and cannot tell who opened a flow, or sessions, which need both directions of a flow on one worker. | With `lan-routing on` they are routed, always with state, and no packet changes worker for it: each worker keeps the half of a flow that it receives, and the two workers of a flow tell each other with small notes over the hand-off ring that it exists, that the other end answers and that it is closing (section 3, "Between LAN networks"). | A rule that lets the main network open flows to the guests and not the reverse has to know who opened a flow. The LAN key steers by source address and port, so the two directions of a flow between two LAN hosts arrive on two workers, and one worker cannot be given both without passing every packet of one direction between cores: ordinary traffic on the hand-off rings, which the requirement of section 3 rules out. A note is a few bytes when a flow opens, when its state changes and every 5 s of traffic. |
 | 22 | Forwards, the DMZ host and the rules are read at start and never change (amendment 14: "a rule that never changes can be read by both"). A forward added at run time was refused in amendment 15 for two reasons: a table that changes under the workers, and a public port taken from the pool of a worker that may be using it. | They change through a control socket (section 4, "Rules and forwards that change while the router runs"). The main lcore makes the new set beside the one in use; worker 0 puts it in place while every other worker waits between two rounds of its loop; each worker then takes the public ports of the forwards out of its pools and looks at its sessions again under the new rules. | A restart to change one rule ends every flow of the house and asks the provider for the addresses again. The way was already there since amendment 19: settings written by one worker while the others wait, read as plain fields on the packet path. The two reasons of amendment 15 are answered by it: nothing reads the table while it is exchanged, and a mapping that holds the public port of a new forward is ended on its own worker. A port a host asks for itself is still a pinned mapping, not a forward. |
+| 23 | Wherever checking would cost state, the router believes what a packet says about itself. A reset or a FIN ends a TCP session, whoever sent it. The first fragment of a datagram is remembered before anything is known of its fate, in the one table. A NAT-PMP request is the host's because it carries the host's address. An answer to the router's own DHCP clients is the server's because it carries the identifier of the exchange. One LAN host may take all the sessions and public ports of a worker. The tables hash with CRC32. | Each is checked against something the sender cannot know or cannot choose: the sequence number the inside host waits for; a second part of the fragment table for the datagrams that were accepted; the nonce; the server that was asked, the address that was asked for, the link-local destination, and an identifier from a key of the kernel; a share per host (`host-share`); a hash under a key made at start (section 4, "What the outside may not do", "Fragments", "Port mappings on request"; section 3, "Addresses from the provider"). | The review of 2026-12-13 (section 8). None of these was a way into the LAN. Each was a way for someone who only sends packets, from outside or from one LAN host, to end or to starve what the others have. |
 
 ## 3. Threads and ownership
 
@@ -784,6 +785,48 @@ traffic, and they are counted in `handoff` like the others. UDP port 68
 of a DHCP uplink is the client's: it must be outside `nat-ports` and no
 forward may name it, and with a DMZ host it still goes to the client.
 
+**What an answer is believed for** (amendment 23). The answers come by
+the uplink, where anyone on the access network can send, and a renewal
+is answered to the public address, which the whole Internet can send to.
+Before, an answer was the server's when it carried the identifier of the
+exchange, the MAC address of the port and, for DHCPv6, the client's
+DUID, and the identifier came from the MAC address and the time of
+start. Now:
+
+- The identifiers (32 bits for DHCP, 24 for DHCPv6) are SipHash of a
+  counter under a key the kernel gives at start (`Dyn::ids`, the
+  generator of the public ports). Who is not on the uplink never sees
+  one. The waits between two tries still use the simple generator:
+  nobody needs to be unable to guess those.
+- DHCP: the ACK or NAK to a REQUEST made to one server (the one that
+  offered, and at a renewal the one that gave the lease) must name that
+  server in its server identifier, which RFC 2131 requires of both. One
+  that names another, or none, is not counted as an answer. Where
+  everyone is asked (the address of the last run, a lease past T2)
+  anyone may answer.
+- DHCP: an ACK is for the address asked for: the one offered, or at a
+  renewal the one in use. An answer to a renewal never moves the lease
+  to another address; a server that wants that refuses, and the client
+  starts again.
+- DHCPv6: an answer must be addressed to the link-local address the
+  client speaks from. No router forwards to a link-local address, so
+  that is a sender on the uplink's own link, whatever source it wrote.
+  (An answer to a global address of the uplink was taken before.)
+- DHCPv6: the REPLY to a REQUEST or a RENEW must carry the DUID of the
+  server it was sent to (RFC 8415, 18.3). A REBIND is for anyone.
+
+What does not pass is counted (`dhcp_stray`, "not believed" in the line
+of the statistics) and changes nothing. What is left: someone on the
+uplink's own link who sees the client's messages, which go to everyone,
+can answer in the server's name, as on any network with DHCP; the
+authentication of RFC 3118 and RFC 8415 is not checked (the option a
+provider wants is sent as given, what comes back is not looked at). And
+a provider whose renewals are answered by another server than the one
+that gave the lease, under another identifier, now keeps its customer
+through the REBIND at T2 instead of the RENEW at T1: later, with the
+same lease. Whether any provider does that is not known here; the two
+servers of the tests do not.
+
 **How a setting changes under running workers.** The packet path reads
 the address, mask and gateway of an uplink, its public address, the
 table of who owns which public port (`steer.pub`), the IPv6 gateway and
@@ -1022,6 +1065,13 @@ Verified, and not:
   file after a power cut; the service with its state directory
   (`systemd-analyze verify` accepts the unit, the installed service has
   not run with it).
+- What an answer is believed for (2026-12-13): unit tests only
+  (`test_dhcp_answers`: each kind of answer that is no longer taken, in
+  each state, for both protocols; two routers alike in MAC address and
+  time of start asking under different identifiers), each failing when
+  its rule is taken out, and `tests/e2e-dhcp.sh` passing as before
+  against its provider, whose renewals come from the server that gave
+  the lease.
 - Not verified: anything on the X710. The MAC address has been set
   through the TAP driver only; the i40e driver has the operation
   (`i40e_set_default_mac_addr`) but it has not run here. Nothing has
@@ -1477,7 +1527,9 @@ Verified:
   outside may not do", below).
 - TCP state from flags: transitory until both directions were seen;
   established afterwards; transitory again after one FIN; closed after a
-  reset or both FINs. A new SYN on a closed session restarts it. A packet
+  reset or both FINs. A reset or a FIN from outside counts only with a
+  sequence number the inside host could take ("What the outside may not
+  do", below). A new SYN on a closed session restarts it. A packet
   without SYN and without session still creates one (connections survive a
   router restart). A connection that a packet from outside opened is not
   believed on its flags alone ("What the outside may not do", below).
@@ -1533,7 +1585,10 @@ Verified:
   protocol and uplink). `no_session` is the same for a worker's session
   table. A dashboard panel and three alert rules watch both (section 9).
   `in_limit` is something else: packets from outside refused because the
-  sessions made from outside have their half of the table.
+  sessions made from outside have their half of the table. So is
+  `host_limit`: new flows refused to one LAN host that holds its share of
+  the worker's sessions or of a pool (`host-share`, "What the outside may
+  not do", below), while the others go on.
 - Hairpinning: see amendment 4. The second translation follows the configured
   filtering mode.
 - The router answers pings to its own addresses and sends ICMP Time Exceeded
@@ -1587,10 +1642,10 @@ queue: ports came in the order of the pool, and the pool of a worker can
 be computed by anyone from the RSS key, which is in the sources. Whoever
 saw one public port of a host, by being visited once, could tell the
 next ones. The port is most of what a forged DNS answer needs besides
-the 16 bits of the query, and all a forged reset needs here, since the
-router believes a RST without looking at sequence numbers (section 8,
-item 11). With four workers and the default range a choice is one of
-about 8,000 (RFC 6056).
+the 16 bits of the query, and it was all a forged reset needed here
+while the router believed a RST without a look at its sequence number
+("The end of a connection", below). With four workers and the default
+range a choice is one of about 8,000 (RFC 6056).
 
 - A freed port still goes to the tail, and can be chosen only once it has
   moved into the older half: with n ports free, not before about n more
@@ -1663,6 +1718,185 @@ Verified by the unit tests only (`test_port_choice`, `test_wan_source`,
 three end-to-end tests on TAP devices passing as before. Nothing of it
 has run on the X710 or against real traffic from outside.
 
+Four more rules of the same kind came later the same day (amendment 23).
+The first is about the outside; the next two are as much about one LAN
+host among the others.
+
+**The end of a connection.** A session with a reset, or with a FIN from
+each side, is forgotten after 10 s, and a packet for it that comes later
+is dropped. So whoever writes the two addresses and the two ports of
+someone else's connection on a RST ended that connection for the router,
+whatever its sequence number, and the host's own TCP, which would have
+ignored such a packet, was never asked. Now the router remembers of each
+TCP session the sequence number and the acknowledgment number of the last
+packet the inside host sent (`TcpSeen`, eight bytes where the number for
+`S_NEW_IN` and four spare bytes were: a session is still 32 bytes, 64 for
+IPv6), and believes the end of a connection from outside only when it
+fits them:
+
+- The inside host has acknowledged something (its last packet had ACK). A
+  RST counts when its sequence number is the host's acknowledgment number
+  or up to 1 MiB beyond (`TCP_END_WINDOW`). A FIN counts in the same
+  range, and up to 65,535 before it: a FIN that is sent again, or that
+  ends a segment the host has acknowledged meanwhile.
+- The inside host has sent its SYN and nothing since. Only a packet that
+  acknowledges that SYN counts (its number plus one, or up to 65,535
+  beyond): the RST with ACK of a server that refuses the connection.
+- The inside host has sent nothing: a session someone outside made (`eif`,
+  a mapping asked for, an IPv6 `in allow` rule). There is nothing of the
+  host to compare with and nothing of the host to protect; the end is
+  believed.
+
+A packet that does not fit is forwarded like any other and refreshes the
+session: the host is the judge of its own connection, and the router only
+declines to shorten the session on that packet's word. What the inside
+host sends is believed as before. Each such packet is counted
+(`end_doubted`, per worker, in `NatStats` and in `Fw6`; the metric
+`natrouter.tcp.ends.doubted`, and a `tcp:` line in the statistics once
+there is one): a count that grows without an attack is true resets from
+beyond the megabyte, below. Not counted: an end that comes for a
+connection already closed. The first runs on the X710 counted 3 to 6 in
+a test without an attacker, and a capture showed what they were: a LAN
+host that resets its own connection in the middle of a download (a reset
+carries no acknowledgment), and the server answering that host's last
+packets with resets of its own. There was nothing left for them to end.
+
+- The numbers come from the inside host's packets alone. A number taken
+  from what the outside sent could be set by the forger with one packet
+  more.
+- Who does not see the traffic has to guess: one RST in 4,096 falls in
+  the megabyte (it was every one). On top of that come the public port,
+  one of about 8,000 since the same day, and the remote's own port.
+- A megabyte, not the host's real window, which the router does not know
+  (the scale factor is in a SYN it may never have seen). It is 8 ms of a
+  gigabit per second. A true reset from further ahead, in the middle of a
+  fast transfer whose acknowledgments are late, is not believed at once;
+  a host that follows RFC 5961 answers a reset that is in its window but
+  not at its edge with an ACK, the other end resets again at exactly that
+  number, and that one fits. With a host that does not, the session stays
+  until its idle timeout (7,440 s when established): one entry of the
+  table and perhaps one public port, counted in the host's share below,
+  and nothing a packet depends on.
+- The work for an ordinary packet is in `track`, in the header: one
+  eight-byte copy and one flag for a TCP packet from inside, nothing for
+  one from outside. Everything about SYN, FIN, RST and `S_NEW_IN` is one
+  function elsewhere (`track_rare`), behind one test.
+- The IPv6 firewall has the same rule (`track` serves both). The flows
+  between LAN networks do not: both ends are LAN hosts there.
+
+**A host's share.** A worker's session table and its pools of public
+ports are one for all the LAN hosts it serves, and one host could take
+all of either: a scan of the Internet, a program gone wrong, anything
+that opens flows faster than they expire. The others then got `no_port`
+or `no_session`. Now a host holds at most `host-share` per cent (default
+50) of a worker's table, counting the sessions it opened itself, and the
+same share of each pool (one per protocol and uplink), counting its
+mappings, those asked by NAT-PMP or PCP among them. What it asks beyond
+is dropped and counted (`host_limit`); a NAT-PMP or PCP request is
+answered as out of resources.
+
+- Counted where the tables are: per worker, like the limits of the
+  rules, with no count shared on the packet path. The flows of a host
+  are spread over the workers by their source ports, so over the whole
+  router a host can hold that share of everything, and never more of one
+  worker.
+- Sessions someone outside made on a host's mapping are not the host's
+  doing. They count in the outside's half (`in_limit`), not in the
+  host's share.
+- A table of hosts per worker (`Nat::host_h_`, an entry for as long as
+  the host has a mapping there), looked at when a mapping or a session is
+  made. Nothing per packet.
+- With the default and four workers a single host still has 131,072
+  sessions and about 8,000 public ports per protocol on each worker. A
+  LAN of one machine that needs more: `host-share 100`, which turns the
+  limit off.
+- A host is an address. A machine that sends from addresses of the LAN
+  that are not its own gets a share for each; keeping a machine to its
+  address is for the switch.
+- Not covered: the IPv6 firewall's table and the flows between LAN
+  networks, which have no pools and whose tables one host can still
+  fill (section 8, item 11).
+
+**Tables that cannot be filled on purpose.** Every table hashed its keys
+with CRC32, which anyone can compute. A cuckoo table (`rte_hash`) refuses
+a key when the two groups of eight it may go to are full, so someone who
+chooses the keys (a LAN host chooses remote addresses and ports; the
+outside does where packets from outside make sessions) could make a
+table refuse flows while it was nearly empty, and the fragment table
+forget what it held. A seed would not have helped: CRC is linear, and two
+keys that collide under one seed collide under all. Now every table
+hashes with a function of its own kind (`src/hash.hpp`): the words of
+the key mixed with 256 bits the kernel gives when the program starts,
+through multiplications of 64 by 64 bits whose two halves are folded
+together. The NAT tables, the hosts, the IPv6 firewall, the flows between
+LAN networks, the fragment table, the look-ahead and the choice of a
+queue in the shaper all use it.
+
+- It is not a cryptographic function. SipHash-2-4, which is one, takes
+  eight rounds of fourteen operations for a key of 12 bytes (two blocks
+  of two rounds, four to finish), for every lookup of every packet; this
+  takes two multiplications. What it rests
+  on is that the key stays in the program and that nobody sees a hash
+  value. Nothing sends one out. Whether the time a packet takes says
+  enough about a table to matter was not studied.
+- The unit tests and the benchmark set a key of their own
+  (`hash_key_for_tests`), so that a run is like the one before and the
+  benchmark counts the same instructions each time.
+- It made the packet path shorter, not longer: the general CRC function
+  took its length as an argument and looped over it; these are one
+  function per length of key.
+
+**Fragments nobody asked for** are in "Fragments" below, **requests
+without a nonce** in "Port mappings on request", and **answers to the
+router's own DHCP clients** in section 3, "Addresses from the provider".
+
+Cost of the four on the packet path, in instructions per packet
+(`build/bench 3 instr`, before → after; the benchmark verifies that every
+packet is forwarded):
+
+| | IPv4 out | IPv4 in | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| UDP | 1267.6 → 1224.6 | 999.2 → 970.1 | 1274.3 → 1257.3 | 1241.3 → 1228.2 |
+| TCP (`build/bench 3 instr tcp`, new) | 1275.6 → 1234.6 | 1008.2 → 971.1 | 1285.3 → 1273.3 | 1252.3 → 1238.2 |
+
+The benchmark had UDP flows only, and the sequence numbers are kept for
+TCP: it got a `tcp` argument (segments with ACK alone, the middle of a
+connection), and the commit before was built with it for the left-hand
+numbers. A TCP packet from inside now costs 10 instructions more than a
+UDP one for IPv4 and 16 for IPv6 (8 and 11 before); the rest of the
+difference is the hash. In time nothing moved beyond the noise of one
+nanosecond: 54.5 / 48.0 / 56.7 / 59.5 ns per packet at 1,000 UDP flows
+and 66.4 / 57.4 / 73.8 / 74.6 at 960,000 (56.6 / 49.1 / 58.8 / 61.9 and
+66.3 / 57.1 / 74.8 / 76.0 for the commit before, measured in the same
+minutes); TCP 54.9 / 48.5 / 59.1 / 60.9 and 66.8 / 57.7 / 77.4 / 77.0
+(before: 56.8 / 49.4 / 60.8 / 62.9 and 67.1 / 57.1 / 76.9 / 77.2).
+The times are of the build just before the counter of ends not believed
+was added; the build with it, measured alone later, gave 55.1 / 48.5 /
+57.1 / 59.8 for UDP and 55.3 / 48.4 / 59.6 / 61.6 for TCP at 1,000
+flows.
+
+Verified on the X710 for the first of the three (2026-12-13,
+`tests/live-two-port-test.sh`, which got a check for it): on a TCP
+connection from the LAN host to the outside host, three resets are sent
+in the server's name with sequence numbers far ahead, one byte behind and
+half the number space away (the server's real number is read on the
+wire, so none is right by chance). Twenty seconds later the connection
+still carries data both ways, and the router has counted three ends not
+believed and none among the hundred real connections of the test. The
+same check against the router of the commit before: the connection is
+dead after those 20 s (the session was forgotten, the server's next
+segment went to the DMZ host, which reset it). The hash and the share
+were on the card only as part of everything else: all traffic of the
+live tests goes through the keyed tables, at the speeds of before
+(item 1 of section 8), and no host of those tests comes near its share.
+
+Verified by the unit tests (`test_tcp_end_checked`,
+`test_host_share`, `test_keyed_hash`; each was run against a build with
+its rule taken out, and fails there), and by the end-to-end tests on TAP
+devices passing as before. That the megabyte suits real traffic is still
+reasoning more than measurement: the live test's connections are a
+hundred, on one switch, and all of their ends were believed.
+
 ### Fragments
 
 IPv4 fragments are translated and forwarded in both directions, without
@@ -1682,9 +1916,24 @@ being reassembled (`src/frag.hpp`, `Worker::frag_in`).
 - Fragments may come in any order. One that comes before the first
   fragment is held, up to 128 per worker and for 1 second, and leaves
   right behind the first one when it comes; otherwise it is dropped.
-- The table is private to the worker, like the NAT tables: 4096 entries in
-  1024 groups of four. When a group is full of datagrams still remembered,
-  the oldest makes room.
+- The table is private to the worker, like the NAT tables. It has two
+  parts of 4096 entries each, in 1024 groups of four: the datagrams whose
+  first fragment was *seen*, and those whose first fragment was
+  *accepted* (translated and sent on). A first fragment is remembered
+  before anything is known of its fate, and anyone can send first
+  fragments, from any source and to any port: in one table they pushed
+  out the datagrams the router was forwarding, whose later fragments were
+  then held for a second and dropped (amendment 23). Now a first fragment
+  only ever takes the place of another in the part of those seen, and a
+  datagram moves to the other part when its first fragment is accepted.
+  What is accepted makes room for what is accepted after it, and for
+  nothing else. When a group is full of datagrams still remembered, the
+  one closest to its end makes room. Which datagrams share a group is
+  decided by the keyed hash ("What the outside may not do"), not by their
+  sender.
+- A new first fragment under the same source, destination, protocol and
+  identification is a new datagram, and replaces what was remembered,
+  accepted or not: a sender may use an identification again.
 
 Which core:
 
@@ -1702,6 +1951,16 @@ Which core:
   stay in order behind it. The owner translates the first fragment and
   remembers the translation. Both memories are the same table, used in
   two roles; no state is shared between workers.
+- The worker that hands a first fragment over does not know what becomes
+  of it, and it is that worker's memory the later fragments need first.
+  So the owner tells it when it accepts the fragment: a note of 12 bytes
+  (the key of the datagram) back over the hand-off ring
+  (`Worker::frag_note`, a buffer marked by an EtherType of its own, like
+  the notes between LAN networks; counted in `frag_note`). On the note
+  the first worker moves the datagram to the part of those accepted, or
+  makes its entry again when it is gone, and sends on the fragments it
+  was holding for it. One note per datagram accepted on another worker
+  than the one that received it; none for what is refused.
 - So fragments are one more kind of traffic that uses the hand-off rings,
   with ICMP replies and hairpinned packets: about (workers - 1) out of
   workers fragments cross once. Nothing else could be done short of a
@@ -1731,7 +1990,16 @@ Limits:
 - Counters: `frag_fwd` (fragments translated and forwarded, first and
   later ones), `frag_wait` (held for their first fragment), `frag`
   (dropped: no first fragment within a second, first fragment refused or
-  forgotten, no room to hold).
+  forgotten, no room to hold), `frag_note` (notes sent by the owner of a
+  datagram to the worker that received it).
+- What is left to someone who sends fragments: the 128 places for
+  fragments that came before their first one are still one queue per
+  worker, and later fragments of datagrams that do not exist fill it for
+  a second at a time; real fragments that arrive out of order meanwhile
+  are dropped (those in order are not held and do not care). And first
+  fragments that *are* accepted (to a forward, to the DMZ host, on a
+  mapping open to the sender) compete with each other in the second
+  part, as they should.
 
 Verified:
 
@@ -1741,7 +2009,14 @@ Verified:
   fragments, jumbo fragments cut again, and four workers behind the
   simulated NIC with the count of hand-offs. The fragments sent are put
   together again as the receiver would and the checksum of the datagram
-  verified.
+  verified. `test_frag_flood` (2026-12-13): a datagram whose first
+  fragment was forwarded, then 20,000 first fragments that belong to
+  nothing on one worker, 80,000 on four, then its later fragments, which
+  arrive whole; the note counted; and the case where the receiving worker
+  has forgotten the datagram before the note comes back, with a fragment
+  held meanwhile. It fails without the second part of the table, and
+  without the note. Only on the simulated NIC: the note has not crossed a
+  ring on the X710.
 - End-to-end test: 4000-byte pings, and datagrams of 5000 and 65000 bytes
   (44 fragments) sent back whole by the far host, also with VLAN tags, the
   shaper, and a jumbo LAN.
@@ -1850,8 +2125,14 @@ configure a forward.
   created.
 - PCP: the mapping remembers the nonce of the request that made it, and
   only a request with that nonce renews or removes it (NOT_AUTHORIZED
-  otherwise); a NAT-PMP request, which has no nonce, is taken from the
-  host itself. No option is implemented: one the sender requires
+  otherwise). That holds for NAT-PMP too, which has no nonce to show
+  (amendment 23; before, such a request was taken as the host's own, and
+  any LAN host that wrote another's address on it moved or ended what
+  that host had asked by PCP): a NAT-PMP request for a mapping made with
+  a nonce is refused (result 2), and "every mapping of the host" leaves
+  those made with one. A mapping NAT-PMP made has no nonce and is
+  NAT-PMP's to change, as the protocol is; the first PCP request for it
+  gives it one. No option is implemented: one the sender requires
   (code below 128) refuses the request, the others are ignored. PEER, a
   request for every protocol at once (protocol 0) and protocols other than
   TCP and UDP are answered as not supported. A refusal tells the client to
@@ -2323,6 +2604,23 @@ gives them (section 3, "Addresses from the provider").
   not written by it, and every other setting still means a restart.
 - Two settings size the packet buffers: `lan-mtu` (how long a frame is)
   and `mbufs` (how many buffers); section 3, "Jumbo frames on the LAN".
+- One kind of value is a credential: the authentication option a provider
+  wants of the DHCP clients (90, and 11 in DHCPv6). A command line shows
+  it to every user of the machine (`ps`, `/proc`), and whatever started
+  the program may have logged it. So the value of an option can be
+  `file:PATH`, alone or among the other pieces: the first line of that
+  file, written as the value would be (`hex:...`, `str:...`), read once
+  at start by the process that reads the configuration. The
+  configuration file itself, which the installer makes readable by root
+  alone, is as good a place; the file is for a configuration that is
+  shown around or kept in a repository. A nested `file:` is refused, and
+  a file anyone can read gets a warning. Given as an argument all the
+  same, the values of these two options are written over with `x` in
+  the program's arguments once they are read (`hide_secret_args`): that
+  shortens the time they can be seen to the start of the EAL, about a
+  second, and does nothing for a shell history or a journal that has the
+  command. An error message about such an option shows it the same way,
+  never its value. (Amendment 23; `test_secret_options`.)
 
 ## 8. Status
 
@@ -2532,6 +2830,69 @@ end-to-end test through kernel network namespaces and TAP devices):
   is now in the header (`Nat::session`, with `Nat::session_lookup`
   behind it), as `track` and `touch` already were for the same reason.
 
+- what the review of 2026-12-13 had left (amendment 23), the same day,
+  **on TAP devices and in the unit tests only**:
+  - the end of a TCP connection said from outside is checked against the
+    inside host's sequence numbers; a host's share of a worker's
+    sessions and public ports (`host-share`, a new default: 50 per
+    cent); a keyed hash for every table (section 4, "What the outside
+    may not do");
+  - the fragment table in two parts and the owner's note (section 4,
+    "Fragments");
+  - a NAT-PMP request no longer changes a mapping made with a PCP nonce
+    (section 4, "Port mappings on request");
+  - what an answer to the DHCP and DHCPv6 clients is believed for, and
+    identifiers from the kernel's key (section 3, "Addresses from the
+    provider");
+  - the value of a DHCP option from a file, and the authentication
+    options written over in the arguments (section 7);
+  - the service with one capability, a system call filter and three
+    address families (section 9, "The service").
+
+  Each of these sections says what was verified and how. In short:
+  46,910 checks in the unit tests, 260 more than before, in six new
+  tests and in `test_portmap`; every new rule was taken out in turn in a
+  scratch copy of the tree, and its test fails there. `build/bench` got
+  a `tcp` argument, the packet path got shorter (the table in section 4).
+  `tests/systemd-test.sh` runs the router under the unit's new lines.
+  The four end-to-end tests on TAP devices pass on the final build as
+  they did before: `e2e-netns.sh` 142 checks, `e2e-dualwan.sh` 37,
+  `e2e-dhcp.sh` 102, `e2e-lan.sh` 103, `systemd-test.sh` 18. They prove
+  that nothing they covered broke (real kernel TCP through the reset
+  rule, a real DHCP exchange through the new checks, PCP and NAT-PMP,
+  fragments); none of them attacks the router, so the rules themselves
+  rest on the unit tests. A first run of `e2e-netns.sh`, on the build
+  just before the counter of ends not believed, lost one router at start
+  (20 checks of one section, the three LAN networks, "Cannot find
+  device nrtap-lan": how the start race of that test, described under
+  the idle sleep above, shows; it is not fixed and its router log was
+  again not kept); the same configuration started by hand three times
+  out of three.
+  **On the X710** (the same day, both ports on the home switch, with
+  hugepages): `tests/live-two-port-test.sh` passed five times on this
+  code, TCP at 884 to 928 Mbit/s for IPv4 and 869 to 913 for IPv6 as
+  before, `rss_mismatch` 0, `rx missed` 0, 247 to 250 notes for 3,430
+  fragments; `tests/live-wan-test.sh` passed (its downloads skipped, the
+  test server was limiting); `build/hw-steer-test` as on the days
+  before (port 0 whole, port 1 with 8 frames of 4,000 held back in its
+  three IPv6 parts, item 1). The live test got two things for this
+  work, both described where they belong: three forged resets that must
+  not end a connection (section 4; they end it on the commit before),
+  and `SERVICE=1`, the router as a service with the unit's restrictions
+  (section 9). The card found two faults that nothing else had: the
+  counter of ends not believed counted the answers to a LAN host's own
+  resets, and the unit could not start the router at all since it had a
+  second runtime directory (the commit before; section 9).
+  **Not on the card**: a host at its share, a flood of first fragments,
+  NAT-PMP against a PCP mapping (the live tests have no `--portmap`),
+  the option value from a file, and the installed unit with its two
+  helpers. **Nothing against a real provider**: the checks on DHCP
+  answers have only seen the made-up one.
+  Two defaults changed with it: `host-share 50`, which a LAN of one busy
+  machine may want at 100, and a renewal answered by another DHCP server
+  than the one that gave the lease, which is now taken at T2 and not at
+  T1.
+
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
 prefixes (two-port live test, item 1 below; no IPv6 from the Internet, see
@@ -2612,7 +2973,8 @@ Not built yet, in the order I would do them:
    address for the uplink itself, by DHCPv6 or autoconfiguration;
    extension headers, fragments and other protocols (ESP) through the
    firewall; echo requests from outside.
-4. **Several public addresses**, port parity, per-host session limits.
+4. **Several public addresses**, port parity. (A limit of sessions and
+   ports per LAN host is built: `host-share`, section 4.)
 5. **WAN address by PPPoE** (by DHCP it is built: section 3, "Addresses
    from the provider"; what that leaves open is listed there, first of
    all a run on the X710 and against a real provider). The control
@@ -2662,26 +3024,39 @@ Not built yet, in the order I would do them:
    sides whose ports have different table sizes (the owner of an
    endpoint is read from the high bits of the table index, which are
    not the same hash bits for two sizes: it needs more than a common key).
-11. **What the review of 2026-12-13 found and is not done.** The review
-   looked at the router as something anyone on the Internet can send to;
-   its first three findings are built (section 4, "What the outside may
-   not do"). The others, in the order I would take them:
-   a TCP reset is believed without a look at its sequence number, so
-   whoever knows the addresses and ports of a connection ends its session
-   (the public port is no longer one that can be told, which was most of
-   the way there); first fragments that belong to nothing push the state
-   of real datagrams out of a worker's fragment table, whose later
-   fragments are then dropped; a NAT-PMP request, which has no nonce,
-   changes a mapping that was asked by PCP with one; the answers to the
-   router's DHCP and DHCPv6 clients are taken from any sender on the
-   uplink (read in the code, not tried). Lesser ones: no limit of
-   sessions or mappings per LAN host (item 4), hash tables with a hash
-   anyone can compute, a service that runs as root with every capability,
-   and DHCP option 90 on the command line, where `ps` shows it. The
-   review also ran 542,333 damaged packets through the worker code under
-   the address and undefined-behaviour sanitizers, with the end of every
-   buffer poisoned, without a report; that build was a scratch one and is
-   not in the tree.
+11. **The review of 2026-12-13, what remains.** The review looked at
+   the router as something anyone can send to. All of what it found is
+   built (section 4, "What the outside may not do", and amendment 23),
+   and the live tests passed with it on the X710, also as a service
+   under the unit's restrictions (the entry of that day above says what
+   the card saw and what it did not). First, there: the unit installed
+   for good (`systemctl start natrouter`, with its two helpers and a
+   configuration file), which only the day the router takes the place of
+   the box will show. Then, in the order I would take them:
+   a host's share in the IPv6 firewall's table and in the flows between
+   LAN networks, which one host can still fill (they have no pools, so
+   it is the table alone);
+   the 128 places for fragments that come before their first one, which
+   later fragments of datagrams that do not exist can keep full on a
+   worker (a share per source would not help against made-up sources; a
+   smaller hold per datagram, or dropping the oldest instead of the
+   newest, would);
+   a look at real resets: how often the end of a real connection falls
+   outside the megabyte and leaves a session to its idle timeout (the
+   counter of ends not believed, `natrouter.tcp.ends.doubted`, says how
+   many; what it cannot say is which were true, and that needs a
+   capture beside it);
+   the authentication of DHCP answers (RFC 3118, and RFC 8415's), which
+   needs to know what a provider's server really sends;
+   the service under a user of its own instead of root, which DPDK's
+   guide describes for vfio-pci and which the capability set now
+   prepares; and whether the time a packet takes can tell anyone
+   enough about a table to choose keys that collide in spite of the
+   key (not studied). The review also ran 542,333 damaged packets
+   through the worker code under the address and undefined-behaviour
+   sanitizers, with the end of every buffer poisoned, without a report;
+   that build was a scratch one and is not in the tree, and it has not
+   been run again on the code of amendment 23.
 12. **The control socket, the rules and the LAN networks, what
    remains** (built 2026-12-13, on TAP devices only). First a run on the
    X710: `natrouter ctl` in `tests/live-two-port-test.sh` (a forward
@@ -2846,12 +3221,68 @@ accepts their queries empty).
   not grow to the number asked for stops the start, with the line that
   reserves the pages at boot, rather than letting the EAL fail later with
   a less clear message. `--no-huge` or an amount of 0 turn the step off.
-- **Restrictions.** Root, because of VFIO and locked memory, with the file
-  system read-only apart from `/run/dpdk` and `/var/lib/natrouter`
-  (`StateDirectory=`, for the lease file of section 3). Nothing that installs a device
-  policy (`PrivateDevices`, `ProtectClock`), which would hide `/dev/vfio`
-  and `/dev/hugepages`, and no capability or system call filter: neither
-  could be tried on the card.
+- **Restrictions.** Root, because of VFIO, with the file system read-only
+  apart from `/run/dpdk`, `/run/natrouter` and `/var/lib/natrouter`
+  (`StateDirectory=`, for the lease file of section 3). Nothing that
+  installs a device policy (`PrivateDevices`, `ProtectClock`), which
+  would hide `/dev/vfio` and `/dev/hugepages`.
+- **What is left of root** (2026-12-13, amendment 23). The router reads
+  packets anyone can send, and ran with everything root can do. Now:
+  - `CapabilityBoundingSet=CAP_IPC_LOCK`. The router opens its devices
+    and files as their owner, which takes no capability, and a DPDK
+    program on vfio-pci with an IOMMU is documented to run without root
+    at all; `CAP_IPC_LOCK` is kept for memory that must stay in RAM (the
+    hugepages, the pages VFIO pins for the card) whatever the limits say.
+    The two helpers (`ExecStartPre=+`) run outside of this, as before.
+    Two setups need more, in a drop-in: TAP devices (`CAP_NET_ADMIN`),
+    and a machine without IOMMU, where the EAL reads physical addresses
+    (`CAP_SYS_RAWIO CAP_SYS_ADMIN`).
+  - `SystemCallFilter=@system-service` with `SystemCallErrorNumber=EPERM`:
+    no call that mounts, loads a module, sets the clock, opens the I/O
+    ports, reboots, swaps or traces. A call left out fails instead of
+    ending the process: the EAL tries `iopl()` at start and goes on
+    without it.
+  - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`,
+    `RestrictRealtime=yes`, `MemoryDenyWriteExecute=yes`.
+
+  `systemd-analyze security` rates the unit 2.7 ("OK") where it rated it
+  6.8 ("MEDIUM"). `tests/systemd-test.sh`
+  starts the router under these lines as the unit has them (it reads
+  them from the unit): the filter, the socket families and the flags set
+  by the user's service manager, and the capabilities of the unit plus
+  `CAP_NET_ADMIN`, set inside the user namespace where the router is
+  root; with hugepages; it runs, answers SIGUSR1, stops cleanly, and
+  nothing it asked for was refused. What that cannot show is the one
+  thing the capabilities were kept broad for: opening the VFIO group of
+  a real card and mapping its memory.
+  **On the X710** (2026-12-13): `tests/live-two-port-test.sh` with
+  `SERVICE=1` starts the router as a transient service of the system's
+  service manager with every line of the unit's `[Service]` section but
+  the ones that name the program, start it again and make
+  `/var/lib/natrouter`, both ports on vfio-pci, hugepages, the EAL's
+  files in `/run/dpdk`. The whole live test passes through it at the
+  speeds of the plain run (item 1 of section 8); the process has
+  `CAP_IPC_LOCK` alone in force and as its limit, the filter is on,
+  nothing it asked for was refused, and it ran 85 s under the watchdog
+  of 30 s and stopped cleanly. If the router does not start on a card
+  with this unit all the same, the journal names what was refused, and a
+  drop-in with `CapabilityBoundingSet=~`, `SystemCallFilter=` and
+  `RestrictAddressFamilies=` gives back what it had (the manual has it).
+- **`UnsetEnvironment=RUNTIME_DIRECTORY`** (2026-12-13). That first run
+  on the card did not start, and not for the new lines: the service
+  manager gives a service the names of its runtime directories in
+  `RUNTIME_DIRECTORY`, the EAL makes its own directory under what that
+  variable says, and since the unit has two of them (`dpdk natrouter`,
+  the second for the control socket, added the same day) the variable is
+  `/run/dpdk:/run/natrouter`, which is no directory: "Cannot create
+  runtime directory". The unit as it was could not have started the
+  router, on any machine. No test had seen it: the service test gives
+  the EAL `--in-memory`, with which it forgives that failure. Without
+  the variable the EAL uses `/run/dpdk`, which is what the unit's
+  comment said it did. (With `RuntimeDirectory=dpdk` alone, before, it
+  was `/run/dpdk/dpdk`.) `tests/systemd-test.sh` now reads what a
+  service with the unit's two lines finds in its environment, and fails
+  on a unit without the fix.
 - Standard output is line-buffered, so the journal gets each line when it
   is printed.
 
@@ -2863,9 +3294,11 @@ watchdog. The end-to-end test stops one worker thread with ptrace for 4 s:
 the stall is reported, then its end, and the router forwards afterwards.
 `tests/bind-helper-test.sh` and `tests/hugepages-helper-test.sh` run the
 two helpers against a made-up `/sys`.
-`systemd-analyze verify` accepts the unit. **Not verified: the installed
-unit as a system service on the X710**, that is the restrictions with real
-VFIO devices and hugepages, a real bind by the helper, and the hugepages
+`systemd-analyze verify` accepts the unit. On the X710 the unit's lines
+were tried as a transient service (above). **Not verified: the installed
+unit itself** (`make install`, `systemctl start natrouter`), that is the
+configuration file read under `ProtectSystem`, the lease file in
+`/var/lib/natrouter`, a real bind by the helper, and the hugepages
 helper raising a real pool (on the workstation it only ever found enough
 pages and changed nothing).
 
