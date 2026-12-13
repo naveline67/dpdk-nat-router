@@ -487,9 +487,13 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
     // Learn only from senders inside the subnet of the network the frame came
     // in on, and create a new entry only when the frame was addressed to us
     // (RFC 826). The gateway of an uplink is learnt wherever it is: a lease
-    // may name one outside the subnet it gives.
-    if (sip && sip != net.ip && (net.has(sip) || (side == WAN && sip == c.wan[m->vlan_tci].gw)))
-        sh_.neigh.learn(link_of(side, m->vlan_tci), sip, arp->arp_data.arp_sha, now_, ours);
+    // may name one outside the subnet it gives. Never an address of the
+    // router: with a subnet on two ports of one link, each port hears what
+    // the other asks.
+    if (sip && sip != net.ip && (net.has(sip) || (side == WAN && sip == c.wan[m->vlan_tci].gw)) &&
+        !(side == LAN && c.lan_ip(sip)))
+        sh_.neigh.learn(link_of(side, m->vlan_tci), sip, arp->arp_data.arp_sha, now_, ours,
+                        side == LAN ? static_cast<uint8_t>(m->vlan_tci) : NO_NET);
     if (arp->arp_opcode != RTE_BE16(RTE_ARP_OP_REQUEST) || !ours) return rte_pktmbuf_free(m);
 
     arp->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
@@ -563,9 +567,10 @@ void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
             // To a host of a LAN network. Of another one than the sender's:
             // forwarded when the networks are routed to each other (lan.cpp).
             // Of the same one, or to the address of a whole network: not the
-            // router's business.
+            // router's business. (The same one: the subnet of the sender,
+            // which may be on several ports, each a network.)
             const Net& tn = c.lan[to];
-            if (!c.lan_routing || static_cast<unsigned>(to) == m->vlan_tci ||
+            if (!c.lan_routing || tn.has(src) ||
                 (rte_be_to_cpu_32(~tn.mask) > 1 && (dst == (tn.ip | ~tn.mask) || dst == (tn.ip & tn.mask))))
                 return drop(m, st.not_for_us);
             if (unlikely(frag)) return frag_in(m, p, side, from_nic, to);
@@ -686,6 +691,7 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
             }
         }
         nat.touch(*s, true, p.l4, now_);
+        s->lan_net = static_cast<uint8_t>(m->vlan_tci);  // the answers go back by the port the host sends by (lan_via)
         pp = ref_port(pub);
     }
     const Uplink& ul = c.wan[up];
@@ -797,10 +803,11 @@ void Worker::frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to
     if (unlikely(nfheld_)) frag_release(k);  // the fragments that came before it go right behind it
 }
 
-void Worker::frag_translated(rte_be32_t addr, unsigned up) {
+void Worker::frag_translated(rte_be32_t addr, unsigned up, unsigned via) {
     FragEntry& e = frag_accepted();
     e.addr = addr;
     e.up = static_cast<uint8_t>(up);
+    e.via = static_cast<uint8_t>(via);
 }
 
 // The first fragment being processed was accepted, and this worker sends it:
@@ -873,11 +880,11 @@ void Worker::frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, 
             return emit_lan(m, k.dst);
         }
         const rte_be32_t to = e->addr;  // e is not used past this point: the calls below may reuse its place
-        const unsigned up = e->up;
+        const unsigned up = e->up, via = e->via;
         csum_replace32(p.ip + IPH_CSUM, side == LAN ? k.src : k.dst, to);
         put(p.ip + (side == LAN ? IPH_SRC : IPH_DST), to);
         ip_dec_ttl(p.ip);
-        if (side == WAN) return emit(m, LAN, m->vlan_tci, to, to);
+        if (side == WAN) return emit_in(m, m->vlan_tci, to, via);
         if (const int hair = c.nat_up(k.dst); hair >= 0) {  // hairpin, as nat_out does
             st.hairpin++;
             m->port = c.wan[hair].dev;
@@ -943,10 +950,10 @@ void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
         if (s) {
             nat.touch(*s, false, p.l4, now_);
             rte_be32_t inside_ip = map->inside_ip;
-            if (unlikely(first_frag_)) frag_translated(inside_ip, up);
+            if (unlikely(first_frag_)) frag_translated(inside_ip, up, s->lan_net);
             rewrite(p.ip, p.l4, p.l4_len, f.proto, true, inside_ip, map->inside_port);
             ip_dec_ttl(p.ip);
-            return emit(m, LAN, up, inside_ip, inside_ip);
+            return emit_in(m, up, inside_ip, s->lan_net);
         }
     }
     // The answer of the DHCP server to a renewal comes to the address of the
@@ -991,9 +998,11 @@ void Worker::icmp_err(rte_mbuf* m, const Pkt& p, const Flow& f, Side side) {
         const Mapping* map = nat.mapping(f.proto, pub);
         rte_be32_t inside_ip;
         rte_be16_t inside_port;
-        if (map && nat.session(f.proto, pub, rip, rport, false, now_)) {
+        unsigned via = NO_NET;  // the LAN network the flow of the error uses
+        if (const Session* s = map ? nat.session(f.proto, pub, rip, rport, false, now_) : nullptr) {
             inside_ip = map->inside_ip;
             inside_port = map->inside_port;
+            via = s->lan_net;
         } else {
             uint16_t port;
             if (c.snat.active()) fixed = c.snat.in(up, f.proto, pp, inside_ip, port);
@@ -1010,7 +1019,7 @@ void Worker::icmp_err(rte_mbuf* m, const Pkt& p, const Flow& f, Side side) {
         put<uint16_t>(p.l4 + ICMP_CSUM, 0);
         put<uint16_t>(p.l4 + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(p.l4, icmp_len)));
         st.icmp_err++;
-        return emit(m, LAN, up, inside_ip, inside_ip);
+        return emit_in(m, up, inside_ip, via);
     }
     uint16_t pp = 0;
     unsigned up = 0;
@@ -1101,10 +1110,19 @@ void Worker::icmp_reply(rte_mbuf* orig, const Pkt& p, Side side, uint8_t type, u
 // header, then either transmit or pass to the shaper. A packet whose next hop
 // is not resolved yet is held (hold) and sent when the answer comes.
 void Worker::emit(rte_mbuf* m, Side side, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip) {
+    emit_any(m, side, up, next_hop, inside_ip, NO_NET);
+}
+
+// The same for a translated packet to a LAN host. via: the LAN network the
+// flow of the packet uses, when it is known (lan_via).
+void Worker::emit_in(rte_mbuf* m, unsigned up, rte_be32_t host, unsigned via) { emit_any(m, LAN, up, host, host, via); }
+
+inline void Worker::emit_any(rte_mbuf* m, Side side, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip, unsigned via) {
     const Config& c = sh_.cfg;
     if (side == LAN) {  // the LAN network of the next hop decides the port and the tag
         int net = c.lan_of(next_hop);
         if (net < 0) return drop(m, st.not_for_us);
+        if (unlikely(c.twins)) net = static_cast<int>(lan_via(static_cast<unsigned>(net), via, next_hop));
         m->vlan_tci = static_cast<uint16_t>(net);
     } else if (unlikely(rte_pktmbuf_pkt_len(m) > ETH + WAN_MTU)) {
         // Nothing longer than the WAN link takes is ever given to a WAN
@@ -1128,11 +1146,31 @@ void Worker::emit(rte_mbuf* m, Side side, unsigned up, rte_be32_t next_hop, rte_
     finish(m, side, mac, false, shape, up);
 }
 
+// The LAN network to send to a host by, when the subnet of the host may be
+// on several ports of one link (Config::twins). `seg` is the first network
+// with that subnet. A host of such a link has a gateway on each port, and
+// chooses for each thing it sends:
+//   - via, the network its last packet of the flow at hand came in on (a
+//     session keeps it: Session::lan_net), when there is one;
+//   - else the network on which it last spoke to the router itself (an ARP
+//     request for one of the router's addresses, or its answer to one of
+//     the router's): a forward, the DMZ host, a flow opened from outside, a
+//     packet from another LAN network;
+//   - else the first one. Any of them reaches the host: they are one link.
+// Not on the path of a router whose LAN subnets have a port each.
+unsigned Worker::lan_via(unsigned seg, unsigned via, rte_be32_t host) {
+    const Config& c = sh_.cfg;
+    if (via < c.nlan && c.lan[via].has(host)) return via;
+    const unsigned heard = sh_.neigh.net_of(link_of(LAN, seg), host);
+    return heard < c.nlan && c.lan[heard].has(host) ? heard : seg;
+}
+
 // A function of its own, so that emit stays what it was for the translated
 // packets: part of the code of each of its callers.
 void Worker::emit_lan(rte_mbuf* m, rte_be32_t next_hop) {
-    const int net = sh_.cfg.lan_of(next_hop);
+    int net = sh_.cfg.lan_of(next_hop);
     if (net < 0) return drop(m, st.not_for_us);
+    if (unlikely(sh_.cfg.twins)) net = static_cast<int>(lan_via(static_cast<unsigned>(net), NO_NET, next_hop));
     m->vlan_tci = static_cast<uint16_t>(net);
     rte_ether_addr mac;
     bool want_req;

@@ -61,6 +61,7 @@ service, and the build for another machine.
 | 21 | The LAN networks do not reach each other. Routing them is one of two things: forwarding without state, which is easy and cannot tell who opened a flow, or sessions, which need both directions of a flow on one worker. | With `lan-routing on` they are routed, always with state, and no packet changes worker for it: each worker keeps the half of a flow that it receives, and the two workers of a flow tell each other with small notes over the hand-off ring that it exists, that the other end answers and that it is closing (section 3, "Between LAN networks"). | A rule that lets the main network open flows to the guests and not the reverse has to know who opened a flow. The LAN key steers by source address and port, so the two directions of a flow between two LAN hosts arrive on two workers, and one worker cannot be given both without passing every packet of one direction between cores: ordinary traffic on the hand-off rings, which the requirement of section 3 rules out. A note is a few bytes when a flow opens, when its state changes and every 5 s of traffic. |
 | 22 | Forwards, the DMZ host and the rules are read at start and never change (amendment 14: "a rule that never changes can be read by both"). A forward added at run time was refused in amendment 15 for two reasons: a table that changes under the workers, and a public port taken from the pool of a worker that may be using it. | They change through a control socket (section 4, "Rules and forwards that change while the router runs"). The main lcore makes the new set beside the one in use; worker 0 puts it in place while every other worker waits between two rounds of its loop; each worker then takes the public ports of the forwards out of its pools and looks at its sessions again under the new rules. | A restart to change one rule ends every flow of the house and asks the provider for the addresses again. The way was already there since amendment 19: settings written by one worker while the others wait, read as plain fields on the packet path. The two reasons of amendment 15 are answered by it: nothing reads the table while it is exchanged, and a mapping that holds the public port of a new forward is ended on its own worker. A port a host asks for itself is still a pinned mapping, not a forward. |
 | 23 | Wherever checking would cost state, the router believes what a packet says about itself. A reset or a FIN ends a TCP session, whoever sent it. The first fragment of a datagram is remembered before anything is known of its fate, in the one table. A NAT-PMP request is the host's because it carries the host's address. An answer to the router's own DHCP clients is the server's because it carries the identifier of the exchange. One LAN host may take all the sessions and public ports of a worker. The tables hash with CRC32. | Each is checked against something the sender cannot know or cannot choose: the sequence number the inside host waits for; a second part of the fragment table for the datagrams that were accepted; the nonce; the server that was asked, the address that was asked for, the link-local destination, and an identifier from a key of the kernel; a share per host (`host-share`); a hash under a key made at start (section 4, "What the outside may not do", "Fragments", "Port mappings on request"; section 3, "Addresses from the provider"). | The review of 2026-12-13 (section 8). None of these was a way into the LAN. Each was a way for someone who only sends packets, from outside or from one LAN host, to end or to starve what the others have. |
+| 24 | Every LAN network is a link of its own with a subnet of its own: two LAN networks with the same subnet are refused. A LAN host has one gateway. | A LAN subnet may be on several ports of one link (the ports plugged into one switch), each port with an address of the router of its own: its hosts have a gateway per port, and what a host sends by one gateway is answered by the port of that gateway. A session remembers the port its host last used; without a session, the port on which the host last spoke to the router decides (section 3, "One subnet on several ports"). | The user's wish, 2026-12-13: two LAN ports of a card with four, and a machine that uses both. It does not touch the steering: every LAN port has the LAN key already, so an inside endpoint has the same owner whichever port its packets come in by, and the return path is chosen by the worker that owns the session, from the session. It is not link aggregation: the router answers by the port a flow came in by and shares nothing itself; which gateway a flow uses is the host's choice. |
 
 ## 3. Threads and ownership
 
@@ -751,6 +752,140 @@ What is verified:
   the two-port live test on the card has not been repeated since. What a
   card with four ports would show first: that its ports really have the
   same table size, and `rss_mismatch` 0 with a LAN key on two of them.
+
+### One subnet on several ports
+
+```
+--lan-ip 192.168.10.1/24      --lan-net "untagged=192.168.10.2/24 port=2"
+```
+
+A LAN network whose subnet is the subnet of an earlier LAN network, on
+another port, with another address of the router (amendment 24). The
+ports are meant to be on one link: plugged into the same switch, in the
+same VLAN there. The hosts of that link then have a gateway on each port,
+and a host that is told of both (two default routes, or routes shared
+between the two) sends by both. Nothing else tells a host of the second
+one: the router has no DHCP server.
+
+What is refused: the same address on both ports; subnets that overlap
+without being the same (another prefix length); two such networks on one
+port; an IPv6 prefix or `pd` on the later one, which is an IPv4 address
+on a port and nothing more (IPv6 stays on the first network of the
+subnet, with its advertisements and its neighbours); a forward or the DMZ
+host on any of the router's addresses.
+
+How it works:
+
+- **ARP.** Each port answers for its own address only, with its own MAC
+  address. That is all that makes a host's frames for one gateway arrive
+  on that gateway's port: the switch learns each MAC address behind one
+  of its ports. A request is a broadcast and both ports hear it; the port
+  whose address is not asked for stays silent. Each port also hears what
+  the other asks: the router's own addresses are never learnt as
+  neighbours.
+- **Out.** Nothing changes. Every LAN port has the LAN key, so the card
+  gives the packets of an inside endpoint to the same worker whichever
+  port they come in by, and the endpoint has one mapping and one public
+  port. The session keeps the LAN network of the last packet its host
+  sent on it (`Session::lan_net`, one byte, in the place the list of
+  free sessions uses while a session is free).
+- **Back.** The worker that owns the session sends the answer by the
+  network the session names (`Worker::lan_via`, reached from `emit_in`
+  only when `Config::twins` says some subnet is on several ports). A
+  host that moves a connection to the other gateway takes its answers
+  with it at its next packet. The later fragments of a datagram follow
+  the first (`FragEntry::via`), an ICMP error about a flow follows the
+  flow.
+- **Without a session of the host to follow** (a forward, the DMZ host,
+  a flow the outside opened on a mapping until the host answers, a packet
+  from another LAN network): the network on which the host last spoke to
+  the router itself, which the neighbour table keeps with the host's MAC
+  address. "Spoke to the router" is an ARP request for one of the
+  router's addresses, or the host's answer to a request of the router; a
+  request about anyone else is heard on every port and says nothing.
+  Before the host has done either, the first network of the subnet. All
+  of them reach the host, the ports being one link: the choice is about
+  which port carries the load, not about whether the packet arrives.
+- **One network to the rest of the router.** `Config::lan_of` gives the
+  first network of the subnet for any address of it, and that one stands
+  for the subnet: in the rules (`net lan2` and `net lan` are the same
+  condition, `Firewall::fold_nets`; the text of a rule stays as typed),
+  between LAN networks (a packet from one host of the subnet to another
+  is not the router's business, whichever gateway it was sent to), in
+  what the start says ("the 2 LAN subnets are routed to each other").
+- **One neighbour table for the LAN side**, as before: a host has the
+  same MAC address whichever port asks. A request for a host goes out by
+  the port the packet is about to leave by, from the address the router
+  has there.
+
+What it is not:
+
+- Not link aggregation (802.3ad). The router shares nothing by itself
+  between the ports: it answers where it was asked. A host that knows
+  one gateway uses one port.
+- Not a bridge. The router forwards nothing from one of the ports to the
+  other; the switch is what joins them. Two ports with the same subnet
+  on two links that are not joined would each see half of the hosts, and
+  a flow without a session would look for a host on the wrong one.
+- No sharing per connection for one host unless the host does it. Linux
+  does with a multipath route (per destination by default, per
+  connection with `net.ipv4.fib_multipath_hash_policy=1`). Windows, as
+  far as I know, takes one default gateway and keeps the other for when
+  the first stops answering, which with this gives a second port in
+  reserve and no more; routes of its own to chosen destinations by the
+  second gateway do work there. Not tried with a Windows machine.
+- A LAN host that sends under the router's address on the other port is
+  not counted as `spoof` (that would be a comparison more for every
+  packet from the LAN). It is treated as a host that sends under any
+  free address of its subnet: translated, and never answered, since the
+  router does not learn its own addresses as neighbours.
+- The link state of the ports is not looked at: with the cable of one
+  port pulled, a flow without a session may still be sent there until the
+  host asks for the router on the other one. A flow with a session
+  follows its host at once.
+
+What it costs when it is not used, in instructions per packet
+(`build/bench 3 instr`, commit 9f52b85 → with it): IPv4 out 1218.6 →
+1222.6, IPv4 in 970.1 → 973.1, IPv6 1257.3 → 1258.3 and 1228.2 → 1229.2;
+with `tcp`, 1228.6 → 1232.6, 971.1 → 974.1, 1273.3 → 1274.3, 1238.2 →
+1239.2. In time nothing beyond the noise (55.9 / 49.8 / 58.8 / 61.4 ns at
+1,000 flows against 55.7 / 49.9 / 58.4 / 61.8). The first try cost 11 and
+18: a seventh argument to `emit` (hence `emit_in`), a test of
+`Config::twins` on the source of every LAN packet and one where the
+destination is on the LAN (now `tn.has(src)`, which says "the same
+subnet" with or without several ports), and a default value in the
+neighbour entry that every lookup then wrote.
+
+What is verified:
+
+- Unit tests (`test_twin_lans`), 4 workers and the simulated NIC: the
+  settings and the refusals; ARP on each port, the router's own requests
+  heard on the other port, a ping to each address; one host with two
+  flows, one by each gateway, each answered by its port, with one
+  mapping, one public port, one worker, no hand-off and `rss_mismatch`
+  0; a flow that changes gateways; TCP; an ICMP error; a datagram in
+  fragments; a neighbour nobody knows, asked for by the right port; a
+  forward before and after the host asks for each address; a session
+  opened from outside, until the host answers; rules that name either
+  network, at start and through the control socket; with `lan-routing`,
+  the two ports as one network and another network reaching their hosts.
+  Each of the 13 things the change consists of was taken out in turn,
+  and each time a check failed.
+- `tests/e2e-twin-lan.sh`, through the kernel: the two LAN ports as TAP
+  devices on a kernel bridge (the switch), the host on the bridge with
+  routes by each gateway. A 2 MB download by each gateway comes back
+  whole by that gateway's port and not a byte by the other (the bytes
+  each TAP device receives from the router); 60 downloads to 60
+  destinations shared between the gateways by a multipath route all
+  arrive, 3.7 MB of answers by one port and 2.6 MB by the other; a
+  connection moved to the other gateway while open goes on, its answers
+  by the new port; a forward reaches the host; `rss_mismatch` 0, `spoof`
+  0. 17 checks. With the session's port ignored the test fails.
+- Not on hardware: this machine's X710 has two ports, and a subnet on two
+  LAN ports beside an uplink needs three. Not with a real switch (what
+  it does when it sees the router's two MAC addresses is what any switch
+  does with two stations, but the SG300 here has not seen it). Not with a
+  Windows host.
 
 ### Addresses from the provider
 
@@ -2476,8 +2611,12 @@ changes only in its hop limit.
 ## 5. Neighbours (ARP)
 
 There is one table of neighbours per link: one for the LAN side (its
-networks have different subnets) and one for each uplink, so that two
-uplinks may have the same subnet and the same gateway address. With
+networks have different subnets, or the same one on ports of one link:
+section 3, "One subnet on several ports") and one for each uplink, so
+that two uplinks may have the same subnet and the same gateway address.
+An entry of the LAN side also keeps the LAN network on which its host
+last spoke to the router, for the hosts of a subnet that is on several
+ports. With
 several uplinks worker 0 asks every gateway once per second, which is
 also how it knows the gateway is there (section 3, "Several uplinks, and
 networks on any port").
@@ -2713,6 +2852,12 @@ end-to-end test through kernel network namespaces and TAP devices):
   least three ports (item 10 below). The router with one uplink and two
   ports runs through the same code now; the two-port live test on the
   X710 has not been repeated since that change.
+
+- one LAN subnet on several ports, each with an address of the router,
+  2026-12-13 (section 3, "One subnet on several ports", amendment 24,
+  with what was verified): unit tests and `tests/e2e-twin-lan.sh`, on
+  TAP devices. Never on hardware (it needs three ports), never with a
+  real switch or a Windows host (item 13 below).
 
 - the addresses of an uplink from the provider, 2026-12-13: IPv4 by
   DHCP, the LAN prefix by DHCPv6 prefix delegation, the IPv6 gateway from
@@ -3088,6 +3233,21 @@ Not built yet, in the order I would do them:
    extension headers between LAN networks; what a rule or a flow
    between LAN networks costs per packet, which needs them in the
    benchmark; a group for the socket instead of root alone.
+13. **One subnet on several ports, what remains** (built 2026-12-13, on
+   TAP devices only). First a run on a card with three ports or more,
+   both LAN ports in one VLAN of a real switch: `rss_mismatch` 0 with
+   traffic by both, and the answers by the port they were asked on (the
+   counters of the two ports say it). Then a Windows machine with the
+   two gateways, to see what it does with them. Then, in the order I
+   would take them: the link state of the ports in the choice of a port
+   for a flow without a session; a half of a flow between LAN networks
+   that remembers the port as a session does; IPv6 by the second port
+   (an advertisement from each port for the one prefix, and the same
+   memory in the IPv6 sessions); a DHCP server, or at least the second
+   gateway in what an existing one hands out (option 121), since without
+   one every host is told of the second gateway by hand; link
+   aggregation proper (802.3ad), which is the other answer to the same
+   wish and needs the switch's part.
 
 ## 9. Operation
 

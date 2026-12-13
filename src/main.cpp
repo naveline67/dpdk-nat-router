@@ -658,6 +658,13 @@ int main(int argc, char** argv) {
             else std::printf("VLAN %u inside VLAN %u (outer tag type 0x%04x), %s", n.tag.vid, n.tag.outer, cfg.outer_tpid, prio);
             // The name a firewall rule calls a LAN network by (net NAME), when there is a choice.
             if (sd == LAN && cfg.nlan > 1) std::printf("; in the rules: net %s", n.name.c_str());
+            // The subnet of an earlier network, on another port of the same link.
+            if (sd == LAN && cfg.lan_seg(i) != i) {
+                const Net& first = cfg.lan[cfg.lan_seg(i)];
+                std::printf("\n  the subnet of %s, on another port: a second address of the router for its hosts, who "
+                            "are answered by the port they send by; the rules know both as one network",
+                            first.name.c_str());
+            }
             std::printf("\n");
             if (sd != WAN) continue;
             const Uplink& up = cfg.wan[i];
@@ -704,11 +711,11 @@ int main(int argc, char** argv) {
         std::printf("when a better uplink is alive again, existing mappings %s\n",
                     cfg.failback_move ? "move back to it at once" : "stay where they are");
     }
-    if (cfg.nlan > 1) {
-        if (!cfg.lan_routing) std::printf("the %u LAN networks are not routed to each other\n", cfg.nlan);
+    if (const unsigned segs = cfg.lan_segs(); segs > 1) {
+        if (!cfg.lan_routing) std::printf("the %u LAN %s are not routed to each other\n", segs, cfg.twins ? "subnets" : "networks");
         else
-            std::printf("the %u LAN networks are routed to each other (%s); each worker follows the direction of a flow it "
-                        "receives, nothing of it is shaped\n", cfg.nlan,
+            std::printf("the %u LAN %s are routed to each other (%s); each worker follows the direction of a flow it "
+                        "receives, nothing of it is shaped\n", segs, cfg.twins ? "subnets" : "networks",
                         cfg.fw.has(FW_LAN) ? "the lan rules say who may open a flow to whom" : "no lan rule: any host to any host");
     }
 

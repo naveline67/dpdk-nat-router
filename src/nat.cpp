@@ -268,7 +268,8 @@ Session* Nat::session_lookup(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rpo
     Session& s = ses_[idx];
     free_head_ = s.next_free;
     s = Session{rip, rport, pp, p, static_cast<uint8_t>(from_outside && p == P_TCP ? S_NEW_IN : 0),
-                static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), up, UINT32_MAX, now, {}};
+                static_cast<uint8_t>(from_outside ? U_OUTSIDE : U_INSIDE), up, {UINT32_MAX}, now, {}};
+    s.lan_net = NO_NET;
     in_used_ += from_outside;
     if (h) h->sessions++;
     map(p, pub).sessions++;

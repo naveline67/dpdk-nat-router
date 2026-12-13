@@ -77,6 +77,10 @@ wan-gw 203.0.113.1
 
 # A LAN network on another port (add its device to the "eal -a" lines):
 #lan-net untagged=192.168.30.1/24 port=2
+# The subnet of another LAN network on a second port, with a second address
+# of the router: both ports on one switch, a gateway on each for the hosts
+# (manual, "One LAN subnet on two ports").
+#lan-net untagged=192.168.10.2/24 port=2
 
 # Several uplinks instead of wan-port, wan-ip and wan-gw: a name, then
 # port=, ip=, gw= and what else the uplink has. The alive uplinks with the

@@ -3,7 +3,10 @@
 // (seqlock); writes happen only on ARP traffic and request rate limiting.
 //
 // Addresses are kept per link: link 0 is the LAN (its networks have
-// different subnets, so one table serves them all), link 1 + u is uplink u.
+// different subnets, or the same one on ports of the same link, so one table
+// serves them all), link 1 + u is uplink u. An entry of the LAN also says on
+// which LAN network its host last spoke to the router: what tells the port
+// to reach it by when its subnet is on several (Worker::lan_via).
 // Two uplinks may have the same subnet and the same gateway address behind
 // different boxes, so each has a table of its own. Link 1 is what the Side
 // value WAN converts to: the one uplink of a router that has one.
@@ -65,12 +68,16 @@ public:
     }
 
     // Records ip -> mac. With create == false only an existing entry is updated.
-    void learn(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, bool create) {
+    // net: the LAN network the frame came in on. It is kept only of a frame
+    // that was addressed to the router (create): a broadcast is heard on
+    // every port of its link and says nothing of the one its sender uses.
+    void learn(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, bool create, uint8_t net = NO_NET) {
         rte_seqlock_write_lock(&lock_);
         Entry* w = find(s, ip);
         if (!w && create) { bool fresh; w = &slot(s, ip, fresh); }
         if (w) {
             w->mac = mac; w->state = VALID; w->confirmed = now;
+            if (create && net != NO_NET) w->net = net;
             version_.fetch_add(1, std::memory_order_release);  // before the unlock: whoever reads the entry reads this too
         }
         rte_seqlock_write_unlock(&lock_);
@@ -93,6 +100,22 @@ public:
         return at;
     }
 
+    // The LAN network on which the neighbour last spoke to the router (see
+    // learn), or NO_NET: no entry, or none that says.
+    uint8_t net_of(unsigned s, const Addr& ip) {
+        uint8_t net = NO_NET;
+        uint32_t sn;
+        do {
+            sn = rte_seqlock_read_begin(&lock_);
+            net = NO_NET;
+            for (unsigned i = 0; i < PROBE; i++) {
+                const Entry& c = tab_[s][(hash(ip) + i) % SLOTS];
+                if (c.state != EMPTY && c.ip == ip) { net = c.net; break; }
+            }
+        } while (rte_seqlock_read_retry(&lock_, sn));
+        return net;
+    }
+
     // Moves each time an address is learnt or confirmed. A worker that holds
     // packets for a neighbour without a usable entry looks again when it has
     // moved, instead of polling the table.
@@ -104,6 +127,7 @@ private:
         Addr ip;
         uint8_t state;
         rte_ether_addr mac;
+        uint8_t net;  // see learn; NO_NET in a new entry
         uint64_t confirmed, last_req;
     };
     static unsigned hash(const Addr& ip) { return neigh_hash(ip); }
@@ -129,6 +153,7 @@ private:
         *victim = Entry{};
         victim->ip = ip;
         victim->state = INCOMPLETE;
+        victim->net = NO_NET;
         fresh = true;
         return *victim;
     }

@@ -357,7 +357,7 @@ private:
     // to: the LAN network of the destination when the packet goes from one LAN network to another, else -1.
     void frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to = -1);
     void frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, bool from_nic);
-    void frag_translated(rte_be32_t addr, unsigned up);  // the first fragment being processed was translated: remember how
+    void frag_translated(rte_be32_t addr, unsigned up, unsigned via = NO_NET);  // the first fragment being processed was translated: remember how
     FragEntry& frag_accepted();                          // the first fragment being processed was accepted
     void frag_note(const FragKey& k, unsigned to);       // tells the worker that handed it over
     void frag_note_in(rte_mbuf* m, unsigned from);
@@ -438,6 +438,9 @@ private:
     void fragment_out(rte_mbuf* m, const Pkt& p, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip);
     void wan_out(rte_mbuf* m, const Pkt& p, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip);
     void emit(rte_mbuf* m, Side side, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip);
+    void emit_in(rte_mbuf* m, unsigned up, rte_be32_t host, unsigned via);
+    [[gnu::always_inline]] void emit_any(rte_mbuf* m, Side side, unsigned up, rte_be32_t next_hop, rte_be32_t inside_ip, unsigned via);
+    [[gnu::noinline, gnu::cold]] unsigned lan_via(unsigned seg, unsigned via, rte_be32_t host);
     // The same for a packet that stays between LAN networks: no shaper is in its way.
     void emit_lan(rte_mbuf* m, rte_be32_t next_hop);
     void pass(unsigned owner, rte_mbuf* m, Side side, bool from_nic);  // hand over to the owning worker

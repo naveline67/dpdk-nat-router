@@ -255,6 +255,13 @@ void Firewall::clear() {
     rebuild();
 }
 
+void Firewall::fold_nets(const uint8_t* seg, unsigned n) {
+    for (Item& it : all_)
+        for (int8_t& net : it.r.net)
+            if (net >= 0 && static_cast<unsigned>(net) < n) net = static_cast<int8_t>(seg[net]);
+    rebuild();
+}
+
 // What judge reads, made again from the list: the rules of each direction and
 // family in their order, each with its number and, when it has a limit, the
 // index of its bucket.

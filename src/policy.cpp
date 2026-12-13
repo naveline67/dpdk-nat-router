@@ -23,7 +23,9 @@ bool Worker::fw_judge(FwDir d, Proto pr, rte_be32_t src, rte_be16_t sport, rte_b
     FwCtx x = fw_ctx();
     x.up = static_cast<int8_t>(up);
     if (c.fw.nets()) {  // the inside end: the source of what goes out, the destination of what comes in
+        // (A subnet on several ports is one network to the rules: the first that has it.)
         if (net < 0) net = c.lan_of(d == FW_OUT ? src : dst);
+        else if (unlikely(c.twins)) net = static_cast<int>(c.lan_seg(static_cast<unsigned>(net)));
         x.net[d == FW_OUT ? 0 : 1] = static_cast<int8_t>(net);
     }
     const uint16_t sp = rte_be_to_cpu_16(sport), dp = rte_be_to_cpu_16(dport);

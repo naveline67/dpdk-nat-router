@@ -189,6 +189,11 @@ public:
     bool add(const char* text, std::string& err, const FwNames* names = nullptr, size_t before = 0);
     bool del(size_t no);  // rule number `no`, from 1
     void clear();
+    // A LAN subnet that is on several ports is several LAN networks, and one
+    // thing to the rules: seg[i] is the network that stands for the subnet
+    // of network i (Config::lan_seg), and every rule that names network i
+    // names that one from now on. The text of the rule stays as it was typed.
+    void fold_nets(const uint8_t* seg, unsigned n);
     const std::vector<Item>& list() const { return all_; }
     bool empty() const { return all_.empty(); }
     size_t count() const { return all_.size(); }

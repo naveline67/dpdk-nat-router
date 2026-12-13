@@ -115,6 +115,7 @@ std::string control_exec(Shared& sh, const std::string& line, const ControlHooks
                 if (*end || before < 1) return fail("insert needs the number of the rule the new one goes before");
             }
             if (!next.fw.add(rest(w[1] == "insert" ? 3 : 2).c_str(), err, &names, before)) return fail(err);
+            c.fold_rule_nets(next.fw);
             const bool lan = next.fw.list()[before ? before - 1 : next.fw.count() - 1].dir == FW_LAN;
             return commit(next, lan && !c.lan_routing
                                     ? "note: lan-routing is off, the LAN networks do not reach each other: this rule has nothing to judge\n"

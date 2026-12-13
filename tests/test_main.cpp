@@ -10166,6 +10166,294 @@ static void test_incomplete_control_line() {
     rmdir(dir);
 }
 
+// ---- the same LAN subnet on two ports ------------------------------------------
+
+// One subnet on two ports of one link: 192.168.10.1 on port 0 (network 0) and
+// 192.168.10.2 on port 2 (network 1). The uplink is on port 1.
+static const rte_be32_t LAN_IP2 = IP4(192, 168, 10, 2);
+static std::vector<const char*> twin_args(std::initializer_list<const char*> more = {}) {
+    std::vector<const char*> a{"--lan-ip", "192.168.10.1/24", "--lan-net", "untagged=192.168.10.2/24 port=2",
+                               "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--max-sessions", "4096"};
+    a.insert(a.end(), more);
+    return a;
+}
+static void twin(Config& c) { must(conf(c, twin_args()), "twin"); }
+// A frame that every port of the link hears (a broadcast), as LAN network i receives it.
+static rte_mbuf* heard_on(Harness& h, unsigned i, rte_mbuf* m) {
+    m->port = h.sh.cfg.lan[i].dev;
+    return m;
+}
+// Did this sent frame leave by LAN network i: on its port, from the router's MAC address there?
+static bool left_on(Harness& h, const Out& o, unsigned i) {
+    const Net& n = h.sh.cfg.lan[i];
+    return o.port == n.dev && same_mac(esrc(o.m), h.sh.mac[n.port]);
+}
+// The host asks for the router's address on network i, to everyone: both ports hear it.
+static void asks_for(Harness& h, unsigned i, rte_be32_t host, uint8_t mac) {
+    const rte_be32_t target = h.sh.cfg.lan[i].ip;
+    for (unsigned n = 0; n < h.sh.cfg.nlan; n++) h.in(0, heard_on(h, n, mk_arp(host, target, mac)));
+}
+
+static void test_twin_lans() {
+    {   // The settings: what makes two networks one subnet on two ports, and what does not.
+        Config c;
+        CHECK(conf(c, twin_args()) && c.twins && c.nlan == 2 && c.nports == 3 && c.lan[1].dev == 2 && c.lan[1].port == 2 &&
+              c.lan_seg(0) == 0 && c.lan_seg(1) == 0 && c.lan_segs() == 1 && c.lan_of(A) == 0 && c.lan_ip(LAN_IP2));
+        Config d;
+        CHECK(conf(d, {"--lan-ip", "192.168.10.1/24", "--lan-net", "untagged=192.168.20.1/24 port=2", "--wan-ip", "203.0.113.2/24",
+                       "--wan-gw", "203.0.113.1"}) && !d.twins && d.lan_seg(1) == 1 && d.lan_segs() == 2);
+        auto with = [](const char* net, std::initializer_list<const char*> more = {}) {
+            std::vector<const char*> a{"--lan-ip", "192.168.10.1/24", "--lan-net", net, "--wan-ip", "203.0.113.2/24",
+                                       "--wan-gw", "203.0.113.1"};
+            a.insert(a.end(), more);
+            return a;
+        };
+        CHECK(!conf(d, with("untagged=192.168.10.1/24 port=2")));    // the same address on both ports
+        CHECK(!conf(d, with("untagged=192.168.10.2/25 port=2")));    // a part of the subnet
+        CHECK(!conf(d, with("untagged=192.168.10.130/25 port=2")));
+        CHECK(!conf(d, with("untagged=192.168.10.2/23 port=2")));    // more than the subnet
+        CHECK(!conf(d, with("20=192.168.10.2/24")));                 // on the same port, in a VLAN
+        // No IPv6 prefix of its own: accepted on another subnet, refused on the same one.
+        const std::initializer_list<const char*> v6 = {"--lan-ip6", "fd00:10::1/64", "--wan-ip6", "2001:db8:113::2/64", "--wan-gw6", "fe80::99"};
+        CHECK(conf(d, with("untagged=192.168.20.1/24,fd00:11::1/64 port=2", v6)) && d.v6 && !d.twins);
+        CHECK(!conf(d, with("untagged=192.168.10.2/24,fd00:11::1/64 port=2", v6)));
+        CHECK(conf(d, with("untagged=192.168.10.2/24 port=2", v6)) && d.v6 && d.twins);
+        // A forward names a host, never an address of the router, whichever port has it.
+        CHECK(conf(d, twin_args({"--forward", "tcp:8080:192.168.10.25:80"})));
+        CHECK(!conf(d, twin_args({"--forward", "tcp:8080:192.168.10.2:80"})));
+        // Three ports, and another subnet beside them: two subnets in all.
+        CHECK(conf(d, twin_args({"--lan-net", "untagged=192.168.10.3/24 port=3", "--lan-net", "20=192.168.20.1/24"})) && d.twins &&
+              d.nlan == 4 && d.lan_seg(2) == 0 && d.lan_seg(3) == 3 && d.lan_segs() == 2);
+    }
+    {   // Each port answers for its own address, with its own MAC address, and for nothing else.
+        Harness h(4, false, 1024, 65535, true, twin);
+        const rte_be32_t C = IP4(192, 168, 10, 77);
+        h.in(0, heard_on(h, 0, mk_arp(C, LAN_IP, 0x77)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && same_mac(arph(h.out[0].m)->arp_data.arp_sha, MAC(1)) &&
+              ld32(&arph(h.out[0].m)->arp_data.arp_sip) == LAN_IP);
+        h.clear();
+        h.in(0, heard_on(h, 1, mk_arp(C, LAN_IP, 0x77)));  // the same request, as the other port hears it
+        CHECK(h.out.empty());
+        h.in(0, heard_on(h, 0, mk_arp(C, LAN_IP2, 0x77)));
+        CHECK(h.out.empty());
+        h.in(0, heard_on(h, 1, mk_arp(C, LAN_IP2, 0x77)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && same_mac(arph(h.out[0].m)->arp_data.arp_sha, MAC(3)) &&
+              same_mac(esrc(h.out[0].m), MAC(3)) && ld32(&arph(h.out[0].m)->arp_data.arp_sip) == LAN_IP2);
+        h.clear();
+        // The host is known where it last asked for the router.
+        CHECK(h.sh.neigh.net_of(LAN, C) == 1);
+        asks_for(h, 0, C, 0x77);
+        CHECK(h.sh.neigh.net_of(LAN, C) == 0 && h.sh.neigh.net_of(LAN, IP4(192, 168, 10, 78)) == NO_NET);
+        h.clear();
+        // What it asks about another host says nothing of the port it uses: every port hears that.
+        h.in(0, heard_on(h, 1, mk_arp(C, B, 0x77)));
+        CHECK(h.out.empty() && h.sh.neigh.net_of(LAN, C) == 0);
+        // A port hears what the other port asks. The router's addresses are no neighbours.
+        h.in(0, heard_on(h, 1, mk_arp(LAN_IP, C, 1)));
+        h.in(0, heard_on(h, 0, mk_arp(LAN_IP2, C, 3)));
+        h.in(0, heard_on(h, 0, mk_arp(LAN_IP2, LAN_IP, 3)));  // (never sent: answered like any request, and still not learnt)
+        CHECK(h.out.size() == 1);
+        h.clear();
+        CHECK(h.out.empty() && h.sh.neigh.confirmed(LAN, LAN_IP) == 0 && h.sh.neigh.confirmed(LAN, LAN_IP2) == 0);
+        // A ping to each address is answered from it, by its port.
+        h.in(0, on_net(h, 1, mk_echo(h, LAN, 0x25, A, LAN_IP2, 8, 7)));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && src(h.out[0].m) == LAN_IP2 && dst(h.out[0].m) == A);
+        h.clear();
+        h.in(0, on_net(h, 0, mk_echo(h, LAN, 0x25, A, LAN_IP, 8, 7)));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 0) && src(h.out[0].m) == LAN_IP);
+    }
+    {   // Out by a port, back by the same port: per flow, and the flow may change ports.
+        Harness h(4, false, 1024, 65535, true, twin);
+        uint16_t pub[2] = {0, 0};
+        unsigned q[2];
+        const rte_be32_t remote[2] = {R1, R2};
+        for (unsigned n = 0; n < 2; n++) {  // one host, two flows: to R1 by the first gateway, to R2 by the second
+            q[n] = nic_on_net(h, n, mk_udp(h, LAN, 0x25, A, 5000, remote[n], 53));
+            CHECK(h.out.size() == 1);
+            if (h.out.size() != 1) return;
+            CHECK(h.out[0].port == 1 && src(h.out[0].m) == WAN_IP && dst(h.out[0].m) == remote[n] && csums_ok(h.out[0].m));
+            pub[n] = sport(h.out[0].m);
+            h.clear();
+        }
+        // One inside endpoint: one mapping, one public port, one worker, whichever port it comes in by.
+        CHECK(pub[0] == pub[1] && q[0] == q[1] && h.mappings() == 1 && h.sessions() == 2);
+        for (int round = 0; round < 2; round++)
+            for (unsigned n = 0; n < 2; n++) {
+                CHECK(nic_rx(h, WAN, mk_udp(h, WAN, 0x99, remote[n], 53, WAN_IP, pub[n])) == q[n]);
+                CHECK(h.out.size() == 1);
+                if (h.out.size() != 1) return;
+                CHECK(left_on(h, h.out[0], n) && same_mac(edst(h.out[0].m), MAC(0x25)) && dst(h.out[0].m) == A &&
+                      dport(h.out[0].m) == 5000 && csums_ok(h.out[0].m));
+                h.clear();
+            }
+        CHECK(h.total().handoff == 0);
+        // An ICMP error about a flow goes the way of the flow. (The card has no ports to hash: it may change workers.)
+        for (unsigned n = 0; n < 2; n++) {
+            rte_mbuf* sent = mk_udp(h, WAN, 0x99, WAN_IP, pub[n], remote[n], 53);  // as it left the router
+            nic_rx(h, WAN, mk_err(h, WAN, 0x99, remote[n], WAN_IP, sent));
+            CHECK(h.out.size() == 1 && h.total().icmp_err == n + 1);
+            if (h.out.size() == 1) CHECK(left_on(h, h.out[0], n) && dst(h.out[0].m) == A);
+            h.clear();
+        }
+        // The host now sends the first flow by the second gateway (the first one went silent, say): the answers follow.
+        nic_on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        h.clear();
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pub[0]));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && dst(h.out[0].m) == A);
+        h.clear();
+        // TCP the same.
+        nic_on_net(h, 1, mk_tcp(h, LAN, 0x26, B, 40000, R1, 443, TCP_SYN));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t tp = sport(h.out[0].m);
+        h.clear();
+        nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, tp, TCP_SYN | TCP_ACK));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && same_mac(edst(h.out[0].m), MAC(0x26)) && dst(h.out[0].m) == B);
+        h.clear();
+        CHECK(mismatches(h) == 0 && h.total().spoof == 0);
+        // A whole datagram in fragments: the later ones leave by the port of the first.
+        std::vector<uint8_t> d = datagram(R2, 53, WAN_IP, pub[1], 4000, 300);
+        for (rte_mbuf* m : cut(h, WAN, 0x99, d)) nic_rx_frag(h, WAN, m);
+        CHECK(h.out.size() == 3);
+        for (const Out& o : h.out) CHECK(left_on(h, o, 1));
+        std::vector<uint8_t> r = reassemble(h, 2, 300);
+        CHECK(datagram_ok(r) && ddst(r) == A && ddport(r) == 5000 && same_data(r, d));
+        h.clear();
+    }
+    {   // A neighbour nobody knows yet is asked for by the port the packet leaves by, from the address the router has there.
+        Harness h(1, false, 1024, 65535, true, twin);
+        const rte_be32_t C = IP4(192, 168, 10, 77);
+        h.in(0, on_net(h, 1, mk_udp(h, LAN, 0x77, C, 5000, R1, 53)));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pp = sport(h.out[0].m);
+        h.clear();
+        h.in(0, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp));
+        CHECK(h.out.size() == 1 && h.total().neigh_wait == 1);
+        if (h.out.size() != 1) return;
+        CHECK(left_on(h, h.out[0], 1) && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              ld32(&arph(h.out[0].m)->arp_data.arp_sip) == LAN_IP2 && ld32(&arph(h.out[0].m)->arp_data.arp_tip) == C);
+        h.clear();
+        rte_mbuf* a = mk_arp(C, LAN_IP2, 0x77);  // the answer, to the port that asked
+        arph(a)->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
+        arph(a)->arp_data.arp_tha = MAC(3);
+        h.in(0, on_net(h, 1, a));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && same_mac(edst(h.out[0].m), MAC(0x77)) && dst(h.out[0].m) == C);
+        h.clear();
+        // A host that sends under the address the router has on the other port is translated like one under
+        // any free address, and never answered: the router asks for that address, its other port answers,
+        // and the answer is not believed.
+        h.in(0, on_net(h, 0, mk_udp(h, LAN, 0x66, LAN_IP2, 5000, R1, 53)));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && h.total().spoof == 0);
+        if (h.out.size() != 1) return;
+        const uint16_t lie = sport(h.out[0].m);
+        h.clear();
+        h.in(0, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, lie));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 0) && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              ld32(&arph(h.out[0].m)->arp_data.arp_tip) == LAN_IP2);
+        h.clear();
+        h.in(0, heard_on(h, 1, mk_arp(LAN_IP, LAN_IP2, 1)));  // the other port hears the request, and answers it
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && arph(h.out[0].m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REPLY));
+        h.clear();
+        rte_mbuf* own = mk_arp(LAN_IP2, LAN_IP, 3);
+        arph(own)->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
+        arph(own)->arp_data.arp_tha = MAC(1);
+        h.in(0, on_net(h, 0, own));
+        CHECK(h.out.empty() && h.sh.neigh.confirmed(LAN, LAN_IP2) == 0);
+        h.advance(4000);
+        h.pump();
+        CHECK(h.total().neigh_miss == 1);
+        for (const Out& o : h.out) CHECK(etype(o.m) == RTE_ETHER_TYPE_ARP);  // asked once more, and the packet given up
+    }
+    {   // Without a flow of the host to follow (a forward): the port on which the host last spoke to the router.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, twin_args({"--forward", "tcp:8080:192.168.10.25:80"})), "twin forward");
+        });
+        auto knock = [&h](uint16_t from) {
+            h.clear();
+            nic_rx(h, WAN, mk_tcp(h, WAN, 0x99, R1, from, WAN_IP, 8080, TCP_SYN));
+            CHECK(h.out.size() == 1 && h.total().fwd == from - 2000u + 1);
+            return h.out.size() == 1 && dst(h.out[0].m) == A && dport(h.out[0].m) == 80 ? static_cast<int>(h.out[0].port) : -1;
+        };
+        CHECK(knock(2000) == 0);  // nothing known: the first port
+        asks_for(h, 1, A, 0x25);
+        CHECK(knock(2001) == 2 && left_on(h, h.out[0], 1));
+        asks_for(h, 0, A, 0x25);
+        CHECK(knock(2002) == 0 && left_on(h, h.out[0], 0));
+        // The answers of the host leave by the uplink whichever gateway it sends them to.
+        h.clear();
+        nic_on_net(h, 1, mk_tcp(h, LAN, 0x25, A, 80, R1, 2002, TCP_SYN | TCP_ACK));
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && src(h.out[0].m) == WAN_IP && sport(h.out[0].m) == 8080);
+        CHECK(h.total().handoff == 0 && mismatches(h) == 0);
+    }
+    {   // A session that the outside opened (endpoint-independent filtering) has no port of its own until the host answers.
+        Harness h(4, true, 1024, 65535, true, [](Config& c) {
+            twin(c);
+            c.eif = true;  // (the settings above made the configuration anew)
+        });
+        nic_on_net(h, 0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        CHECK(h.out.size() == 1);
+        if (h.out.size() != 1) return;
+        const uint16_t pp = sport(h.out[0].m);
+        asks_for(h, 1, A, 0x25);
+        h.clear();
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R2, 4000, WAN_IP, pp));  // a stranger, let in
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && h.sessions() == 2);
+        h.clear();
+        nic_on_net(h, 0, mk_udp(h, LAN, 0x25, A, 5000, R2, 4000));  // the host answers it by the first gateway
+        h.clear();
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R2, 4000, WAN_IP, pp));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 0));
+        h.clear();
+        nic_rx(h, WAN, mk_udp(h, WAN, 0x99, R1, 53, WAN_IP, pp));  // and the flow it opened itself stays on the first
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 0));
+    }
+    {   // The rules know the two networks as one, whichever name a rule uses, at start and when added later.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, twin_args({"--fw", "out deny udp from net lan2 to any port 99", "--control-socket", "/x"})), "twin rules");
+        });
+        nic_on_net(h, 0, mk_udp(h, LAN, 0x25, A, 5000, R1, 99));
+        nic_on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5001, R1, 99));
+        CHECK(h.out.empty() && h.total().fw_out == 2);
+        CHECK(h.ctl("fw add out deny udp from net lan to any port 98") == "ok\n");
+        CHECK(h.ctl("fw add out deny udp from net lan2 to any port 97") == "ok\n");
+        for (uint16_t port : {98, 97}) {
+            nic_on_net(h, 0, mk_udp(h, LAN, 0x25, A, 5002, R1, port));
+            nic_on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5003, R1, port));
+        }
+        CHECK(h.out.empty() && h.total().fw_out == 6);
+        nic_on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5004, R1, 53));
+        CHECK(h.out.size() == 1);
+    }
+    {   // With routing between LAN networks: the two ports are one network, and another network reaches its
+        // hosts by the port on which they last spoke to the router.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, twin_args({"--lan-net", "20=192.168.20.1/24", "--lan-routing", "on"})), "twin routed");
+        });
+        const rte_be32_t C = IP4(192, 168, 20, 5);
+        h.sh.neigh.learn(LAN, C, MAC(0x35), h.now, true);
+        // A to B, sent to either gateway: they are on one link, it is not the router's business.
+        h.in(0, on_net(h, 0, mk_udp(h, LAN, 0x25, A, 5000, B, 53)));
+        h.in(0, on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5000, B, 53)));
+        CHECK(h.out.empty() && h.total().not_for_us == 2 && h.total().lan_fwd == 0 && h.lan_halves() == 0);
+        // A to C by the second gateway: forwarded, in VLAN 20 of the first port.
+        nic_on_net(h, 1, mk_udp(h, LAN, 0x25, A, 5000, C, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 0 && take_tag(h.out[0].m, 20) && dst(h.out[0].m) == C &&
+              same_mac(edst(h.out[0].m), MAC(0x35)));
+        h.clear();
+        // C answers: to A by the first port while nothing says otherwise, then by the port A asks the router on.
+        nic_on_net(h, 2, mk_udp(h, LAN, 0x35, C, 53, A, 5000));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 0) && etype(h.out[0].m) == RTE_ETHER_TYPE_IPV4 && dst(h.out[0].m) == A);
+        h.clear();
+        asks_for(h, 1, A, 0x25);
+        h.clear();
+        nic_on_net(h, 2, mk_udp(h, LAN, 0x35, C, 53, A, 5000));
+        CHECK(h.out.size() == 1 && left_on(h, h.out[0], 1) && etype(h.out[0].m) == RTE_ETHER_TYPE_IPV4 && dst(h.out[0].m) == A &&
+              same_mac(edst(h.out[0].m), MAC(0x25)));
+        CHECK(h.total().lan_fwd == 3 && mismatches(h) == 0);
+    }
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -10255,6 +10543,7 @@ int main() {
     test_control_socket();
     test_dscp_priority();
     test_lan_config();
+    test_twin_lans();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

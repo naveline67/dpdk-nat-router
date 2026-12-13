@@ -18,6 +18,8 @@ box your provider gave you.
 - **VLANs**: tagged ports, priorities (fixed or from DSCP), stacked tags,
   several LAN networks, routed to each other or kept apart.
 - **Several uplinks** (up to four) with sharing by host, backups and failover.
+- **A LAN subnet on two ports** of one switch: a gateway on each, answers
+  by the port they were asked on.
 - **Addresses from the provider**: built-in DHCP and DHCPv6 prefix
   delegation clients.
 - **Metrics** pushed as OpenTelemetry, a Grafana dashboard, and a systemd

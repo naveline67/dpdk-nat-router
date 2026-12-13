@@ -1066,6 +1066,12 @@ bool parse_args(int argc, char** argv, Config& c) {
     }
     // Every LAN network is a different link with different addresses, and none of them is an uplink's.
     // (An uplink that takes its address by DHCP has none yet: the lease is checked when it comes.)
+    // One exception: the same subnet on several ports of one link, each port
+    // with an address of the router of its own. The hosts of that link then
+    // have as many gateways as it has ports, and what they send by one comes
+    // back by the same one (Worker::lan_via). Such a network is an IPv4
+    // address on a port and nothing more: IPv6 stays with the first one.
+    c.twins = false;
     auto overlap4 = [](const Net& a, const Net& b) { return a.ip && b.ip && ((a.ip ^ b.ip) & a.mask & b.mask) == 0; };
     auto overlap6 = [](const Net& a, const Net& b) {
         return a.plen6 && b.plen6 && in6_match(a.ip6, b.ip6, RTE_MIN(a.plen6, b.plen6));
@@ -1081,12 +1087,31 @@ bool parse_args(int argc, char** argv, Config& c) {
                 std::fprintf(stderr, "two LAN networks on the same VLAN%s of one port\n", c.lan[i].tag.vid ? "" : " (untagged)");
                 return false;
             }
-            if (overlap4(c.lan[i], c.lan[j]) || overlap6(c.lan[i], c.lan[j])) {
+            const Net& a = c.lan[i], & b = c.lan[j];
+            if (overlap6(a, b)) {
                 std::fprintf(stderr, "two LAN networks have overlapping subnets or prefixes\n");
                 return false;
             }
+            if (!overlap4(a, b)) continue;
+            if (a.mask != b.mask || a.dev == b.dev) {
+                std::fprintf(stderr, "two LAN networks have overlapping subnets or prefixes (the same subnet may be on "
+                                     "two ports: with the same prefix length, and an address of the router on each)\n");
+                return false;
+            }
+            if (a.ip == b.ip) {
+                std::fprintf(stderr, "LAN networks %s and %s have the same subnet and the same address: on two ports "
+                                     "of one link the router needs an address on each\n", b.name.c_str(), a.name.c_str());
+                return false;
+            }
+            if (a.plen6 || a.pd) {
+                std::fprintf(stderr, "LAN network %s has the subnet of %s, on another port: it is a second IPv4 "
+                                     "address of the router there and takes no IPv6 prefix\n", a.name.c_str(), b.name.c_str());
+                return false;
+            }
+            c.twins = true;
         }
     }
+    c.fold_rule_nets(c.fw);
     // An uplink rule names LAN hosts.
     for (const UplinkRule& r : c.up_rules) {
         bool lan = false;
@@ -1105,8 +1130,9 @@ bool parse_args(int argc, char** argv, Config& c) {
     if (c.fw.has(FW_LAN) && !c.lan_routing)
         std::fprintf(stderr, "warning: lan rules without --lan-routing on: the LAN networks do not reach each other, "
                              "the rules judge nothing\n");
-    if (c.lan_routing && c.nlan < 2)
-        std::fprintf(stderr, "warning: --lan-routing on with one LAN network: there is nothing to route\n");
+    if (c.lan_routing && c.lan_segs() < 2)
+        std::fprintf(stderr, "warning: --lan-routing on with one LAN %s: there is nothing to route\n",
+                     c.nlan < 2 ? "network" : "subnet");
     // Who may ask for port mappings: hosts of the LAN, never a wider range.
     for (const Prefix4& r : c.portmap) {
         int i = c.lan_of(r.ip);
@@ -1129,7 +1155,7 @@ bool check_static(const Config& c, const StaticNat& snat, std::string& err) {
     // A forward or the DMZ host names a host the router reaches on the LAN.
     auto lan_host = [&c](rte_be32_t a) {
         int i = c.lan_of(a);
-        return i >= 0 && a != c.lan[i].ip && (a & ~c.lan[i].mask) && (a | c.lan[i].mask) != 0xffffffffu;
+        return i >= 0 && !c.lan_ip(a) && (a & ~c.lan[i].mask) && (a | c.lan[i].mask) != 0xffffffffu;
     };
     for (const Forward& f : snat.fwd) {
         if (!lan_host(f.host)) { err = "forward: the host must be a host address of a LAN subnet"; return false; }

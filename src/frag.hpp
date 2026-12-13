@@ -48,6 +48,7 @@ struct FragEntry {
     rte_be32_t addr;      // translated: the new source (from the LAN) or destination (from the WAN)
     uint8_t owner;        // the worker that owns the flow of the datagram
     uint8_t up;           // from the LAN: the uplink the datagram leaves by
+    uint8_t via;          // from the WAN: the LAN network the flow of the datagram uses, or NO_NET (Worker::lan_via)
     bool used, translated;  // translated: by this worker, which then sends the later fragments itself
     bool lan;             // between two LAN networks: nothing is translated, the fragments are forwarded as they are
     uint64_t until;
@@ -73,7 +74,7 @@ public:
         const unsigned b = bucket(k);
         if (FragEntry* old = same(&kept_[b], k)) old->used = false;
         FragEntry& e = place(&seen_[b], k, now);
-        e = FragEntry{k, 0, 0, 0, true, false, false, now + FRAG_STATE_MS};
+        e = FragEntry{k, 0, 0, 0, NO_NET, true, false, false, now + FRAG_STATE_MS};
         return e;
     }
     // The first fragment of a datagram was accepted: its entry moves to the
@@ -81,7 +82,7 @@ public:
     // (or no longer) among those seen, it is made.
     FragEntry& keep(const FragKey& k, uint64_t now) {
         const unsigned b = bucket(k);
-        FragEntry made{k, 0, 0, 0, true, false, false, now + FRAG_STATE_MS};
+        FragEntry made{k, 0, 0, 0, NO_NET, true, false, false, now + FRAG_STATE_MS};
         if (FragEntry* s = same(&seen_[b], k)) {
             if (now < s->until) made = *s;
             s->used = false;

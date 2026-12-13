@@ -67,6 +67,7 @@ sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sh
 sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation, against a made-up provider (3 minutes)
 sudo tests/e2e-lan.sh           # three LAN networks routed to each other, and rules, forwards and the DMZ host
                                 # changed through the control socket (2 minutes)
+sudo tests/e2e-twin-lan.sh      # one LAN subnet on two ports behind a bridge: answers by the port they were asked on
 
 # the same end-to-end test without root, inside a user namespace
 unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
@@ -462,6 +463,45 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   - The statistics get an `uplinks:` line: each uplink `up` or `DOWN` with
     its mappings, then `failover` (mappings moved), `no_uplink` and
     `probe_tx`. `rss_mismatch` stays 0 with any number of ports.
+- One LAN subnet on two ports (or more), for hosts that should have a
+  gateway on each: a `--lan-net` with the subnet of another LAN network,
+  on another port, with another address of the router.
+
+  ```
+  eal -l 0-5 -a 0000:04:00.0 -a 0000:04:00.1 -a 0000:04:00.2
+
+  lan-port 0
+  lan-ip 192.168.10.1/24
+  lan-net untagged=192.168.10.2/24 port=2      # the same subnet, a second address, another port
+  wan-port 1
+  wan-ip 203.0.113.2/24
+  wan-gw 203.0.113.1
+  ```
+
+  - Plug both ports into the same switch, in the same VLAN. The router
+    does not join them itself: the switch does.
+  - Each port answers for its own address. What a host sends to
+    192.168.10.1 arrives on port 0 and is answered by port 0; what it
+    sends to 192.168.10.2 arrives on port 2 and is answered by port 2,
+    flow by flow. A connection that the host moves to the other gateway
+    is answered there from its next packet.
+  - The router shares nothing between the ports by itself: a host uses
+    the second port only when it is told of the second gateway, and
+    nothing here tells it (there is no DHCP server in the router). On
+    Linux, `ip route add default nexthop via 192.168.10.1 nexthop via
+    192.168.10.2` shares the destinations between the two. A host with
+    one default gateway uses one port, as before. It is not link
+    aggregation (LACP), which is not built.
+  - To the Internet the host is one host either way: one mapping, one
+    public port, one uplink.
+  - What comes in without the host having sent anything on that flow (a
+    forward, the DMZ host) goes by the port on which the host last asked
+    for the router (ARP), and by the first one before it ever did.
+  - The second network takes no IPv6 prefix: IPv6 stays on the first one.
+    In the rules, `net lan` and `net lan2` mean the same hosts. With
+    `--lan-routing on`, the two ports are one network.
+  - Refused: the same address on both ports, another prefix length, both
+    on one port. SPEC, section 3, "One subnet on several ports".
 - Addresses from the provider, in place of `--wan-ip ADDR` and `--wan-gw`:
   the router has its own DHCP client, DHCPv6 client (prefix delegation)
   and reads the provider's router advertisement. A port taken by DPDK has

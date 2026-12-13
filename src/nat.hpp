@@ -138,7 +138,14 @@ struct alignas(32) Session {
     rte_be16_t remote_port;
     uint16_t public_port;  // host order
     uint8_t proto, flags, used, up;
-    uint32_t next_free;
+    // A free session: the next free one. A session in use: the LAN network
+    // the last packet of its inside host came in on, NO_NET when that host
+    // has sent none yet. When the subnet of the host is on several ports,
+    // the answers leave by that one (Worker::lan_via).
+    union {
+        uint32_t next_free;
+        uint8_t lan_net;
+    };
     uint64_t last_ms;
     TcpSeen seen;  // see track
 };

@@ -17,6 +17,8 @@ enum Proto : uint8_t { P_TCP = 0, P_UDP = 1, P_ICMP = 2, P_COUNT = 3 };
 constexpr unsigned MAX_WAN = 4;
 // How many ports it can use, LAN and WAN together.
 constexpr unsigned MAX_PORTS = 8;
+// In the place of the index of a LAN network: none, or not known.
+constexpr uint8_t NO_NET = 0xff;
 
 // Offsets inside the headers we touch (all headers are read through memcpy,
 // so alignment and packed-struct rules never matter).

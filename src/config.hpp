@@ -134,6 +134,11 @@ struct Config {
     unsigned nwan = 1;
     Net lan[MAX_LAN];                   // lan[0]: --lan-ip, --lan-ip6, --lan-vlan; the others: --lan-net
     unsigned nlan = 1;
+    // Some LAN subnet is on several ports: LAN networks with the same subnet,
+    // each on a port of its own with an address of its own (parse_args).
+    // The first of them stands for the subnet (lan_of, lan_seg); a host of
+    // it is reached by the port it sends by (Worker::lan_via).
+    bool twins = false;
     std::vector<UplinkRule> up_rules;   // --uplink-rule, first match decides
     bool failback_move = false;         // --failback move: a mapping follows its host back to the preferred uplink
     uint16_t outer_tpid = 0x88a8;       // EtherType of the outer tag of a stacked pair (the inner one is 0x8100)
@@ -202,10 +207,27 @@ struct Config {
     const Net& net(Side s, unsigned i) const { return s == WAN ? static_cast<const Net&>(wan[i]) : lan[i]; }
     unsigned nets(Side s) const { return s == WAN ? nwan : nlan; }
     Side side_of(uint16_t dev) const { return static_cast<Side>(dev_side[dev]); }
-    // Index of the LAN network an address belongs to, or -1.
+    // Index of the LAN network an address belongs to, or -1. When its subnet
+    // is on several ports (twins), the first network that has it.
     int lan_of(rte_be32_t a) const {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].has(a)) return static_cast<int>(i);
         return -1;
+    }
+    // The network that stands for the subnet of LAN network i: i itself,
+    // unless an earlier network has the same subnet on another port.
+    unsigned lan_seg(unsigned i) const { return static_cast<unsigned>(lan_of(lan[i].ip)); }
+    // The rules name a subnet that is on several ports by any of its networks (Firewall::fold_nets).
+    void fold_rule_nets(Firewall& f) const {
+        if (!twins) return;
+        uint8_t seg[MAX_LAN];
+        for (unsigned i = 0; i < nlan; i++) seg[i] = static_cast<uint8_t>(lan_seg(i));
+        f.fold_nets(seg, nlan);
+    }
+    // How many different subnets the LAN networks have.
+    unsigned lan_segs() const {
+        unsigned n = 0;
+        for (unsigned i = 0; i < nlan; i++) n += lan_seg(i) == i;
+        return n;
     }
     int lan_of6(const In6& a) const {
         for (unsigned i = 0; i < nlan; i++) if (lan[i].has6(a)) return static_cast<int>(i);
