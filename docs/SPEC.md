@@ -861,8 +861,19 @@ nothing else. Also tried, and not kept:
   machine runs AVX-512 at does not come into it. The 512-bit code in the
   binary is all in the libraries linked in; of those the router runs,
   the i40e driver has AVX-512 receive and transmit functions, which it
-  chooses or not when the port starts. Which ones it chooses on the X710
-  was not looked at.
+  chooses or not when the port starts. Read in its source, not seen on
+  the card: it takes the widest functions the EAL allows, and the EAL
+  allows 256 bits unless started with `--force-max-simd-bitwidth=512`,
+  which the router never gives. So the AVX2 functions, as wanted here.
+- The DPDK installed on this machine (sources and build directory in
+  `~/Téléchargements/dpdk-26.07`, the same files as in `/usr/local`) was
+  built `release`, `-O3 -march=native`, static, with no debug switch on
+  (no `RTE_ENABLE_ASSERT`, no mbuf or mempool debug, no fast-path trace
+  points). Left as it is: no link-time optimisation, which would tie its
+  libraries to the exact compiler that made them, and 32-byte receive
+  descriptors (`RTE_NET_INTEL_USE_16BYTE_DESC` not set). Neither can be
+  measured here: `bench` has no driver in it, and the switch stops at
+  1 Gbit/s.
 
 Checked with the new defaults: the unit tests, the three end-to-end tests
 on TAP devices and the package build (section 9). Not run again: anything
