@@ -1115,9 +1115,14 @@ Considered and not taken:
   that is not shorter (290 us from the deepest sleep state of this
   processor). The reason against is in amendment 18.
 
-Not verified: the X710 with the sleep on. No hardware test has run since
-it was added; the two-port live test (TCP at the speed of the link,
-`rx missed` 0) is the one to repeat first (section 8).
+On the X710 with the sleep on (the default, 100 us): one run of the
+two-port live test on 2026-12-13, every check passed, with TCP at the
+speed of the link as before the sleep (16 streams, 928 Mbit/s up and
+925 Mbit/s down in IPv4, 913 and 912 in IPv6), `rx missed`, `rx
+no-buffer` and `tx_drop` 0 on both ports, `rss_mismatch` 0; and one run of
+the one-cable live test, the same. Not looked at on the card: the share
+of time the lcores sleep when it is idle, the latency of the first packet
+after a quiet moment, and anything above 1 Gbit/s.
 
 ### Jumbo frames on the LAN
 
@@ -2050,8 +2055,9 @@ end-to-end test through kernel network namespaces and TAP devices):
   test failed this way before the change was not checked (no run of the
   test with `idle-sleep 0` or with the build before it). To do: that
   comparison, and make `start_router` wait for the router's line
-  `dpdk-nat-router: ...` before it moves the devices. Not done either:
-  anything on the X710, `tests/systemd-test.sh`, and a measurement of
+  `dpdk-nat-router: ...` before it moves the devices. On the X710: the
+  two live tests passed with the sleep on (2026-12-13, section 3, "Idle
+  sleep"). Not done: `tests/systemd-test.sh`, and a measurement of
   power.
 
 - what the outside may not do (section 4, 2026-12-13): the source
