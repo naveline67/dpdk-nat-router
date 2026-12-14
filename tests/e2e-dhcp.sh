@@ -224,7 +224,7 @@ check "ping the internet host" ip netns exec nd-lan ping -c 3 -i 0.2 -W 2 100.99
 check "TCP download 5 MB" ip netns exec nd-lan curl -sS --max-time 30 -o "$TMP/got" http://100.99.9.9:8080/blob
 check "download is intact" cmp "$TMP/blob" "$TMP/got"
 check "the router answers a ping to its address" ip netns exec nd-wan ping -c 2 -i 0.2 -W 2 100.64.3.7
-check "the lease is in the lease file" grep -qE "^dhcp wan mac $BOX address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 lease 20 until [0-9]+$" "$TMP/leases"
+check "the lease is in the lease file, with the DNS server it named" grep -qE "^dhcp wan mac $BOX address 100.64.3.7/22 gateway 100.64.0.1 server 100.64.0.1 dns 100.64.0.1 lease 20 until [0-9]+$" "$TMP/leases"
 
 if wait_log 20 "^uplink wan: IPv6 prefix 2001:db8:aa00::/56 delegated by DHCPv6, valid 40 s, preferred 20 s"; then ok "prefix by DHCPv6"
 else fail "prefix by DHCPv6"; sed 's/^/        /' "$TMP/router.log" | tail -8; fi
@@ -334,7 +334,7 @@ ends() {  # dhcp | dhcp6
 }
 
 echo "== started again: the leases of the last run, which the provider still has =="
-check "the lease file has the address" grep -qE "^dhcp wan mac $BOX address 100.64.3.99/22 gateway 100.64.0.1 server 100.64.0.1 lease 20 until [0-9]+$" "$TMP/leases"
+check "the lease file has the address" grep -qE "^dhcp wan mac $BOX address 100.64.3.99/22 gateway 100.64.0.1 server 100.64.0.1 dns 100.64.0.1 lease 20 until [0-9]+$" "$TMP/leases"
 check "and the prefix" grep -qE "^dhcp6 wan duid 00030001021122334455 prefix 2001:db8:bb00::/56 server 000300010200005100ff preferred-until [0-9]+ valid-until [0-9]+$" "$TMP/leases"
 : >"$TMP/state/log"
 restart

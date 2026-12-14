@@ -68,6 +68,8 @@ sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation
 sudo tests/e2e-lan.sh           # three LAN networks routed to each other, and rules, forwards and the DMZ host
                                 # changed through the control socket (2 minutes)
 sudo tests/e2e-twin-lan.sh      # one LAN subnet on two ports behind a bridge: answers by the port they were asked on
+sudo tests/e2e-lan-dhcp.sh      # the DHCP server of the LAN with real clients (busybox udhcpc): leases, renewals,
+                                # a restart on the file of leases, an address someone set by hand, a network on a VLAN (25 seconds)
 
 # the same end-to-end test without root, inside a user namespace
 unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
@@ -486,9 +488,11 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
     flow by flow. A connection that the host moves to the other gateway
     is answered there from its next packet.
   - The router shares nothing between the ports by itself: a host uses
-    the second port only when it is told of the second gateway, and
-    nothing here tells it (there is no DHCP server in the router). On
-    Linux, `ip route add default nexthop via 192.168.10.1 nexthop via
+    the second port only when it is told of the second gateway. The
+    router's DHCP server tells every host of both, half of the hosts
+    with one first and half with the other (`--lan-dhcp`, below); most
+    hosts then use the first of the two and keep the second as a spare.
+    A host with a fixed address is told by hand. On Linux, `ip route add default nexthop via 192.168.10.1 nexthop via
     192.168.10.2` shares the destinations between the two. A host with
     one default gateway uses one port, as before. It is not link
     aggregation (LACP), which is not built.
@@ -502,6 +506,101 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
     `--lan-routing on`, the two ports are one network.
   - Refused: the same address on both ports, another prefix length, both
     on one port. SPEC, section 3, "One subnet on several ports".
+- A DHCP server for the LAN hosts, off unless asked for: `--lan-dhcp "NET
+  [KEY=VALUE ...]"` turns it on for the LAN network of that name (`lan`
+  for the one of `--lan-ip`). Its hosts then get their address, the
+  subnet, the gateway and the DNS servers from the router. IPv4 only.
+
+  ```
+  lan-dhcp lan range=192.168.10.100-192.168.10.199 lease=12h dns=uplink domain=home.example
+  lan-dhcp guests lease=1h dns=9.9.9.9,149.112.112.112
+  lan-dhcp-host aa:bb:cc:dd:ee:ff 192.168.10.5 printer
+  lan-dhcp-leases /var/lib/natrouter/dhcp-leases
+  ```
+
+  | Key of `lan-dhcp` | |
+  |---|---|
+  | `range=FIRST-LAST` | the addresses it gives. Default: the upper half of the subnet (192.168.10.128 to .254 for a /24). 65536 addresses at most. The router's own addresses are never given |
+  | `lease=TIME` | how long a lease lasts: seconds, or `90m`, `12h`, `7d`; 60 s to 365 days, default `12h`. A host that asks for less gets less |
+  | `dns=A[,B...]` | the DNS servers the hosts are told, four at most. `dns=uplink`: those the router's own DHCP client was given by the provider (`--wan-ip dhcp`). `dns=none`: none. Default: `uplink` when an uplink takes its address by DHCP, else `none`, with a warning at start |
+  | `router=A[,B]` | the gateway the hosts are told, when it is not the router's address on the network. `router=none`: none |
+  | `domain=NAME` | the domain name of the network (option 15) |
+  | `opt=CODE=VALUE` | any other option, as often as wanted: `opt=42=ip:192.168.10.1` (NTP server), `opt=26=hex:05dc`, `opt=66=str:boot.example`; pieces joined by commas. The options the server fills in itself (1, 3, 6, 15, 28, 50 to 59, 61, 82) are refused |
+  | `probe=MS` | before an address is offered to a host that never had it, the router asks by ARP whether someone uses it, and waits this long for an answer: 0 to 3000, default 500, 0 = no question |
+  | `authoritative=off` | for a network that has another DHCP server too: the router then says nothing about a host or an address it does not know. Default `on`: it is the only one, and refuses what it cannot confirm so that the host starts over at once |
+  | `off` | no server on that network (for an option after a file that has one) |
+
+  - A second `lan-dhcp` line for the same network changes it key by key
+    (`opt=` adds to the options).
+  - VLANs: each LAN network has its own server, or none. NET is the name
+    the rules use: `lan` (also when `--lan-vlan` puts it on a VLAN), the
+    `name=` of its `--lan-net` line, or `vlan20` for VLAN 20 without a
+    name. The answers carry the tag and the priority of the network,
+    both tags of a stacked pair. A network without a `lan-dhcp` line is
+    not served, and the hosts of one network never get an address of
+    another.
+  - `--lan-dhcp-host "MAC ADDR [NAME]"`: this host always gets this
+    address, and nobody else does. The address may be inside the range
+    or outside it, on a network that has a server. The name is for the
+    list and the log.
+  - `--lan-dhcp-leases PATH`: the leases are kept in this file, written
+    when one changes and when the router stops, and read at start
+    (`DHCP server: leases kept in ...: 14 of the last run`). Without it
+    a router that starts again has forgotten who has which address; the
+    hosts mostly get theirs again all the same (a host that names its
+    address gets it when it is free), but an address given during the
+    first minutes may be one a silent host still uses. The service has
+    `/var/lib/natrouter` for it. It is another file than `--lease-file`,
+    which holds what the provider gave the router. It may be deleted
+    while the router is stopped.
+  - **Turn off the DHCP server the network had before** (the provider's
+    box, when it stays in the house as a modem): two servers that both
+    think they are the only one give the hosts two sets of answers.
+  - Which address a host gets: its own from `lan-dhcp-host`; else the
+    one it has or had, as long as nobody else needed it; else the one it
+    asks for, when free; else a free one of the range; else the one
+    whose lease ran out longest ago. A lease that has run out is
+    remembered, so a host that was away for a week usually finds its
+    address again.
+  - An address someone set by hand inside the range is found by the
+    question before the offer, left alone for ten minutes at a time,
+    and said (`DHCP server, lan: 192.168.10.137 is used by
+    aa:bb:cc:dd:ee:01, which has no lease for it: not given for 600
+    s`). Better: keep fixed addresses outside the range.
+  - With `dns=uplink`, a host that asks before the provider has answered
+    the router (the first seconds after a start) gets a lease of one
+    minute without DNS servers, and the whole of it at its next
+    request, half a minute later.
+  - On a subnet that is on two ports, the server is the first network's
+    (`lan-dhcp lan`, not `lan2`), and it tells every host both gateways:
+    a host with an even address gets 192.168.10.1 first, one with an odd
+    address 192.168.10.2.
+  - At start: `DHCP server on LAN network lan: addresses 192.168.10.100
+    to 192.168.10.199, lease 43200 s; gateway 192.168.10.1; DNS: the
+    servers the provider names in the lease of the uplink`. While it runs, one line when a host gets an address
+    (`DHCP server, lan: 192.168.10.137 to aa:bb:cc:dd:ee:ff (laptop),
+    lease 43200 s`), gives it back, or declines it; a renewal is not
+    said. `natrouter ctl leases` (with `--control-socket`) lists them:
+
+    ```
+    lan  192.168.10.5    aa:bb:cc:dd:ee:ff  printer  41873 s left  (lan-dhcp-host)
+    lan  192.168.10.137  aa:bb:cc:dd:ee:01  laptop   43102 s left
+    lan  192.168.10.141  aa:bb:cc:dd:ee:02  -        ran out 5210 s ago
+    ```
+
+  - In the statistics: `dhcp server: lan 14 lease(s) of 100 | rx 250 tx
+    249 (refusals 1), dhcpd_drop 0 dhcpd_full 0, conflicts 0`. Leases
+    that run now, of the addresses it has to give; requests and answers;
+    `refusals` are NAKs (a host that came back with an address that is
+    not its own any more); `dhcpd_drop` counts requests that were
+    malformed, came through a relay, or were more than 200 a second on
+    one worker; `dhcpd_full` requests that found no address left (the
+    range is too small, or someone is taking it all); `conflicts`
+    addresses found in use by someone without a lease.
+  - Not built: a relay, BOOTP, DHCPv6 for the hosts, a DNS resolver in
+    the router, names for the hosts. The LAN is trusted: any of its
+    hosts can take the whole range under made-up names, as with every
+    DHCP server. SPEC, section 3, "A DHCP server for the LAN networks".
 - Addresses from the provider, in place of `--wan-ip ADDR` and `--wan-gw`:
   the router has its own DHCP client, DHCPv6 client (prefix delegation)
   and reads the provider's router advertisement. A port taken by DPDK has
@@ -860,6 +959,7 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   natrouter ctl forward del tcp:8080             # by protocol and public ports
   natrouter ctl dmz 192.168.10.9                 # or: dmz off, dmz show
   natrouter ctl stats                            # the statistics, here instead of in the router's output
+  natrouter ctl leases                           # the leases of the DHCP server of the LAN (lan-dhcp)
   natrouter ctl help
   ```
 
@@ -918,8 +1018,8 @@ above).
 | Metric (OpenTelemetry name) | In Prometheus | Attributes |
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
-| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `host_limit`, `tx_drop`, `fw_in`, `fw_lan`, `no_uplink`, `no_addr`, `dhcp_stray`, ...) |
-| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `frag_note`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, ...) |
+| `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `host_limit`, `tx_drop`, `fw_in`, `fw_lan`, `no_uplink`, `no_addr`, `dhcp_stray`, `dhcpd_drop`, `dhcpd_full`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `frag_note`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, `dhcpd_rx`, `dhcpd_tx`, `dhcpd_nak`, `dhcpd_conflict`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
 | `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
@@ -928,6 +1028,7 @@ above).
 | `natrouter.lan.sessions` | `natrouter_lan_sessions` | `worker`; with `lan-routing on`. Flows between LAN networks, the direction of each that the worker receives: a flow counts on two workers |
 | `natrouter.sessions.cut` | `natrouter_sessions_cut_total` | `worker`. Sessions ended because the rules changed or a rule with hours began |
 | `natrouter.tcp.ends.doubted` | `natrouter_tcp_ends_doubted_total` | `worker`. TCP resets and FINs from outside that were forwarded but not believed: their sequence number was not one the LAN host waits for |
+| `natrouter.dhcp.leases`, `.limit` | `natrouter_dhcp_leases`, `..._limit` | `network` (its name). Leases of the router's DHCP server that run now, and the addresses it has to give; with `lan-dhcp` |
 | `natrouter.uplink.up` | `natrouter_uplink_up` | `uplink` (its name). 1 while it is found alive; with several uplinks |
 | `natrouter.uplink.mappings` | `natrouter_uplink_mappings` | `worker`, `uplink`; with several uplinks |
 | `natrouter.port.packets`, `natrouter.port.io` | `natrouter_port_packets_total`, `natrouter_port_io_bytes_total` | `port` (`lan`, `wan`; with more ports `lan2`, ... and the name of the uplink), `direction` |
@@ -1094,7 +1195,8 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/uplink.cpp` | several uplinks: which one a LAN host uses, and the watch that tells the alive ones from the dead |
 | `src/portmap.cpp` | port mappings a LAN host asks for: NAT-PMP and PCP requests, answers, announcements |
 | `src/dhcp.cpp` | addresses from the provider: the DHCP client, the DHCPv6 prefix delegation client, the IPv6 gateway learnt from its advertisement |
-| `src/lease.cpp` | the lease file: what the provider gave, kept from one run to the next |
+| `src/dhcpd.cpp` | the DHCP server of the LAN networks: requests, leases, the question by ARP before an offer |
+| `src/lease.cpp` | the lease file: what the provider gave, kept from one run to the next; and the file of the leases the router's own DHCP server gave |
 | `src/frag.hpp` | IPv4 fragments: what a worker remembers of the first fragment of a datagram |
 | `src/steer.hpp` | RSS key construction and which worker owns a packet or an IPv6 flow |
 | `src/neigh.hpp` | shared neighbour caches (ARP and IPv6) |

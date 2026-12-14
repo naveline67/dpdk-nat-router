@@ -40,7 +40,7 @@ constexpr uint8_t TOS_CONTROL = 0xc0;  // DSCP CS6, network control: what a rout
 constexpr unsigned BOOTP = 236, BOOTP_MIN = 300;
 constexpr uint32_t COOKIE = 0x63825363;
 enum : uint8_t { DISCOVER = 1, OFFER = 2, REQUEST = 3, ACK = 5, NAK = 6, RELEASE = 7 };
-enum : uint8_t { O_MASK = 1, O_ROUTER = 3, O_REQUESTED = 50, O_LEASE = 51, O_TYPE = 53, O_SERVER = 54, O_PARAMS = 55,
+enum : uint8_t { O_MASK = 1, O_ROUTER = 3, O_DNS = 6, O_REQUESTED = 50, O_LEASE = 51, O_TYPE = 53, O_SERVER = 54, O_PARAMS = 55,
                  O_T1 = 58, O_T2 = 59, O_CLIENT_ID = 61, O_AUTH = 90 };
 constexpr uint64_t FOREVER = UINT64_MAX;
 
@@ -175,7 +175,9 @@ void Worker::ctl_pass(rte_mbuf* m) {
 // everyone, or to an address the uplink does not have yet. A DHCP server
 // answers in both ways. True when the frame was taken.
 bool Worker::dhcp4_for_us(rte_mbuf* m, Side side) {
-    if (side != WAN || !sh_.cfg.wan[m->vlan_tci].dhcp) return false;
+    // On a LAN network that has a DHCP server: a host that asks for an address (dhcpd.cpp).
+    if (side == LAN) return sh_.cfg.dhcp_srv[m->vlan_tci].on && dhcpd_wants(m);
+    if (!sh_.cfg.wan[m->vlan_tci].dhcp) return false;
     Pkt p;
     if (!parse(m, p) || p.ip[IPH_PROTO] != IPPROTO_UDP || (ld16(p.ip + IPH_FRAG) & RTE_BE16(0x3fff)) || p.l4_len < 8 ||
         ld16(p.l4 + 2) != RTE_BE16(DHCP_CLIENT_PORT))
@@ -186,13 +188,15 @@ bool Worker::dhcp4_for_us(rte_mbuf* m, Side side) {
 
 void Worker::dyn_tick(uint64_t now) {
     const Config& c = sh_.cfg;
-    Dyn& d = *dyn_;
     now_ = now;
     if (sh_.ctl && !rte_ring_empty(sh_.ctl)) {
         rte_mbuf* pk[BURST];
         while (unsigned n = rte_ring_sc_dequeue_burst(sh_.ctl, reinterpret_cast<void**>(pk), BURST, nullptr))
             for (unsigned i = 0; i < n; i++) ctl_in(pk[i]);
     }
+    if (dhcpd_) dhcpd_tick(now);
+    if (!dyn_) return;
+    Dyn& d = *dyn_;
     if (now < d.next) return;
     d.next = now + 100;
     for (unsigned u = 0; u < c.nwan; u++)
@@ -215,6 +219,9 @@ void Worker::dyn_tick(uint64_t now) {
 
 void Worker::ctl_in(rte_mbuf* m) {
     const rte_be16_t type = rte_pktmbuf_mtod(m, rte_ether_hdr*)->ether_type;
+    // From a LAN port: a host asks the router's DHCP server (dhcpd.cpp).
+    if (sh_.cfg.side_of(m->port) == LAN) return type == BE_IPV4 ? dhcpd_in(m) : rte_pktmbuf_free(m);
+    if (!dyn_) return rte_pktmbuf_free(m);
     if (type == BE_IPV4) return dhcp4_in(m);
     if (type == BE_IPV6 && rte_pktmbuf_data_len(m) >= ETH + V6_HDR) {
         if (rte_pktmbuf_mtod_offset(m, const uint8_t*, ETH)[V6_NH] == IPPROTO_UDP) return dhcp6_in(m);
@@ -231,7 +238,7 @@ Leases Worker::leases_now() const {
     for (unsigned i = 0; i < c.nwan; i++) {
         const Dhcp4& d = dyn_->v4[i];
         if (!c.wan[i].dhcp) continue;
-        if (d.addr) l.v4[i] = Lease4{d.addr, d.mask, d.gw, d.server, d.lease_s, d.end};
+        if (d.addr) l.v4[i] = Lease4{d.addr, d.mask, d.gw, d.server, d.lease_s, d.end, {d.dns[0], d.dns[1], d.dns[2]}};
         else l.v4[i] = d.saved;
     }
     const Dhcp6& d = dyn_->v6;
@@ -443,6 +450,7 @@ void Worker::dhcp4_saved(unsigned up) {
         d.server = s.server;
         d.lease_s = s.lease_s;
         d.end = s.end;
+        std::memcpy(d.dns, s.dns, sizeof d.dns);
         sh_.events.say("uplink %s: no DHCP server answers for %s/%d, gateway %s, the lease of the last run: used for what is "
                        "left of it, %s", c.wan[up].name.c_str(), Ip4Text(s.addr).s, __builtin_popcount(s.mask),
                        Ip4Text(s.gw).s, LifeText(left_s(now_, s.end)).s);
@@ -494,7 +502,7 @@ bool Worker::dhcp4_send(unsigned up, uint8_t type) {
     if (type == REQUEST && (d.state == Dhcp4::REQUESTING || d.state == Dhcp4::REBOOT)) add(O_REQUESTED, &d.offer, 4);
     if (release || (type == REQUEST && d.state == Dhcp4::REQUESTING)) add(O_SERVER, &d.server, 4);
     if (!release && !given(u.dhcp_opts, O_PARAMS)) {
-        static const uint8_t want[] = {O_MASK, O_ROUTER, 6, 15, 28, O_LEASE, O_T1, O_T2};
+        static const uint8_t want[] = {O_MASK, O_ROUTER, O_DNS, 15, 28, O_LEASE, O_T1, O_T2};
         add(O_PARAMS, want, sizeof want);
     }
     // A RELEASE carries nothing but who gives the address back, to whom
@@ -567,7 +575,7 @@ void Worker::dhcp4_in(rte_mbuf* m) {
         std::memcmp(b + 28, sh_.mac[u.port].addr_bytes, RTE_ETHER_ADDR_LEN) != 0 || be32(b + BOOTP) != COOKIE)
         return;
     uint8_t type = 0;
-    rte_be32_t server = 0, mask = 0xffffffff, gw = 0;
+    rte_be32_t server = 0, mask = 0xffffffff, gw = 0, dns[3] = {};
     uint32_t lease = 0, t1 = 0, t2 = 0;
     for (unsigned o = BOOTP + 4; o < blen;) {
         const uint8_t code = b[o];
@@ -583,6 +591,8 @@ void Worker::dhcp4_in(rte_mbuf* m) {
         else if (code == O_LEASE && len >= 4) lease = be32(v);
         else if (code == O_T1 && len >= 4) t1 = be32(v);
         else if (code == O_T2 && len >= 4) t2 = be32(v);
+        else if (code == O_DNS)
+            for (unsigned i = 0; i < RTE_DIM(dns) && 4 * i + 4 <= len; i++) dns[i] = ld32(v + 4 * i);
         o += 2 + len;
     }
     st.dhcp_rx++;
@@ -654,6 +664,7 @@ void Worker::dhcp4_in(rte_mbuf* m) {
     d.mask = mask;
     d.gw = gw;
     d.lease_s = lease;
+    std::memcpy(d.dns, dns, sizeof d.dns);
     if (server) d.server = server;
     d.t1 = after(now_, lease == UINT32_MAX ? lease : t1);
     d.t2 = after(now_, lease == UINT32_MAX ? lease : t2);

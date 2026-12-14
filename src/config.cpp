@@ -2,6 +2,7 @@
 #include "idle.hpp"
 #include "telemetry.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <getopt.h>
 #include <cctype>
@@ -91,6 +92,39 @@ static void usage(const char* prog) {
         "  --lease-file PATH       keep the leases of the uplinks in this file from one run to the next: the\n"
         "                          router then asks for the same address and prefix again when it starts, and\n"
         "                          uses them for what is left of them when the provider does not answer\n"
+        "The DHCP server for the hosts of a LAN network (off unless asked for):\n"
+        "  --lan-dhcp \"NET [KEY=VALUE ...]\"\n"
+        "                          give the hosts of LAN network NET their addresses by DHCP. NET is the name\n"
+        "                          of the network: \"lan\" for the one of --lan-ip, else as --lan-net says. May\n"
+        "                          be repeated; a second line for one network changes its keys, and\n"
+        "                          \"NET off\" turns its server off again. Keys:\n"
+        "                            range=FIRST-LAST  the addresses given out (default: the upper half of\n"
+        "                                         the subnet, 192.168.10.128-192.168.10.254 for a /24)\n"
+        "                            lease=TIME   how long a lease lasts: seconds, or with m, h or d, 60 s to\n"
+        "                                         365 d (default 12h)\n"
+        "                            dns=A[,B...] the DNS servers the hosts are told (four at most); dns=uplink:\n"
+        "                                         those the provider named in the DHCP lease of the uplink (the\n"
+        "                                         default when an uplink takes its address by DHCP); dns=none\n"
+        "                            router=A[,B] the gateways the hosts are told (default: the router's own\n"
+        "                                         address on the network, or its addresses when the subnet\n"
+        "                                         is on several ports); router=none\n"
+        "                            domain=NAME  the domain name of the network (option 15)\n"
+        "                            opt=CODE=VALUE  one more option, sent as given (may be repeated). VALUE as\n"
+        "                                         in --wan-dhcp-option, and ip:A.B.C.D for an address, e.g.\n"
+        "                                         opt=42=ip:192.168.10.5 (NTP) or opt=26=hex:05dc (MTU 1500)\n"
+        "                            probe=MS     before an address is offered to a host that never had it,\n"
+        "                                         ask by ARP whether someone uses it and wait that long,\n"
+        "                                         0 to 3000 ms (default 500; 0 = do not ask)\n"
+        "                            authoritative=on|off  on (default): a host that asks for an address\n"
+        "                                         this server cannot confirm is refused at once and asks\n"
+        "                                         anew; off: it gets no answer, for a network that has\n"
+        "                                         another DHCP server too\n"
+        "                          e.g. \"lan range=192.168.10.100-192.168.10.199 lease=24h dns=9.9.9.9,1.1.1.1\"\n"
+        "  --lan-dhcp-host \"MAC ADDR [NAME]\"\n"
+        "                          the host with this MAC address always gets this address, inside or outside\n"
+        "                          the range (may be repeated), e.g. \"aa:bb:cc:dd:ee:ff 192.168.10.5 printer\"\n"
+        "  --lan-dhcp-leases PATH  keep the leases given to the hosts in this file from one run to the next,\n"
+        "                          so that a router that starts again knows which address is whose\n"
         "  --lan-vlan VLAN         802.1Q VLAN of the LAN network of --lan-ip (default: untagged frames)\n"
         "  --wan-vlan VLAN         802.1Q VLAN of the WAN side (default: untagged frames)\n"
         "                          VLAN is [OUTER.]ID[:PRIO]: ID 1-4094; PRIO 0-7 is the priority written\n"
@@ -284,6 +318,11 @@ static bool opt_pieces(const std::string& rest, bool in_file, std::vector<uint8_
         const std::string piece = rest.substr(a, e - a);
         if (piece.compare(0, 4, "str:") == 0) {
             data.insert(data.end(), piece.begin() + 4, piece.end());
+        } else if (piece.compare(0, 3, "ip:") == 0) {
+            in_addr a;
+            if (inet_pton(AF_INET, piece.c_str() + 3, &a) != 1) { err = "bad IPv4 address"; return false; }
+            const auto* b = reinterpret_cast<const uint8_t*>(&a);
+            data.insert(data.end(), b, b + 4);
         } else if (piece.compare(0, 5, "file:") == 0 && !in_file) {
             // Nothing of what the file holds is ever printed, not even when it is wrong.
             const std::string path = piece.substr(5);
@@ -293,7 +332,7 @@ static bool opt_pieces(const std::string& rest, bool in_file, std::vector<uint8_
             while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
             std::string why;
             if (line.empty() || !opt_pieces(line, true, data, why)) {
-                err = path + ": its first line is not str:TEXT or hex:BYTES, or several joined by commas";
+                err = path + ": its first line is not str:TEXT, hex:BYTES or ip:A.B.C.D, or several joined by commas";
                 return false;
             }
             struct stat st;
@@ -311,7 +350,7 @@ static bool opt_pieces(const std::string& rest, bool in_file, std::vector<uint8_
             }
             if (hi >= 0) { err = "an odd number of hexadecimal digits"; return false; }
         } else {
-            err = "a value is str:TEXT, hex:BYTES or file:PATH, or several joined by commas";
+            err = "a value is str:TEXT, hex:BYTES, ip:A.B.C.D or file:PATH, or several joined by commas";
             return false;
         }
         a = e + 1;
@@ -505,11 +544,134 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
     return true;
 }
 
+// A time: seconds, or a number followed by s, m, h or d.
+static bool parse_time(const std::string& s, uint32_t& out) {
+    if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+    char* end;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    unsigned long long unit = 1;
+    if (*end == 's' || *end == 'm' || *end == 'h' || *end == 'd') unit = *end == 's' ? 1 : *end == 'm' ? 60 : *end == 'h' ? 3600 : 86400, end++;
+    if (*end || errno || v > UINT32_MAX || v * unit > UINT32_MAX) return false;
+    out = static_cast<uint32_t>(v * unit);
+    return true;
+}
+
+// Addresses joined by commas, `most` at most, none of them 0.
+static bool parse_ip_list(const std::string& s, std::vector<rte_be32_t>& out, size_t most) {
+    out.clear();
+    for (size_t a = 0; a <= s.size();) {
+        const size_t e = RTE_MIN(s.find(',', a), s.size());
+        rte_be32_t ip;
+        if (!parse_ip(s.substr(a, e - a).c_str(), ip) || !ip || out.size() == most) return false;
+        out.push_back(ip);
+        a = e + 1;
+    }
+    return true;
+}
+
+// The name of a host or of a domain, as it may be written in a file of
+// leases and sent in an option: letters, digits, '-', '.' and '_'.
+static bool good_host_name(const std::string& s, size_t most) {
+    if (s.empty() || s.size() > most) return false;
+    for (char ch : s) if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-' && ch != '.' && ch != '_') return false;
+    return true;
+}
+
+// --lan-dhcp "NET [off] [KEY=VALUE ...]": the DHCP server of a LAN network.
+static bool parse_lan_dhcp(const char* v, Config& c, std::string& err) {
+    const std::vector<std::string> t = words(v);
+    if (t.empty()) { err = "expected NET [KEY=VALUE ...]"; return false; }
+    int net = -1;
+    for (unsigned i = 0; i < c.nlan; i++) if (c.lan[i].name == t[0]) net = static_cast<int>(i);
+    if (net < 0) {
+        err = "unknown LAN network " + t[0] + " (a network is defined above the settings that name it; the one of --lan-ip is \"lan\")";
+        return false;
+    }
+    DhcpServer& d = c.dhcp_srv[net];
+    d.on = true;
+    for (size_t i = 1; i < t.size(); i++) {
+        if (t[i] == "off" || t[i] == "on") { d.on = t[i] == "on"; continue; }
+        const auto eq = t[i].find('=');
+        const std::string k = t[i].substr(0, eq), val = eq == std::string::npos ? "" : t[i].substr(eq + 1);
+        bool ok = false;
+        if (k == "range") {
+            const auto dash = val.find('-');
+            ok = dash != std::string::npos && parse_ip(val.substr(0, dash).c_str(), d.first) &&
+                 parse_ip(val.c_str() + dash + 1, d.last) && d.first && d.last;
+        } else if (k == "lease") {
+            ok = parse_time(val, d.lease_s) && d.lease_s >= 60 && d.lease_s <= 365 * 86400u;
+        } else if (k == "dns") {
+            if (val == "uplink" || val == "none") {
+                d.dns.clear();
+                d.dns_from = val == "none" ? DhcpServer::DNS_NONE : DhcpServer::DNS_UPLINK;
+                ok = true;
+            } else if ((ok = parse_ip_list(val, d.dns, 4))) {
+                d.dns_from = DhcpServer::DNS_GIVEN;
+            }
+        } else if (k == "router") {
+            d.no_router = val == "none";
+            if (d.no_router) d.routers.clear();
+            ok = d.no_router || parse_ip_list(val, d.routers, 4);
+        } else if (k == "domain") {
+            ok = good_host_name(val, 63);
+            d.domain = val;
+        } else if (k == "opt") {
+            char* end;
+            const unsigned long code = std::strtoul(val.c_str(), &end, 10);
+            if (end == val.c_str() || *end != '=' || code < 1 || code > 254) { err = "bad value: " + t[i] + ": expected opt=CODE=VALUE"; return false; }
+            // What the server fills in itself, or what a key of its own sets.
+            for (unsigned own : {1u, 3u, 6u, 15u, 28u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u, 58u, 59u, 61u, 82u})
+                if (code == own) {
+                    err = "bad value: " + t[i] + ": the server fills in that option itself" +
+                          (own == 3 ? " (router=)" : own == 6 ? " (dns=)" : own == 15 ? " (domain=)" : own == 51 ? " (lease=)" : "");
+                    return false;
+                }
+            DhcpOpt o;
+            o.code = static_cast<uint16_t>(code);
+            std::string why;
+            if (!opt_pieces(end + 1, false, o.data, why)) { err = "bad value: " + t[i] + ": " + why; return false; }
+            if (o.data.empty() || o.data.size() > 255) { err = "bad value: " + t[i] + ": the value is empty or too long"; return false; }
+            ok = true;
+            bool have = false;
+            for (DhcpOpt& x : d.opts) if (x.code == o.code) { x = o; have = true; }
+            if (!have) d.opts.push_back(o);
+        } else if (k == "probe") {
+            ok = parse_u32(val.c_str(), d.probe_ms) && d.probe_ms <= 3000;
+        } else if (k == "authoritative") {
+            ok = parse_onoff(val.c_str(), d.authoritative);
+        } else {
+            err = "unknown key: " + t[i];
+            return false;
+        }
+        if (!ok) { err = "bad value: " + t[i]; return false; }
+    }
+    return true;
+}
+
+// --lan-dhcp-host "MAC ADDR [NAME]": on the LAN network that has the address.
+static bool parse_dhcp_host(const char* v, Config& c, std::string& err) {
+    const std::vector<std::string> t = words(v);
+    DhcpHost h;
+    if (t.size() < 2 || t.size() > 3 || !parse_mac(t[0].c_str(), h.mac) || !parse_ip(t[1].c_str(), h.ip)) {
+        err = "expected MAC ADDR [NAME], e.g. aa:bb:cc:dd:ee:ff 192.168.10.5 printer";
+        return false;
+    }
+    if (t.size() == 3) {
+        if (!good_host_name(t[2], 31)) { err = "a host name has up to 31 letters, digits, '-', '.' or '_'"; return false; }
+        h.name = t[2];
+    }
+    const int net = c.lan_of(h.ip);
+    if (net < 0) { err = "the address is in no LAN subnet (a network is defined above the settings that name its hosts)"; return false; }
+    c.dhcp_srv[net].hosts.push_back(h);
+    return true;
+}
+
 enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UDPD, TCPE, TCPT, ICMPT,
        MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
        LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
        WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO, DHCPREL, LEASEFILE,
-       LANROUTE, FWLOGRATE, CTLSOCK, HOSTSHARE,
+       LANROUTE, FWLOGRATE, CTLSOCK, HOSTSHARE, LANDHCP, LANDHCPHOST, LANDHCPLEASES,
        CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
@@ -546,6 +708,8 @@ static const option opts[] = {
     {"lease-file", required_argument, nullptr, LEASEFILE},
     {"lan-routing", required_argument, nullptr, LANROUTE}, {"fw-log-rate", required_argument, nullptr, FWLOGRATE},
     {"control-socket", required_argument, nullptr, CTLSOCK},
+    {"lan-dhcp", required_argument, nullptr, LANDHCP}, {"lan-dhcp-host", required_argument, nullptr, LANDHCPHOST},
+    {"lan-dhcp-leases", required_argument, nullptr, LANDHCPLEASES},
     {"config", required_argument, nullptr, CONFIG},
     {"help", no_argument, nullptr, HELP},
     {nullptr, 0, nullptr, 0}};
@@ -713,6 +877,12 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         c.portmap.push_back(r);
         break;
     }
+    case LANDHCP: if (!parse_lan_dhcp(v, c, err)) return bad(err); break;
+    case LANDHCPHOST: if (!parse_dhcp_host(v, c, err)) return bad(err); break;
+    case LANDHCPLEASES:
+        if (!*v) return bad("a path");
+        c.dhcpd_leases = v;
+        break;
     case LANVLAN: if (!parse_tag(v, c.lan[0].tag)) return bad(); break;
     case WANVLAN: if (!parse_tag(v, wan->tag)) return bad(); break;
     case LANNET: {  // VLAN=ADDR/LEN[,ADDR6/LEN] [port=P] [name=NAME]
@@ -890,6 +1060,8 @@ void hide_secret_args() {
     for (auto& [id, v] : g_secret_args) hide_secrets(id, v);
     g_secret_args.clear();
 }
+
+bool check_dhcp_servers(Config& c, std::string& err);
 
 bool parse_args(int argc, char** argv, Config& c) {
     optind = 1;
@@ -1112,6 +1284,10 @@ bool parse_args(int argc, char** argv, Config& c) {
         }
     }
     c.fold_rule_nets(c.fw);
+    if (!check_dhcp_servers(c, perr)) {
+        std::fprintf(stderr, "%s\n", perr.c_str());
+        return false;
+    }
     // An uplink rule names LAN hosts.
     for (const UplinkRule& r : c.up_rules) {
         bool lan = false;
@@ -1151,6 +1327,79 @@ bool parse_args(int argc, char** argv, Config& c) {
     return true;
 }
 
+// The DHCP servers of the LAN networks: fills in what was left to the
+// defaults and refuses what cannot be served.
+bool check_dhcp_servers(Config& c, std::string& err) {
+    auto text = [](rte_be32_t a) {
+        char b[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &a, b, sizeof b);
+        return std::string(b);
+    };
+    bool uplink_dhcp = false;
+    for (unsigned u = 0; u < c.nwan; u++) uplink_dhcp = uplink_dhcp || c.wan[u].dhcp;
+    c.dhcpd = false;
+    for (unsigned i = 0; i < c.nlan; i++) {
+        DhcpServer& d = c.dhcp_srv[i];
+        const Net& n = c.lan[i];
+        const std::string who = "--lan-dhcp " + n.name;
+        if (!d.on) {
+            if (!d.hosts.empty()) {
+                err = "--lan-dhcp-host " + text(d.hosts[0].ip) + ": LAN network " + n.name + " has no DHCP server (--lan-dhcp " + n.name + ")";
+                return false;
+            }
+            continue;
+        }
+        // A subnet on several ports is one link: its hosts are served once, by the first of its networks.
+        if (c.lan_seg(i) != i) {
+            err = who + ": this network has the subnet of " + c.lan[c.lan_seg(i)].name + ", on another port of the same link: "
+                  "the DHCP server of the subnet is the one of " + c.lan[c.lan_seg(i)].name;
+            return false;
+        }
+        const uint32_t base = rte_be_to_cpu_32(n.ip & n.mask), size = ~rte_be_to_cpu_32(n.mask) + 1;
+        auto host_addr = [&](rte_be32_t a) {
+            const uint32_t x = rte_be_to_cpu_32(a);
+            return n.has(a) && x != base && x != base + size - 1;
+        };
+        if (!d.first) {  // the upper half of the subnet, or its last addresses when that is more than a range may have
+            d.first = rte_cpu_to_be_32(base + size - RTE_MIN(size / 2, 65536u));
+            d.last = rte_cpu_to_be_32(base + size - 2);
+        }
+        const uint32_t first = rte_be_to_cpu_32(d.first), last = rte_be_to_cpu_32(d.last);
+        if (!host_addr(d.first) || !host_addr(d.last) || first > last) {
+            err = who + ": range=" + text(d.first) + "-" + text(d.last) + " is not a range of host addresses of " +
+                  text(n.ip & n.mask) + "/" + std::to_string(__builtin_popcount(n.mask));
+            return false;
+        }
+        if (last - first >= 65536) { err = who + ": a range has 65536 addresses at most"; return false; }
+        for (rte_be32_t r : d.routers)
+            if (!host_addr(r)) { err = who + ": router=" + text(r) + " is not a host address of the network"; return false; }
+        if (d.dns_from == DhcpServer::DNS_DEFAULT) d.dns_from = uplink_dhcp ? DhcpServer::DNS_UPLINK : DhcpServer::DNS_NONE;
+        else if (d.dns_from == DhcpServer::DNS_UPLINK && !uplink_dhcp) {
+            err = who + ": dns=uplink, but no uplink takes its address by DHCP: there is no provider to learn the servers from";
+            return false;
+        }
+        size_t len = 0;
+        for (const DhcpOpt& o : d.opts) len += 2 + o.data.size();
+        if (len > 800) { err = who + ": the options given are too long for one message (" + std::to_string(len) + " bytes, 800 at most)"; return false; }
+        for (size_t a = 0; a < d.hosts.size(); a++) {
+            const DhcpHost& h = d.hosts[a];
+            const std::string hw = "--lan-dhcp-host " + text(h.ip);
+            if (!host_addr(h.ip) || c.lan_ip(h.ip)) { err = hw + ": not a host address of the network, or the router's own"; return false; }
+            for (size_t b = 0; b < a; b++)
+                if (d.hosts[b].ip == h.ip || rte_is_same_ether_addr(&d.hosts[b].mac, &h.mac)) {
+                    err = hw + ": the address or the MAC address is in another --lan-dhcp-host of the network";
+                    return false;
+                }
+        }
+        c.dhcpd = true;
+    }
+    if (!c.dhcpd_leases.empty() && !c.dhcpd) {
+        err = "--lan-dhcp-leases: no LAN network has a DHCP server (--lan-dhcp), there is no lease to keep";
+        return false;
+    }
+    return true;
+}
+
 bool check_static(const Config& c, const StaticNat& snat, std::string& err) {
     // A forward or the DMZ host names a host the router reaches on the LAN.
     auto lan_host = [&c](rte_be32_t a) {
@@ -1170,6 +1419,25 @@ bool check_static(const Config& c, const StaticNat& snat, std::string& err) {
             return false;
         }
     return true;
+}
+
+uint32_t Config::dhcp_capacity(unsigned net) const {
+    const DhcpServer& s = dhcp_srv[net];
+    if (!s.on) return 0;
+    const uint32_t first = rte_be_to_cpu_32(s.first), last = rte_be_to_cpu_32(s.last);
+    // Not given from the range (Worker::dhcpd_make): the router's addresses
+    // on the subnet, the gateways the hosts are told, the hosts with an address of their own.
+    std::vector<uint32_t> kept;
+    auto keep = [&](rte_be32_t a) {
+        const uint32_t x = rte_be_to_cpu_32(a);
+        if (x >= first && x <= last) kept.push_back(x);
+    };
+    for (unsigned j = 0; j < nlan; j++) if (lan[net].has(lan[j].ip)) keep(lan[j].ip);
+    for (rte_be32_t r : s.routers) keep(r);
+    for (const DhcpHost& h : s.hosts) keep(h.ip);
+    std::sort(kept.begin(), kept.end());
+    kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+    return last - first + 1 - static_cast<uint32_t>(kept.size()) + static_cast<uint32_t>(s.hosts.size());
 }
 
 bool Config::build_ports(std::string& err) {

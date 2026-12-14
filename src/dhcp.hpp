@@ -23,6 +23,7 @@ struct Lease4 {
     rte_be32_t addr = 0, mask = 0, gw = 0, server = 0;  // addr 0 = none
     uint32_t lease_s = 0;
     uint64_t end = 0;
+    rte_be32_t dns[3] = {};       // the DNS servers it named, for the DHCP server of the LAN (dhcpd.cpp)
     bool operator==(const Lease4&) const = default;
 };
 struct Lease6 {
@@ -67,6 +68,9 @@ struct Dhcp4 {
     rte_be32_t addr = 0, mask = 0, gw = 0;
     uint32_t lease_s = 0;
     uint64_t t1 = 0, t2 = 0, end = 0;
+    // The DNS servers the lease named. The router asks them nothing itself:
+    // they are what the DHCP server of a LAN network tells its hosts (dns=uplink).
+    rte_be32_t dns[3] = {};
     uint8_t link = 0;             // Shared::link_state as last seen
     // The lease of the last run, read from the lease file, until the server
     // has confirmed or refused it, or nobody answered and it is taken into

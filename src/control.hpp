@@ -27,6 +27,7 @@ struct ControlHooks {
     // workers did not take it: nothing changed.
     std::function<bool(RuleSet&)> apply;
     std::function<std::string()> stats;  // the statistics, as they are printed
+    std::function<uint64_t()> clock;     // the router's clock (clock_ms) where it is not the machine's: a test
 };
 
 // Runs one command and returns the answer. changed: set when it changed something.

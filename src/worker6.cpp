@@ -477,7 +477,7 @@ void Worker::tick(uint64_t now) {
     if (unlikely(sh_.ctl_ask.load(std::memory_order_relaxed))) rules_apply();
     if (unlikely(pm_ann_left_) && now >= pm_ann_next_) portmap_announce(now);
     if (unlikely(c.nwan > 1) && now >= watch_next_) watch_uplinks(now);
-    if (unlikely(c.dyn)) dyn_tick(now);
+    if (unlikely(c.dyn || c.dhcpd)) dyn_tick(now);
     if (!c.v6 || !c.ra || now < next_ra_) return;
     now_ = now;
     next_ra_ = now + (++ra_sent_ < 3 ? 16000ull : c.ra_interval_s * 1000ull);

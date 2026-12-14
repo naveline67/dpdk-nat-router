@@ -94,6 +94,41 @@ struct Uplink : Net {
     rte_be32_t next_hop(rte_be32_t dst) const { return has(dst) ? dst : gw; }
 };
 
+// A host that always gets the same address from the DHCP server of its LAN
+// network, whatever the range of the others is.
+struct DhcpHost {
+    rte_ether_addr mac{};
+    rte_be32_t ip = 0;
+    std::string name;             // what the list of leases calls it; may be empty
+};
+
+// The DHCP server of a LAN network (dhcpd.hpp): what it gives the hosts.
+struct DhcpServer {
+    bool on = false;
+    // The addresses given to the hosts that have none of their own below,
+    // both ends included. 0 = the upper half of the subnet (parse_args).
+    rte_be32_t first = 0, last = 0;
+    uint32_t lease_s = 43200;
+    // Option 3. Empty and not `no_router`: every address the router has on
+    // the subnet, in an order that depends on the host when there are several.
+    std::vector<rte_be32_t> routers;
+    bool no_router = false;
+    // Option 6. DNS_UPLINK: the servers the provider named in the DHCP lease
+    // of the uplink the host leaves by, which the router learns as its client.
+    enum Dns : uint8_t { DNS_DEFAULT, DNS_UPLINK, DNS_GIVEN, DNS_NONE };
+    Dns dns_from = DNS_DEFAULT;
+    std::vector<rte_be32_t> dns;
+    std::string domain;           // option 15
+    std::vector<DhcpOpt> opts;    // any other option, sent as given
+    std::vector<DhcpHost> hosts;
+    // A REQUEST for an address this server cannot confirm is refused (NAK)
+    // rather than left to another server: right when it is the only one.
+    bool authoritative = true;
+    // Before an address is offered to a host that never had it, the router
+    // asks by ARP whether someone uses it and waits this long. 0 = it does not ask.
+    uint32_t probe_ms = 500;
+};
+
 // A range of IPv4 addresses.
 struct Prefix4 {
     rte_be32_t ip = 0, mask = 0;
@@ -202,6 +237,18 @@ struct Config {
     // Some address comes from the provider while the router runs (an uplink
     // with dhcp, dhcp6 or gw6_auto): worker 0 runs the clients (dhcp.cpp).
     bool dyn = false;
+    // The DHCP server of each LAN network (dhcpd.hpp), by the index of the
+    // network; `dhcpd`: some network has one, and worker 0 runs it. The
+    // server of a subnet that is on several ports is the one of the first
+    // of its networks (lan_seg), where its hosts are answered.
+    bool dhcpd = false;
+    DhcpServer dhcp_srv[MAX_LAN];
+    // Where the leases the servers gave are kept from one run to the next. Empty = they are not.
+    std::string dhcpd_leases;
+    // How many hosts the DHCP server of a LAN network can give an address
+    // at once: the addresses of its range that the configuration gives
+    // nobody, and the hosts it names (lan-dhcp-host).
+    uint32_t dhcp_capacity(unsigned net) const;
 
     // The network of a frame: lan[i] on the LAN side, uplink i on the WAN side.
     const Net& net(Side s, unsigned i) const { return s == WAN ? static_cast<const Net&>(wan[i]) : lan[i]; }

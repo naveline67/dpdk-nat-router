@@ -22,6 +22,8 @@ box your provider gave you.
   by the port they were asked on.
 - **Addresses from the provider**: built-in DHCP and DHCPv6 prefix
   delegation clients.
+- **A DHCP server** for the LAN networks, with reserved addresses and
+  leases that survive a restart.
 - **Metrics** pushed as OpenTelemetry, a Grafana dashboard, and a systemd
   service with a watchdog.
 
@@ -93,9 +95,9 @@ the way to run without any ("Hugepages" in [docs/MANUAL.md](docs/MANUAL.md)).
   a Xeon w7-2595X, no card in it): 39 to 67 ns per packet of an established
   flow with hugepages, about 10 ns more without. Not measured on a card
   above 1 Gbit/s.
-- Several uplinks, the DHCP clients, routing between LAN networks and the
-  control socket have only run on TAP devices so far, never on a real card
-  or against a real provider.
+- Several uplinks, the DHCP clients and server, routing between LAN
+  networks and the control socket have only run on TAP devices so far,
+  never on a real card or against a real provider.
 - Not built: PPPoE, UPnP IGD.
 
 ## Documentation

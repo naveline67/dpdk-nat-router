@@ -72,6 +72,13 @@ struct WorkerStats {
     // asked, for another address than the one asked for, or (DHCPv6) not
     // sent to the link-local address the client speaks from.
     uint64_t dhcp_stray = 0;
+    // The DHCP server of the LAN networks (dhcpd.cpp). dhcpd_rx: requests it
+    // looked at; dhcpd_tx: answers sent; dhcpd_nak: the refusals among them.
+    // dhcpd_drop: not looked at (malformed, through a relay, or more than
+    // the limit in a second). dhcpd_full: a host asked and no address was
+    // left. dhcpd_conflict: addresses found in use by someone without a
+    // lease, or declined by the host they were given to.
+    uint64_t dhcpd_rx = 0, dhcpd_tx = 0, dhcpd_nak = 0, dhcpd_drop = 0, dhcpd_full = 0, dhcpd_conflict = 0;
     // Jumbo frames on the LAN (--lan-mtu): packets from the LAN that the WAN
     // link cannot take. too_big: not forwarded, and answered with an ICMP
     // error when their kind allows one. frag_out: sent as fragments.

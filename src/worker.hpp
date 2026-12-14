@@ -10,6 +10,7 @@
 
 #include "config.hpp"
 #include "dhcp.hpp"
+#include "dhcpd.hpp"
 #include "frag.hpp"
 #include "fw6.hpp"
 #include "nat.hpp"
@@ -180,7 +181,8 @@ struct Shared {
     std::atomic<uint32_t> tow{0};
     // Packets for the router itself that worker 0 deals with, whichever
     // worker the NIC gave them to: the answers of the DHCP and DHCPv6 servers
-    // and the router advertisements of the provider. Null = none are expected.
+    // and the router advertisements of the provider, and what the LAN hosts
+    // ask the router's own DHCP server (dhcpd.cpp). Null = none are expected.
     rte_ring* ctl = nullptr;
     EventLog events;
     // One line per uplink for the statistics: its addresses as they are now.
@@ -192,6 +194,12 @@ struct Shared {
     // lcore writes the file, since a worker never does.
     Leases leases;
     std::atomic<uint32_t> lease_gen{0};
+    // The leases the DHCP server gave the LAN hosts, as worker 0 last copied
+    // them (dhcpd.cpp): for the file that keeps them and for the list the
+    // control socket prints. The pointer is exchanged under status_lock, and
+    // dhcpd_gen moves each time; what it points to is never written again.
+    std::shared_ptr<const DhcpdRows> dhcpd_rows;
+    std::atomic<uint32_t> dhcpd_gen{0};
     TxFn tx = nullptr;
     void* tx_ctx = nullptr;
     std::atomic<bool> stop{false};
@@ -242,6 +250,10 @@ public:
     // is given back on the uplinks that ask for it.
     void restore(const Leases& l, uint64_t now_ms);
     void release(uint64_t now_ms);
+    // Worker 0 of a router with a DHCP server (dhcpd.cpp): the leases of the
+    // last run, given before the first round; returns how many it has a place for.
+    unsigned dhcpd_restore(const DhcpdRows& rows, uint64_t now_ms);
+    const Dhcpd* dhcpd() const { return dhcpd_.get(); }
     int run();                                   // lcore entry: loops until Shared::stop
 
     Nat nat;
@@ -316,7 +328,11 @@ private:
 
     void drop(rte_mbuf* m, uint64_t& counter) { counter++; rte_pktmbuf_free(m); }
     bool untag(rte_mbuf* m, Side side) const;
-    bool parse(rte_mbuf* m, Pkt& p) const;
+    // Defined below, in this header, and always inlined: it is the first
+    // thing done with every IPv4 packet, and the compiler stopped inlining it
+    // there when the code off the packet path came to call it from more
+    // places (8 instructions per packet, seen with `bench 3 instr`).
+    [[gnu::always_inline]] inline bool parse(rte_mbuf* m, Pkt& p) const;
     bool flow_of(const Pkt& p, Side side, unsigned net, Flow& f) const;
     void arp_in(rte_mbuf* m, Side side);
     void send_arp_req(Side side, unsigned net, rte_be32_t target);
@@ -352,6 +368,28 @@ private:
     void gw6_set(const In6& gw);
     void status_update();
     uint32_t rnd();
+
+    // The DHCP server of the LAN networks (dhcpd.cpp)
+    struct DhcpdReq;
+    void dhcpd_make();
+    bool dhcpd_wants(rte_mbuf* m);       // a frame sent to everyone on a LAN network: a request to the server?
+    // The same for a packet sent to an address of the router. Out of line:
+    // ip4_in is the path of every packet, and must not grow by what only this needs.
+    [[gnu::cold, gnu::noinline]] bool dhcpd_unicast(rte_mbuf* m, const Pkt& p);
+    void dhcpd_pass(rte_mbuf* m);        // a request: to worker 0, at a limited rate
+    void dhcpd_in(rte_mbuf* m);          // worker 0
+    void dhcpd_tick(uint64_t now_ms);
+    void dhcpd_discover(DhcpdPool& pool, const DhcpdReq& r);
+    void dhcpd_bind(DhcpdPool& pool, uint32_t ref, const DhcpdReq& r);
+    void dhcpd_conflict(DhcpdPool& pool, uint32_t ref);
+    void dhcpd_free(DhcpdPool& pool, uint32_t ref);
+    uint32_t dhcpd_find(DhcpdPool& pool, const DhcpdReq& r);
+    uint32_t dhcpd_choose(DhcpdPool& pool, const DhcpdReq& r);
+    bool dhcpd_usable(DhcpdPool& pool, uint32_t i);
+    uint32_t dhcpd_lease_s(const DhcpServer& s, const DhcpdReq& r);
+    unsigned dhcpd_dns(const DhcpServer& s, rte_be32_t host, rte_be32_t* out);
+    void dhcpd_send(DhcpdPool& pool, uint8_t type, const DhcpdReq& r, rte_be32_t yi, uint32_t lease);
+    void dhcpd_publish();
     void ip4_in(rte_mbuf* m, Side side, bool from_nic = false);
     void route4(rte_mbuf* m, const Pkt& p, Side side, bool from_nic);
     // to: the LAN network of the destination when the packet goes from one LAN network to another, else -1.
@@ -477,7 +515,9 @@ private:
     void send_na(Side side, unsigned net, const In6& target, const In6& dst, const rte_ether_addr& dmac, bool solicited);
     void send_ra(unsigned net, uint16_t router_lifetime_s);
     void emit6(rte_mbuf* m, Side side, const In6& next_hop, bool local = false);
-    void tx(Side side, rte_mbuf* m);  // on the port of the network m->vlan_tci names
+    // On the port of the network m->vlan_tci names. In this header and always
+    // inlined, as parse() and for the same reason: every forwarded packet ends here.
+    [[gnu::always_inline]] inline void tx(Side side, rte_mbuf* m);
     void flush_tx(unsigned port);
     void flush_shape(Side side);
     void flush_handoff(unsigned to);
@@ -524,6 +564,32 @@ private:
     uint64_t src_top_[4] = {};    // outside_src(): one bit per first byte of an address
     uint64_t own_ = 0;            // maybe_own(): one bit per address of the router      // worker 0
     uint64_t watch_next_ = 0;
+    std::unique_ptr<Dhcpd> dhcpd_;       // worker 0 of a router with Config::dhcpd: the DHCP server of the LAN
+    uint64_t ds_window_ = 0;             // rate limit of the requests passed to the server (dhcpd_pass)
+    unsigned ds_count_ = 0;
 };
+
+inline void Worker::tx(Side side, rte_mbuf* m) {
+    const unsigned port = port_of(m, side);
+    Buf& b = txb_[port];
+    b.p[b.n++] = m;
+    if (b.n == RTE_DIM(b.p)) flush_tx(port);
+}
+
+inline bool Worker::parse(rte_mbuf* m, Pkt& p) const {
+    constexpr unsigned ETH = sizeof(rte_ether_hdr);
+    unsigned dl = rte_pktmbuf_data_len(m);
+    if (dl < ETH + 20) return false;
+    p.ip = rte_pktmbuf_mtod_offset(m, uint8_t*, ETH);
+    if ((p.ip[0] >> 4) != 4) return false;
+    unsigned ihl = (p.ip[0] & 0xf) * 4;
+    unsigned tot = rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN));
+    if (ihl < 20 || tot < ihl || ETH + tot > rte_pktmbuf_pkt_len(m)) return false;
+    unsigned have = RTE_MIN(tot, dl - ETH);
+    if (have < ihl) return false;
+    p.l4 = p.ip + ihl;
+    p.l4_len = have - ihl;
+    return true;
+}
 
 }  // namespace nr

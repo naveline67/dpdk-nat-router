@@ -255,6 +255,17 @@ static const char* why_down(unsigned up) {
 }
 
 // out: where to; the share of the time the lcores slept is said to the standard output only, which it is counted for.
+// How many leases of the DHCP server run now, per LAN network: counted in
+// what worker 0 last copied for the main lcore (Shared::dhcpd_rows).
+static void dhcpd_running(uint32_t run[MAX_LAN]) {
+    std::fill(run, run + MAX_LAN, 0u);
+    rte_spinlock_lock(&g_sh.status_lock);
+    const std::shared_ptr<const DhcpdRows> rows = g_sh.dhcpd_rows;
+    rte_spinlock_unlock(&g_sh.status_lock);
+    const uint64_t now = clock_ms();
+    if (rows) for (const DhcpdRow& r : *rows) if (r.net < MAX_LAN && r.end > now) run[r.net]++;
+}
+
 static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* shapers[][2], FILE* out = stdout) {
     const Config& c = g_sh.cfg;
     std::vector<WorkerSample> samples;
@@ -288,6 +299,8 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.portmap += s.portmap; t.portmap_refused += s.portmap_refused; t.portmap_drop += s.portmap_drop;
         t.no_uplink += s.no_uplink; t.failover += s.failover; t.probe_tx += s.probe_tx;
         t.no_addr += s.no_addr; t.dhcp_tx += s.dhcp_tx; t.dhcp_rx += s.dhcp_rx; t.dhcp_stray += s.dhcp_stray;
+        t.dhcpd_rx += s.dhcpd_rx; t.dhcpd_tx += s.dhcpd_tx; t.dhcpd_nak += s.dhcpd_nak; t.dhcpd_drop += s.dhcpd_drop;
+        t.dhcpd_full += s.dhcpd_full; t.dhcpd_conflict += s.dhcpd_conflict;
         pinned += w.pins;
         for (unsigned u = 0; u < c.nwan; u++) on_up[u] += w.mappings_on[u];
     }
@@ -354,6 +367,17 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         rte_spinlock_unlock(&g_sh.status_lock);
         std::fprintf(out, "  from the provider: %s | dhcp tx %lu rx %lu (not believed %lu), no_addr %lu\n",
                     line.empty() ? "nothing yet" : line.c_str(), t.dhcp_tx, t.dhcp_rx, t.dhcp_stray, t.no_addr);
+    }
+    if (c.dhcpd) {
+        uint32_t run[MAX_LAN];
+        dhcpd_running(run);
+        std::string line;
+        for (unsigned i = 0; i < c.nlan; i++)
+            if (c.dhcp_srv[i].on)
+                line += std::string(line.empty() ? "" : ", ") + c.lan[i].name + " " + std::to_string(run[i]) + " lease(s) of " +
+                        std::to_string(c.dhcp_capacity(i));
+        std::fprintf(out, "  dhcp server: %s | rx %lu tx %lu (refusals %lu), dhcpd_drop %lu dhcpd_full %lu, conflicts %lu\n",
+                    line.c_str(), t.dhcpd_rx, t.dhcpd_tx, t.dhcpd_nak, t.dhcpd_drop, t.dhcpd_full, t.dhcpd_conflict);
     }
     for (unsigned p = 0; p < c.nports; p++) {
         const uint16_t dev = c.ports[p].id;
@@ -470,6 +494,7 @@ struct Exporter {
         in.mbufs_in_use = rte_mempool_in_use_count(g_sh.pool);
         in.mbufs_total = g_sh.pool->size;
         in.shaper_sleep_ns = g_sh.shaper_sleep_ns.load(std::memory_order_relaxed);
+        if (c.dhcpd) dhcpd_running(in.dhcp_leases);
         in.resource = resource;
         in.start_ns = start_ns;
         in.now_ns = unix_ns();
@@ -527,6 +552,26 @@ static void save_leases(const Config& cfg, bool now) {
     const bool ok = leases_write(cfg.lease_file, leases_text(cfg, g_sh.mac, l, clock_ms(), time(nullptr)), err);
     if (!ok && !failed) std::printf("lease file: cannot be written (%s): the leases are not kept for the next start\n", err.c_str());
     if (ok && failed) std::printf("lease file %s: written again\n", cfg.lease_file.c_str());
+    failed = !ok;
+    std::fflush(stdout);
+}
+
+// The same for the leases the router's own DHCP server gave the LAN hosts
+// (Shared::dhcpd_rows), in their file.
+static void save_dhcpd(const Config& cfg, bool now) {
+    static uint32_t seen = 0;
+    static bool failed = false;
+    const uint32_t gen = g_sh.dhcpd_gen.load(std::memory_order_acquire);
+    if (gen == seen && !now) return;
+    seen = gen;
+    rte_spinlock_lock(&g_sh.status_lock);
+    const std::shared_ptr<const DhcpdRows> rows = g_sh.dhcpd_rows;
+    rte_spinlock_unlock(&g_sh.status_lock);
+    std::string err;
+    const bool ok = leases_write(cfg.dhcpd_leases, dhcpd_text(cfg, rows ? *rows : DhcpdRows{}, clock_ms(), time(nullptr)), err);
+    if (!ok && !failed)
+        std::printf("DHCP server: the file of its leases cannot be written (%s): they are not kept for the next start\n", err.c_str());
+    if (ok && failed) std::printf("DHCP server: %s is written again\n", cfg.dhcpd_leases.c_str());
     failed = !ok;
     std::fflush(stdout);
 }
@@ -762,6 +807,43 @@ int main(int argc, char** argv) {
         inet_ntop(AF_INET, &cfg.snat.dmz, a, sizeof a);
         std::printf("DMZ host %s%s\n", a, cfg.nwan > 1 ? (" on uplink " + cfg.wan[cfg.snat.dmz_up].name).c_str() : "");
     }
+    for (unsigned i = 0; i < cfg.nlan; i++) {
+        const DhcpServer& d = cfg.dhcp_srv[i];
+        if (!d.on) continue;
+        auto ip = [](rte_be32_t a) {
+            char b[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &a, b, sizeof b);
+            return std::string(b);
+        };
+        auto list = [&ip](const std::vector<rte_be32_t>& v) {
+            std::string s;
+            for (rte_be32_t a : v) s += (s.empty() ? "" : ", ") + ip(a);
+            return s;
+        };
+        std::vector<rte_be32_t> own;
+        for (unsigned j = 0; j < cfg.nlan; j++) if (cfg.lan[i].has(cfg.lan[j].ip)) own.push_back(cfg.lan[j].ip);
+        std::printf("DHCP server on LAN network %s: addresses %s to %s, lease %u s", cfg.lan[i].name.c_str(), ip(d.first).c_str(),
+                    ip(d.last).c_str(), d.lease_s);
+        if (!d.hosts.empty()) std::printf(", %zu host(s) with an address of their own", d.hosts.size());
+        if (d.no_router) std::printf("; no gateway told");
+        else if (!d.routers.empty()) std::printf("; gateway %s", list(d.routers).c_str());
+        else if (own.size() == 1) std::printf("; gateway %s", ip(own[0]).c_str());
+        else std::printf("; gateways %s, the first of them by turns from one host to the next", list(own).c_str());
+        if (d.dns_from == DhcpServer::DNS_GIVEN) std::printf("; DNS %s", list(d.dns).c_str());
+        else if (d.dns_from == DhcpServer::DNS_UPLINK) std::printf("; DNS: the servers the provider names in the lease of the uplink");
+        if (!d.domain.empty()) std::printf("; domain %s", d.domain.c_str());
+        if (!d.opts.empty()) std::printf("; %zu more option(s)", d.opts.size());
+        std::printf("\n");
+        if (d.dns_from == DhcpServer::DNS_NONE)
+            std::printf("DHCP server on LAN network %s: warning, the hosts are told no DNS server (dns=A,B in lan-dhcp)\n",
+                        cfg.lan[i].name.c_str());
+        if (!d.authoritative)
+            std::printf("DHCP server on LAN network %s: not the only one of its network, a host that asks for an address it "
+                        "does not know of gets no answer\n", cfg.lan[i].name.c_str());
+        if (!d.probe_ms)
+            std::printf("DHCP server on LAN network %s: an address is offered without asking first whether someone uses it\n",
+                        cfg.lan[i].name.c_str());
+    }
     if (!cfg.fw.empty()) std::printf("firewall: %zu rule(s)\n", cfg.fw.count());
     for (const Prefix4& r : cfg.portmap) {
         char a[INET_ADDRSTRLEN];
@@ -773,7 +855,9 @@ int main(int argc, char** argv) {
         for (unsigned b = 0; b < nw; b++)
             if (a != b) g_sh.handoff[a][b] = make_ring("ho", a, b, 2048);
     // What the provider answers the router itself, from any worker to worker 0 (dhcp.cpp).
-    if (cfg.dyn && !(g_sh.ctl = rte_ring_create("nr_ctl", 256, rte_socket_id(), RING_F_SC_DEQ))) die("rte_ring_create");
+    // And what the LAN hosts ask the router's DHCP server (dhcpd.cpp).
+    if ((cfg.dyn || cfg.dhcpd) && !(g_sh.ctl = rte_ring_create("nr_ctl", cfg.dhcpd ? 1024 : 256, rte_socket_id(), RING_F_SC_DEQ)))
+        die("rte_ring_create");
     Shaper* shapers[MAX_WAN][2] = {};
     for (int s = 0; s < 2; s++) {
         if (!cfg.shaped(static_cast<Side>(s))) continue;
@@ -805,6 +889,27 @@ int main(int argc, char** argv) {
         for (const std::string& n : notes) std::printf("lease file: %s\n", n.c_str());
         workers[0]->restore(last, clock_ms());
         save_leases(cfg, true);
+    }
+
+    // The leases the DHCP server gave during the last run, for worker 0 to
+    // go on from; the file is written once here for the same reason.
+    if (!cfg.dhcpd_leases.empty()) {
+        std::string text;
+        bool missing = false;
+        std::vector<std::string> notes;
+        DhcpdRows last;
+        if (leases_read(cfg.dhcpd_leases, text, missing, DHCPD_FILE_MAX)) last = dhcpd_parse(text, cfg, clock_ms(), time(nullptr), notes);
+        else if (!missing) notes.push_back("cannot be read");
+        const unsigned taken = workers[0]->dhcpd_restore(last, clock_ms());
+        if (missing) std::printf("DHCP server: leases kept in %s: none yet\n", cfg.dhcpd_leases.c_str());
+        else std::printf("DHCP server: leases kept in %s: %u of the last run\n", cfg.dhcpd_leases.c_str(), taken);
+        for (const std::string& n : notes) std::printf("DHCP server: %s: %s\n", cfg.dhcpd_leases.c_str(), n.c_str());
+        if (taken < last.size())
+            std::printf("DHCP server: %s: %zu lease(s) of addresses that are not given any more, or not to that host: not used\n",
+                        cfg.dhcpd_leases.c_str(), last.size() - taken);
+        save_dhcpd(cfg, true);
+    } else if (cfg.dhcpd) {
+        std::printf("DHCP server: its leases are not kept from one run to the next (lan-dhcp-leases)\n");
     }
 
     Exporter exporter;
@@ -941,6 +1046,7 @@ int main(int argc, char** argv) {
             link_changed = true;
         }
         if (!cfg.lease_file.empty()) save_leases(cfg, false);
+        if (!cfg.dhcpd_leases.empty()) save_dhcpd(cfg, false);
         if (link_changed) notify_status(nw, link_up, link_mbps);
         bool asked = g_print_stats.exchange(false);  // SIGUSR1
         if (asked || (cfg.stats_interval_s && clock_ms() - last >= cfg.stats_interval_s * 1000ull)) {
@@ -985,6 +1091,7 @@ int main(int argc, char** argv) {
     print_fw_log(workers);
     control.close();
     if (!cfg.lease_file.empty()) save_leases(cfg, false);
+    if (!cfg.dhcpd_leases.empty()) save_dhcpd(cfg, false);
     print_stats(workers, shapers);
     if (exporting) exporter.run(workers, shapers, link_up, link_mbps);  // the final values
     for (unsigned p = 0; p < cfg.nports; p++) rte_eth_dev_stop(cfg.ports[p].id);

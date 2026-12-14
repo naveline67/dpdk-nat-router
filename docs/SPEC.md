@@ -62,6 +62,7 @@ service, and the build for another machine.
 | 22 | Forwards, the DMZ host and the rules are read at start and never change (amendment 14: "a rule that never changes can be read by both"). A forward added at run time was refused in amendment 15 for two reasons: a table that changes under the workers, and a public port taken from the pool of a worker that may be using it. | They change through a control socket (section 4, "Rules and forwards that change while the router runs"). The main lcore makes the new set beside the one in use; worker 0 puts it in place while every other worker waits between two rounds of its loop; each worker then takes the public ports of the forwards out of its pools and looks at its sessions again under the new rules. | A restart to change one rule ends every flow of the house and asks the provider for the addresses again. The way was already there since amendment 19: settings written by one worker while the others wait, read as plain fields on the packet path. The two reasons of amendment 15 are answered by it: nothing reads the table while it is exchanged, and a mapping that holds the public port of a new forward is ended on its own worker. A port a host asks for itself is still a pinned mapping, not a forward. |
 | 23 | Wherever checking would cost state, the router believes what a packet says about itself. A reset or a FIN ends a TCP session, whoever sent it. The first fragment of a datagram is remembered before anything is known of its fate, in the one table. A NAT-PMP request is the host's because it carries the host's address. An answer to the router's own DHCP clients is the server's because it carries the identifier of the exchange. One LAN host may take all the sessions and public ports of a worker. The tables hash with CRC32. | Each is checked against something the sender cannot know or cannot choose: the sequence number the inside host waits for; a second part of the fragment table for the datagrams that were accepted; the nonce; the server that was asked, the address that was asked for, the link-local destination, and an identifier from a key of the kernel; a share per host (`host-share`); a hash under a key made at start (section 4, "What the outside may not do", "Fragments", "Port mappings on request"; section 3, "Addresses from the provider"). | The review of 2026-12-13 (section 8). None of these was a way into the LAN. Each was a way for someone who only sends packets, from outside or from one LAN host, to end or to starve what the others have. |
 | 24 | Every LAN network is a link of its own with a subnet of its own: two LAN networks with the same subnet are refused. A LAN host has one gateway. | A LAN subnet may be on several ports of one link (the ports plugged into one switch), each port with an address of the router of its own: its hosts have a gateway per port, and what a host sends by one gateway is answered by the port of that gateway. A session remembers the port its host last used; without a session, the port on which the host last spoke to the router decides (section 3, "One subnet on several ports"). | The user's wish, 2026-12-13: two LAN ports of a card with four, and a machine that uses both. It does not touch the steering: every LAN port has the LAN key already, so an inside endpoint has the same owner whichever port its packets come in by, and the return path is chosen by the worker that owns the session, from the session. It is not link aggregation: the router answers by the port a flow came in by and shares nothing itself; which gateway a flow uses is the host's choice. |
+| 25 | The router gives the LAN hosts no addresses: a home network is expected to have a DHCP server of its own, and the DNS servers of the provider's lease are not used (amendments 19 and 24 both say "the router has no DHCP server"). | A DHCP server for the LAN networks, built into the router (`lan-dhcp`). It runs on worker 0, off the packet path, like the clients of amendment 19; the requests of the hosts reach it over the ring those clients use; its leases are worker 0's own, and the main lcore gets a copy for a file and for the control socket (section 3, "A DHCP server for the LAN networks"). | The router is to take the place of a provider's box, and that box is the DHCP server of the house. A server on another machine works, but it is a second thing to keep running, and only the router knows two of the things the hosts should be told: both gateways of a subnet on two ports (amendment 24), and the DNS servers its own DHCP client was given. The price is one more exception on the hand-off ring: a few frames per host and half lease, at most 200 a second from each worker, never the traffic. |
 
 ## 3. Threads and ownership
 
@@ -764,8 +765,10 @@ another port, with another address of the router (amendment 24). The
 ports are meant to be on one link: plugged into the same switch, in the
 same VLAN there. The hosts of that link then have a gateway on each port,
 and a host that is told of both (two default routes, or routes shared
-between the two) sends by both. Nothing else tells a host of the second
-one: the router has no DHCP server.
+between the two) sends by both. The router's DHCP server, when it is on
+for the subnet, tells every host of both, each host with one of the two
+first ("A DHCP server for the LAN networks" below); without it nothing
+tells a host of the second one.
 
 What is refused: the same address on both ports; subnets that overlap
 without being the same (another prefix length); two such networks on one
@@ -1009,8 +1012,10 @@ client sends its message type, the client identifier (01 and the MAC
 address) and a parameter list (1, 3, 6, 15, 28, 51, 58, 59) by itself;
 an option given in the settings with one of these codes replaces it, any
 other is added, and 50, 51, 53 and 54 are refused, being the exchange's.
-Its messages have DSCP CS6. The DNS servers of the lease are not used:
-the router has no resolver and no DHCP server for the LAN.
+Its messages have DSCP CS6. The DNS servers of the lease are kept for one
+use: they are what the DHCP server of a LAN network tells its hosts
+(`dns=uplink`, below). The router asks them nothing itself, it has no
+resolver.
 
 **DHCPv6.** Only a prefix is asked for (one IA_PD, IAID 1; no address
 for the uplink, which uses its link-local one). SOLICIT to ff02::1:2
@@ -1231,12 +1236,248 @@ Verified, and not:
   address already in use (an ARP probe before taking a lease);
   Reconfigure (DHCPv6) and FORCERENEW, which need a key from the server
   and the Reconfigure Accept option the client does not send; rapid
-  commit; the DNS servers of the lease, since the router gives the LAN
-  none by itself. Of the leases kept from one run to the next: the IPv6
+  commit. Of the leases kept from one run to the next: the IPv6
   gateway is learnt again at each start (the provider's router
   advertises itself, or answers a solicitation, within seconds); a lease
   of the last run that is still being asked for when the router stops is
   not given back.
+
+### A DHCP server for the LAN networks
+
+```
+lan-dhcp lan range=192.168.10.100-192.168.10.199 lease=12h dns=uplink domain=home.example
+lan-dhcp-host aa:bb:cc:dd:ee:ff 192.168.10.5 printer
+lan-dhcp-leases /var/lib/natrouter/dhcp-leases
+```
+
+The hosts of a LAN network get their address, the subnet, the gateway and
+the DNS servers from the router (amendment 25; RFC 2131 with the options
+of RFC 2132; `src/dhcpd.cpp`). It is off for a network until a `lan-dhcp`
+line names it, and it is IPv4 only: for IPv6 the hosts configure
+themselves from the router's advertisements, as before.
+
+**Where it runs.** On worker 0, between two bursts and in its periodic
+work, like the clients of "Addresses from the provider": no socket, no
+thread, frames it reads and builds itself. A host without an address
+asks everyone, from 0.0.0.0 port 68, and the NIC gives such a frame to
+whichever worker its hash names; a renewal is sent to the router's own
+address. Both are recognised where the packet path already leaves the
+fast way (a frame to everyone; a packet for an address of the router),
+and passed to worker 0 over `Shared::ctl`, the ring the answers of the
+provider take. The frames of that ring are told apart by the port they
+came in by. This is one more exception to the rule that only ICMP,
+hairpins and fragments cross cores: a host sends two frames to get an
+address and one every half lease, they are counted in `handoff`, and a
+worker passes on at most 200 of them a second (the rest are dropped and
+counted in `dhcpd_drop`), so a host that floods the server takes nothing
+from the traffic and little from worker 0.
+
+Nothing of it is shared with the packet path. The leases are worker 0's
+own data. What must leave it (the list for `natrouter ctl leases` and
+the file below) is a copy that worker 0 makes when a lease has changed,
+once a second at most, and that the main lcore takes under the lock the
+status already uses (`Shared::dhcpd_rows`). A worker still never touches
+a file.
+
+**What it costs the packet path.** One test of a flag that is false
+without a server, in a branch the fast path does not take (a packet
+whose destination is the router), and behind it a function that is kept
+out of line and cold (`Worker::dhcpd_unicast`). A frame sent to everyone
+was already off the path. Measured with `build/bench 3 instr`: 1219.6,
+968.2, 1257.3 and 1228.3 instructions per packet for the four columns,
+against 1222.6, 973.1, 1258.3 and 1229.2 before (TCP: 1229.6, 969.2,
+1273.3, 1238.3 against 1232.6, 974.1, 1274.3, 1239.2). It is less than
+before because of what the first attempt taught: with the server's code
+in the program, the compiler had stopped inlining `Worker::parse` into
+the IPv4 path and `Worker::tx` into the end of it (8 and 3 instructions
+per packet), the third time a small function of the path was lost that
+way. Both are now defined in the header and always inlined.
+
+**What a host is told.** Its address and the lease (option 51, with T1 at
+half and T2 at seven eighths), the server (54), the subnet mask (1), the
+broadcast address (28), the gateway (3), the DNS servers (6), the domain
+(15) when `domain=` gives one, and whatever `opt=CODE=VALUE` adds, with
+the same pieces as the options of the clients (`hex:`, `str:`, `ip:`).
+All of it is sent whether the host asked for it or not: a host ignores
+what it does not know, and a list of what each host asked for is state
+for nothing. A host that says how long a message it takes (option 57)
+gets no more than that, 576 bytes when it says nothing; an option that
+does not fit is left out whole, the ones the server makes itself first
+in line.
+
+- The gateway is the router's address on the network. `router=A[,B]`
+  names others, `router=none` leaves the option out (a network that
+  should reach nothing).
+- On a subnet that is on several ports (amendment 24) the server belongs
+  to the first network of the subnet, a `lan-dhcp` line for a later one
+  is refused, and every host is told all the addresses of the router on
+  the subnet. The first of the list goes round with the host's address
+  (an even address gets 192.168.10.1 first, an odd one 192.168.10.2), so
+  the hosts are shared between the ports even though most hosts use the
+  first gateway of the list and keep the others as spares. Every port of
+  the subnet hears a host that asks everyone; the frames heard by the
+  later ports are dropped as not for the router (`not_for_us`), so a
+  host is answered once.
+- The DNS servers: `dns=A[,B...]` (four at most), `dns=none`, or
+  `dns=uplink`, the servers the router's own DHCP client was given by
+  the provider (three at most, kept in `Dhcp4::dns` and in the lease
+  file of the uplinks). With several uplinks a host is told the servers
+  of the uplink it leaves by, since a provider's servers may answer its
+  own customers only, and those of the first uplink that has some when
+  its own has none. Without a `dns=` key it is `uplink` when an uplink
+  takes its address by DHCP and `none` otherwise, with a warning at
+  start: the router has no resolver to offer.
+- While `dns=uplink` has nothing to say because no uplink has a lease
+  yet (a router that has just started, hosts that renew in its first
+  seconds), a lease is 60 s whatever `lease=` says: the host asks again
+  30 s later and is told the servers then. Without that rule a host that
+  renewed at the wrong moment had an address and no name resolution for
+  half its lease.
+
+**VLANs.** A server belongs to a LAN network, not to a port, and a
+`lan-dhcp` line names the network as the rules do: `lan` for the one of
+`lan-ip` (tagged or not, `lan-vlan`), the `name=` of a `lan-net` line, or
+`vlan20` when that line gives none. Each network that has a line has its
+own range, leases, gateway and options, and a network without a line has
+no server. Nothing in the server knows about tags: a request arrives with
+the index of the network its tags named (a tag that is no network's
+never gets that far, `wrong_vlan`), the pool is the one of that index,
+and the answer and the question by ARP leave through the same function
+as every frame the router sends to that network, which puts on its tag,
+its priority and, for a stacked pair, both tags. A host is known per
+network: the same machine on two VLANs has a lease on each, and an
+address of one network asked for on another is refused by the server of
+the network the host is on.
+
+**Which address.** In this order: the address the configuration gives the
+host (`lan-dhcp-host MAC ADDR [NAME]`, inside the range or outside it,
+never given to anyone else); the address the host has or had, while
+nobody else needed it; the address it names (option 50) when that is in
+the range and free; the first free address of the range, looked for from
+a place that depends on the host's identifier, so that a host tends to
+get the same address from a server that has forgotten everything; the
+address whose lease ran out longest ago. A host is known by its client
+identifier (option 61) or, without one, by its MAC address. The range is
+the upper half of the subnet unless `range=FIRST-LAST` says otherwise
+(65536 addresses at most: the last 65535 of a subnet that is larger);
+the router's own addresses and the gateways of `router=` are never
+given. A range that has nothing left is said once a minute (`no address
+left to give to ...`), counted in `dhcpd_full`, and not searched more
+than once a second.
+
+A lease that has run out is not forgotten: its address stays the one its
+host had, and goes to someone else only when nothing else is free. An
+offer that is not taken lapses after a minute.
+
+**Asking before offering.** An address that the host never had is asked
+for by ARP before it is offered, and the offer follows `probe=` later
+(500 ms by default, 0 to 3000, 0 = no question). When someone answers
+who is not the host itself, the address is someone's who set it by hand:
+it is left alone for 10 minutes (`... is used by MAC, which has no lease
+for it`, counted in `dhcpd_conflict`) and the host is found another one.
+The answer is read from the neighbour table, which every worker writes,
+so it does not matter which worker the answer reaches. A host that
+finds the address in use itself and says so (DECLINE) has the same
+effect. Reserved addresses and addresses the host already had are not
+asked about.
+
+**The messages.** DISCOVER is answered by an OFFER. A REQUEST is one of
+three things (RFC 2131, 4.3.2): the answer to an offer, which names a
+server (ours: the lease begins; another: our offer is free again and
+nothing is said); a host that comes back and names the address it
+remembers; a renewal, sent from the address itself. When no lease says
+the address is the host's, the server gives it if it is free (which is
+what a server that lost its leases has to do, for the hosts go on using
+their addresses) and refuses otherwise (NAK), and the host starts from
+the beginning. `authoritative=off` is for a network with another DHCP
+server: there the router says nothing about a host or an address it
+does not know. RELEASE ends the lease, and only the lease of the address
+it names. INFORM is answered with everything but an address. An answer
+goes to the host's address when it has one, to everyone when it asks for
+that (the broadcast flag) and for every NAK, and else to the address
+being given, at the host's MAC address. Not served: requests that came
+through a relay (`giaddr`), BOOTP without a message type, option
+overload. They are counted in `dhcpd_drop`, with every malformed one.
+
+**From one run to the next.** `lan-dhcp-leases PATH` keeps the leases in
+a file of their own (not the one of the uplinks: its lines are many and
+change often): one line per lease with the network, the address, the MAC
+address, the identifier, the name the host gave and the date it runs out,
+written by the main lcore when a lease changes and when the router
+stops, in a new file that takes the place of the old one. At start it is
+read before the workers run; a lease whose network has no server any
+more, whose address is out of the range now, or whose host has an
+address of its own now is left out, and the start says how many. As for
+the uplinks' file, a clock that is before the moment the file was
+written cannot say how old a lease is, and the file is not used; a lease
+never lasts longer than `lease=` after a restart, whatever the dates
+say. Without the file a router that starts again knows nothing, and the
+rules above make that mild: a host that names its address gets it, and
+the others tend to be offered what they had.
+
+**What it does not defend against.** DHCP has no way for a server to
+know who asks. A host of the LAN can ask under as many made-up
+identities as it likes and take the whole range (at 200 requests a
+second per worker: within a second or two), decline addresses it never
+had, or give back the lease of another host whose identifier and address
+it knows. The same host can answer as a DHCP server itself, which is
+worse and which the router cannot see at all. What the rate limit does
+protect is the router: the traffic and the other work of worker 0.
+
+**Verified.**
+
+- Unit tests (`test_dhcp_server`, 228 checks, the real worker code with
+  1, 2 and 4 workers behind the simulated NIC): the settings and what is
+  refused; a whole exchange with every field and option of the OFFER and
+  the ACK, the event, the renewal, `rss_mismatch` 0 and a hand-off for
+  each request the NIC gave another worker; the broadcast flag; the
+  choice of an address in each of the cases above; the question by ARP,
+  its answer by a stranger and by the host itself; DECLINE, RELEASE, a
+  lease that runs out, a range of three addresses with four hosts; the
+  three kinds of REQUEST with and without `authoritative`; hosts of the
+  configuration; INFORM; the options, the message size, `router=none`;
+  `dns=uplink` before and after the uplink's lease; a subnet on two
+  ports; a network on a VLAN beside one without a server; three
+  networks with a server each (untagged, VLAN 20 with a priority, the
+  stacked pair 7.30) with the tags of every answer and question, a
+  renewal, a refusal and an address in use on the VLAN, the same machine
+  on two of them, a restart; the network of `lan-ip` on a VLAN; malformed
+  requests, a relay, a flood; the text of the file, what is read from it
+  and what a restarted router does with it; the metrics. Thirty-three
+  rules were taken out one at a time and the tests run again: each time at
+  least one check failed.
+- `tests/e2e-lan-dhcp.sh`, through the kernel, with busybox `udhcpc` as
+  the hosts on a bridge in front of the router's TAP device: a host gets
+  an address of the range with everything it should be told, reaches
+  the router and the Internet; a host of the configuration gets its own;
+  a host that names an address, asks for answers to everyone and sends
+  no identifier gets the one it named; `natrouter ctl leases` and the
+  file list them; a renewal, a release and a new request keep the
+  address; a router that starts again reads the file, confirms a host
+  that renews and gives a host that starts over the address it had; and
+  with a range of two addresses, one of them in use by a host that set
+  it by hand, the first host gets the other one, the second gets none,
+  and the router says both; and with a second network on VLAN 20 (the
+  hosts on a VLAN interface, the bridge passing the tagged frames), each
+  host gets the address, gateway and DNS server of its own network, a
+  host of the configuration its own on the VLAN, a renewal is answered
+  there, and the leases of both networks survive a restart. 72 checks,
+  about 25 seconds.
+- Not verified: anything on the X710 (a frame to everyone on a real card
+  should reach a worker like any other, but it has not been seen
+  there). Clients other than busybox's and the tests' own: Windows,
+  Android, iOS, a printer, a PXE boot. A network with a second DHCP
+  server. A range of thousands of addresses (the search for a free one
+  is linear, and the copy for the main lcore is the whole list). The
+  dashboard has no panel for it.
+- Not built: a relay or requests from one; BOOTP; DHCPv6 for the hosts
+  (addresses or DNS servers: the advertisements carry no DNS server
+  either); a DNS resolver or cache in the router, and with it names for
+  the hosts it gave addresses to; classless static routes (option 121)
+  as a ready-made key, though `opt=121=hex:...` sends it; different
+  options for different hosts; a change of the reserved hosts while the
+  router runs; the leases given back or ended through the control
+  socket.
 
 ### The packet path of a burst
 
@@ -2738,7 +2979,10 @@ gives them (section 3, "Addresses from the provider").
   key, so an option can adjust what the file says (`--uplink "lte
   priority=1"`). A LAN network names its port the same way (`lan-net
   20=192.168.20.1/24 port=2`). The roles of the ports are not a setting:
-  they follow from which networks and uplinks name them.
+  they follow from which networks and uplinks name them. `lan-dhcp` works
+  as `uplink` does: the name of a LAN network, then `key=value` words,
+  and a later line for the same network changes it key by key (`opt=`
+  adds; `--lan-dhcp "lan off"` turns off what the file turned on).
 - Lines named `eal` carry EAL options (lcores, devices, memory), so that
   one file describes a whole run. The EAL must start before the settings
   can be applied (a port given by device name is looked up in it), so
@@ -2859,6 +3103,12 @@ end-to-end test through kernel network namespaces and TAP devices):
   TAP devices. Never on hardware (it needs three ports), never with a
   real switch or a Windows host (item 13 below).
 
+- a DHCP server for the LAN networks, 2026-12-14 (section 3, "A DHCP
+  server for the LAN networks", amendment 25, with what was verified):
+  unit tests and `tests/e2e-lan-dhcp.sh` with real clients, on TAP
+  devices. Never on hardware, never with the hosts of a real house
+  (item 14 below).
+
 - the addresses of an uplink from the provider, 2026-12-13: IPv4 by
   DHCP, the LAN prefix by DHCPv6 prefix delegation, the IPv6 gateway from
   its advertisement, with the MAC address of the port, the options sent
@@ -2932,9 +3182,14 @@ end-to-end test through kernel network namespaces and TAP devices):
   setting up its queues. That is before any worker runs, so before any
   sleep, and the two sections pass when started alone; but whether the
   test failed this way before the change was not checked (no run of the
-  test with `idle-sleep 0` or with the build before it). To do: that
-  comparison, and make `start_router` wait for the router's line
-  `dpdk-nat-router: ...` before it moves the devices. On the X710: the
+  test with `idle-sleep 0` or with the build before it). Settled on
+  2026-12-14 in the test: that day two runs of two lost a router this
+  way, and `start_router` now waits for the router's line
+  `dpdk-nat-router: ...` and pauses the router while its devices move,
+  as the later tests always did. Three whole runs in a row then passed,
+  142 checks each. The comparison was never made, and why the race was
+  lost more often that day (the build with the DHCP server, or a busier
+  machine) was not looked into: it was the test's race either way. On the X710: the
   two live tests passed with the sleep on (2026-12-13, section 3, "Idle
   sleep"). Not done: `tests/systemd-test.sh`, and a measurement of
   power.
@@ -3243,11 +3498,23 @@ Not built yet, in the order I would do them:
    for a flow without a session; a half of a flow between LAN networks
    that remembers the port as a session does; IPv6 by the second port
    (an advertisement from each port for the one prefix, and the same
-   memory in the IPv6 sessions); a DHCP server, or at least the second
-   gateway in what an existing one hands out (option 121), since without
-   one every host is told of the second gateway by hand; link
-   aggregation proper (802.3ad), which is the other answer to the same
-   wish and needs the switch's part.
+   memory in the IPv6 sessions); what real hosts do with the two
+   gateways the DHCP server now tells them (built 2026-12-14: most use
+   the first and keep the second as a spare, which shares the hosts and
+   not the flows of one host; classless routes, option 121, would let a
+   host use both at once); link aggregation proper (802.3ad), which is
+   the other answer to the same wish and needs the switch's part.
+14. **The DHCP server, what remains** (built 2026-12-14, on TAP devices
+   only). First on the X710 with the hosts of the house behind it, the
+   provider's box no longer answering them: phones, a Windows machine, a
+   printer, each seen to get and to renew a lease, and the leases
+   surviving a restart of the service (`lan-dhcp-leases` in
+   `/var/lib/natrouter`). Then, in the order I would take them: a panel
+   and an alert for a range that is nearly full; the DNS servers for
+   IPv6 hosts (the RDNSS option of the advertisements), which belongs
+   with this even though it is not DHCP; names for the hosts, which
+   needs a small DNS answerer in the router; the reserved hosts and the
+   leases through the control socket; a relay.
 
 ## 9. Operation
 

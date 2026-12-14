@@ -19,6 +19,7 @@
 
 #include <rte_ethdev.h>
 
+#include "config.hpp"
 #include "stats.hpp"
 
 namespace nr {
@@ -83,6 +84,7 @@ struct MetricsInput {
     uint32_t up_mask = ~0u;                        // with several uplinks: the ones found alive (Shared::up_mask)
     uint32_t mbufs_in_use = 0, mbufs_total = 0;
     uint64_t shaper_sleep_ns = 0;                  // Shared::shaper_sleep_ns
+    uint32_t dhcp_leases[MAX_LAN] = {};            // per LAN network with a DHCP server: the leases that run
     std::vector<std::pair<std::string, std::string>> resource;
     uint64_t start_ns = 0, now_ns = 0;             // Unix time
 };

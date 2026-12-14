@@ -112,10 +112,10 @@ struct Harness {
                 std::snprintf(name, sizeof name, "t%u_%u_%u", inst, a, b);
                 sh.handoff[a][b] = rte_ring_create(name, 256, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
             }
-        if (c.dyn) {  // what the provider answers the router itself, from any worker to worker 0
+        if (c.dyn || c.dhcpd) {  // to worker 0 from any worker: what the provider answers the router, what the hosts ask its DHCP server
             char name[32];
             std::snprintf(name, sizeof name, "t%u_ctl", inst);
-            sh.ctl = rte_ring_create(name, 64, SOCKET_ID_ANY, RING_F_SC_DEQ);
+            sh.ctl = rte_ring_create(name, c.dhcpd ? 1024 : 64, SOCKET_ID_ANY, RING_F_SC_DEQ);
         }
         for (unsigned i = 0; i < nw; i++) w.push_back(std::make_unique<Worker>(i, sh, SOCKET_ID_ANY));
         // The public ports are chosen at random, under a key that is new at
@@ -214,6 +214,7 @@ struct Harness {
         ControlHooks k;
         k.apply = [this](RuleSet& next) { return take(next); };
         k.stats = [] { return std::string("the statistics\n"); };
+        k.clock = [this] { return now; };
         return control_exec(sh, line, k);
     }
     // The workers look at their sessions again until all have been seen, a millisecond at a time.
@@ -6973,7 +6974,7 @@ static void test_saved_leases() {
         CHECK(h.w[0]->dhcp4(0).state == Dhcp4::BOUND && !h.w[0]->dhcp4(0).saved.addr && h.w[0]->dhcp4(0).server == SRV);
         CHECK(has_event(h.events(), "uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 3600 s"));
         // What the file is to have now: the lease as renewed.
-        CHECK(h.sh.lease_gen.load() == 1 && h.sh.leases.v4[0] == (Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 3600000}));
+        CHECK(h.sh.lease_gen.load() == 1 && h.sh.leases.v4[0] == (Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 3600000, {IP4(9, 9, 9, 9), 0, 0}}));
         h.clear();
         h.in(1, gw_arp(h, 0));
         CHECK(nat_round(h, LEASED, 20, 7000) == 20);
@@ -10454,6 +10455,1127 @@ static void test_twin_lans() {
     }
 }
 
+// ---- the DHCP server of the LAN networks ----------------------------------------
+
+enum : uint8_t { DECLINE = 4, RELEASE = 7, INFORM = 8 };
+static std::vector<const char*> srv_args(std::initializer_list<const char*> more = {"--lan-dhcp", "lan dns=9.9.9.9,1.1.1.1"}) {
+    std::vector<const char*> a{"--lan-ip", "192.168.10.1/24", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1",
+                               "--max-sessions", "4096"};
+    a.insert(a.end(), more);
+    return a;
+}
+#define BLOB250 "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+static void srv(Config& c) { must(conf(c, srv_args()), "srv"); }
+static void srv_now(Config& c) { must(conf(c, srv_args({"--lan-dhcp", "lan dns=9.9.9.9 probe=0"})), "srv_now"); }
+
+// What the router's DHCP server sent, taken apart. tci is the tag it left with (-1: none).
+struct Served {
+    uint8_t type = 0;
+    uint16_t port = 0;
+    int tci = -1;    // the VLAN tag (the inner one of two)
+    int outer = -1;  // the outer tag of two
+    uint32_t xid = 0;
+    bool bcast = false;
+    unsigned ip_len = 0;
+    rte_be32_t sip = 0, dip = 0, yi = 0, ci = 0;
+    rte_ether_addr smac{}, dmac{}, chaddr{};
+    Opts opt;
+};
+// The answers of the server among what the router sent since the last clear(): whole, with right checksums.
+static std::vector<Served> served(Harness& h) {
+    std::vector<Served> v;
+    for (Out& o : h.out) {
+        const uint8_t* d0 = rte_pktmbuf_mtod(o.m, const uint8_t*);
+        unsigned off = g16(d0 + 12) == 0x88a8 ? 4 : 0;
+        if (g16(d0 + 12 + off) == RTE_ETHER_TYPE_VLAN) off += 4;
+        if (g16(d0 + 12 + off) != RTE_ETHER_TYPE_IPV4 || d0[14 + off + IPH_PROTO] != IPPROTO_UDP || g16(d0 + 14 + off + 20) != 67)
+            continue;
+        Served s;
+        s.port = o.port;
+        if (etype(o.m) == 0x88a8) s.outer = pop(o.m, 0x88a8);
+        if (etype(o.m) == RTE_ETHER_TYPE_VLAN) s.tci = pop(o.m);
+        const uint8_t* ip = iph(o.m);
+        const uint8_t* b = l4h(o.m) + 8;
+        const unsigned blen = g16(l4h(o.m) + 4) - 8u;
+        if (ip[0] != 0x45 || !csums_ok(o.m) || dport(o.m) != 68 || blen < 300 || 14 + 20 + 8 + blen != rte_pktmbuf_pkt_len(o.m) ||
+            g16(ip + IPH_TOTLEN) != 20 + 8 + blen || b[0] != 2 || b[1] != 1 || b[2] != 6 || g32(b + 236) != 0x63825363)
+            continue;
+        s.ip_len = 20 + 8 + blen;
+        s.sip = src(o.m);
+        s.dip = dst(o.m);
+        s.smac = esrc(o.m);
+        s.dmac = edst(o.m);
+        s.xid = g32(b + 4);
+        s.bcast = b[10] & 0x80;
+        s.ci = ld32(b + 12);
+        s.yi = ld32(b + 16);
+        std::memcpy(s.chaddr.addr_bytes, b + 28, 6);
+        bool end = false;
+        for (unsigned o2 = 240; o2 < blen && !end;) {
+            if (b[o2] == 0) { o2++; continue; }
+            if (b[o2] == 255) { end = true; break; }
+            if (o2 + 2 > blen || o2 + 2 + b[o2 + 1] > blen) break;
+            s.opt.push_back({b[o2], Bytes(b + o2 + 2, b + o2 + 2 + b[o2 + 1])});
+            o2 += 2 + b[o2 + 1];
+        }
+        if (const Bytes* t = opt_of(s.opt, 53); end && t && t->size() == 1) s.type = (*t)[0];
+        else continue;
+        v.push_back(s);
+    }
+    return v;
+}
+// What a host of the LAN sends the server: from `sip` (0.0.0.0 when it has no
+// address) to everyone, or to the router when `to` is given.
+struct Ask {
+    uint8_t type = DISCOVER;
+    uint8_t mac = 0x40;       // the host: MAC(mac)
+    uint32_t xid = 0x1234;
+    Opts opt;
+    rte_be32_t ciaddr = 0, sip = 0, to = 0, giaddr = 0;
+    bool bcast = false;
+    bool group = false;       // the hardware address in the message is one of a group
+    bool everyone = false;    // the frame is sent to everyone whatever `to` says
+    uint8_t op = 1;
+    uint32_t cookie = 0x63825363;
+};
+static rte_mbuf* mk_ask(Harness& h, const Ask& a) {
+    Bytes b(240, 0);
+    b[0] = a.op; b[1] = 1; b[2] = 6;
+    put<uint32_t>(&b[4], rte_cpu_to_be_32(a.xid));
+    if (a.bcast) b[10] = 0x80;
+    put(&b[12], a.ciaddr);
+    put(&b[24], a.giaddr);
+    std::memcpy(&b[28], MAC(a.mac).addr_bytes, 6);
+    if (a.group) b[28] |= 1;
+    put<uint32_t>(&b[236], rte_cpu_to_be_32(a.cookie));
+    auto add = [&b](unsigned code, const Bytes& v) {
+        b.push_back(static_cast<uint8_t>(code));
+        b.push_back(static_cast<uint8_t>(v.size()));
+        b.insert(b.end(), v.begin(), v.end());
+    };
+    add(53, {a.type});
+    for (auto& o : a.opt) add(o.first, o.second);
+    b.push_back(255);
+    Bytes l4(8 + b.size());
+    put<uint16_t>(&l4[0], RTE_BE16(68));
+    put<uint16_t>(&l4[2], RTE_BE16(67));
+    put<uint16_t>(&l4[4], rte_cpu_to_be_16(static_cast<uint16_t>(l4.size())));
+    std::memcpy(&l4[8], b.data(), b.size());
+    rte_mbuf* m = mk_ip(h, LAN, a.mac, a.sip, a.to ? a.to : 0xffffffff, IPPROTO_UDP, l4.data(), static_cast<unsigned>(l4.size()));
+    put<uint16_t>(l4h(m) + UDP_CSUM, rte_ipv4_udptcp_cksum(reinterpret_cast<rte_ipv4_hdr*>(iph(m)), l4h(m)));
+    if (!a.to || a.everyone) rte_pktmbuf_mtod(m, rte_ether_hdr*)->dst_addr = BROADCAST;
+    return m;
+}
+// Through the simulated NIC, then worker 0's round: the answers are in h.out. Returns the worker that received it.
+static unsigned ask(Harness& h, const Ask& a) {
+    const unsigned q = nic_rx(h, LAN, mk_ask(h, a));
+    h.step();
+    return q;
+}
+// A host without an address gets one: DISCOVER, the wait for the probe, OFFER,
+// REQUEST, ACK. Returns the address, or 0 when any step went wrong.
+static rte_be32_t join(Harness& h, uint8_t mac, Opts more = {}) {
+    h.clear();
+    Ask a;
+    a.mac = mac;
+    a.xid = 0x5000u + mac;
+    a.opt = more;
+    ask(h, a);
+    if (served(h).empty()) jump(h, 600);
+    const auto off = served(h);
+    if (off.size() != 1 || off[0].type != OFFER || !off[0].yi) { h.clear(); return 0; }
+    h.clear();
+    a.type = REQUEST;
+    a.opt = more;
+    a.opt.push_back({54, ip_bytes(off[0].sip)});
+    a.opt.push_back({50, ip_bytes(off[0].yi)});
+    ask(h, a);
+    const auto ack = served(h);
+    h.clear();
+    return ack.size() == 1 && ack[0].type == ACK && ack[0].yi == off[0].yi ? ack[0].yi : rte_be32_t{0};
+}
+// A host's message as LAN network `net` receives it: with the tags of that
+// network, on its port; then worker 0's round.
+static void ask_on(Harness& h, unsigned net, const Ask& a) {
+    rte_mbuf* m = mk_ask(h, a);
+    const Net& n = h.sh.cfg.lan[net];
+    if (a.to && !a.everyone) rte_pktmbuf_mtod(m, rte_ether_hdr*)->dst_addr = h.sh.mac[n.port];
+    if (n.tag.vid) m = tagged(m, n.tag.vid);
+    if (n.tag.outer) m = tagged(m, n.tag.outer, 0, 0x88a8);
+    m->port = n.dev;
+    h.in(0, m);
+    h.step();
+}
+// The one frame the router sent is a question by ARP: for which address, and with which tag (-1: none)?
+static rte_be32_t arp_asked(Harness& h, int& tci) {
+    tci = -1;
+    if (h.out.size() != 1) return 0;
+    rte_mbuf* m = h.out[0].m;
+    if (etype(m) == RTE_ETHER_TYPE_VLAN) tci = pop(m);
+    if (etype(m) != RTE_ETHER_TYPE_ARP) return 0;
+    return ld32(&rte_pktmbuf_mtod_offset(m, rte_arp_hdr*, 14)->arp_data.arp_tip);
+}
+static WorkerStats srv_stats(Harness& h) {
+    WorkerStats t;
+    for (auto& x : h.w) {
+        t.dhcpd_rx += x->st.dhcpd_rx; t.dhcpd_tx += x->st.dhcpd_tx; t.dhcpd_nak += x->st.dhcpd_nak;
+        t.dhcpd_drop += x->st.dhcpd_drop; t.dhcpd_full += x->st.dhcpd_full; t.dhcpd_conflict += x->st.dhcpd_conflict;
+        t.handoff += x->st.handoff; t.arp_req_tx += x->st.arp_req_tx; t.not_for_us += x->st.not_for_us;
+        t.spoof += x->st.spoof; t.wrong_vlan += x->st.wrong_vlan;
+    }
+    return t;
+}
+static unsigned host_byte(rte_be32_t a) { return rte_be_to_cpu_32(a) & 0xff; }
+
+static void test_dhcp_server() {
+    const rte_be32_t MASK24 = IP4(255, 255, 255, 0);
+    {   // The settings.
+        Config c;
+        CHECK(conf(c, srv_args({"--lan-dhcp", "lan"})));
+        const DhcpServer& d = c.dhcp_srv[0];
+        CHECK(c.dhcpd && d.on && d.first == IP4(192, 168, 10, 128) && d.last == IP4(192, 168, 10, 254) && d.lease_s == 43200 &&
+              d.dns_from == DhcpServer::DNS_NONE && d.routers.empty() && !d.no_router && d.authoritative && d.probe_ms == 500);
+        CHECK(conf(c, srv_args({"--lan-dhcp", "lan range=192.168.10.100-192.168.10.199 lease=24h dns=9.9.9.9,1.1.1.1 "
+                                              "router=192.168.10.254 domain=home.example opt=42=ip:192.168.10.5 opt=26=hex:05dc "
+                                              "probe=0 authoritative=off",
+                                "--lan-dhcp-host", "02:00:00:00:aa:77 192.168.10.5 printer", "--lan-dhcp-leases", "/tmp/x"})));
+        const DhcpServer& e = c.dhcp_srv[0];
+        CHECK(e.first == IP4(192, 168, 10, 100) && e.last == IP4(192, 168, 10, 199) && e.lease_s == 86400 && e.dns.size() == 2 &&
+              e.dns[1] == IP4(1, 1, 1, 1) && e.dns_from == DhcpServer::DNS_GIVEN && e.routers.size() == 1 && e.domain == "home.example" &&
+              e.opts.size() == 2 && e.opts[0].code == 42 && e.opts[0].data == ip_bytes(IP4(192, 168, 10, 5)) && e.probe_ms == 0 &&
+              !e.authoritative && e.hosts.size() == 1 && e.hosts[0].ip == IP4(192, 168, 10, 5) && e.hosts[0].name == "printer" &&
+              c.dhcpd_leases == "/tmp/x");
+        // A second line for the network changes its keys; "off" turns the server off again.
+        CHECK(conf(c, srv_args({"--lan-dhcp", "lan lease=30m", "--lan-dhcp", "lan dns=none lease=90"})) && c.dhcp_srv[0].lease_s == 90 &&
+              c.dhcp_srv[0].dns_from == DhcpServer::DNS_NONE);
+        CHECK(conf(c, srv_args({"--lan-dhcp", "lan lease=2d", "--lan-dhcp", "lan off"})) && !c.dhcpd && !c.dhcp_srv[0].on);
+        // The servers the provider names, when there is a provider to name some.
+        CHECK(conf(c, {"--lan-ip", "192.168.10.1/24", "--wan-ip", "dhcp", "--lan-dhcp", "lan"}) &&
+              c.dhcp_srv[0].dns_from == DhcpServer::DNS_UPLINK);
+        CHECK(!conf(c, srv_args({"--lan-dhcp", "lan dns=uplink"})));
+        // On a network of its own VLAN, by its name; a /28.
+        CHECK(conf(c, srv_args({"--lan-net", "20=192.168.20.1/28 name=iot", "--lan-dhcp", "iot"})) && !c.dhcp_srv[0].on &&
+              c.dhcp_srv[1].on && c.dhcp_srv[1].first == IP4(192, 168, 20, 8) && c.dhcp_srv[1].last == IP4(192, 168, 20, 14));
+        // A large subnet: its last 65535 addresses, which is the most a range may have; a small one: what there is.
+        CHECK(conf(c, {"--lan-ip", "10.0.0.1/8", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--lan-dhcp", "lan"}) &&
+              c.dhcp_srv[0].first == IP4(10, 255, 0, 0) && c.dhcp_srv[0].last == IP4(10, 255, 255, 254) && c.dhcp_capacity(0) == 65535);
+        CHECK(!conf(c, {"--lan-ip", "10.0.0.1/8", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--lan-dhcp",
+                        "lan range=10.1.0.0-10.2.0.0"}));
+        CHECK(conf(c, {"--lan-ip", "192.168.10.1/30", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--lan-dhcp", "lan"}) &&
+              c.dhcp_srv[0].first == IP4(192, 168, 10, 2) && c.dhcp_srv[0].last == IP4(192, 168, 10, 2) && c.dhcp_capacity(0) == 1);
+        // A network on a VLAN without a name of its own is named after the VLAN.
+        CHECK(conf(c, srv_args({"--lan-net", "20=192.168.20.1/24", "--lan-dhcp", "vlan20 lease=1h"})) && !c.dhcp_srv[0].on &&
+              c.dhcp_srv[1].on && c.dhcp_srv[1].lease_s == 3600);
+        CHECK(!conf(c, srv_args({"--lan-net", "20=192.168.20.1/24", "--lan-dhcp", "20"})));
+        for (const char* bad : {"nowhere", "lan range=192.168.11.10-192.168.11.20", "lan range=192.168.10.50-192.168.10.40",
+                                "lan range=192.168.10.0-192.168.10.20", "lan range=192.168.10.200-192.168.10.255", "lan range=192.168.10.5",
+                                "lan lease=59", "lan lease=366d", "lan lease=1w", "lan dns=1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5",
+                                "lan dns=", "lan router=192.168.11.1", "lan router=192.168.10.255", "lan domain=bad_name!",
+                                "lan opt=53=hex:05", "lan opt=6=ip:1.1.1.1", "lan opt=300=hex:00", "lan opt=42=ip:nothing",
+                                "lan opt=42", "lan probe=3001", "lan authoritative=maybe", "lan speed=fast", ""})
+            CHECK(!conf(c, srv_args({"--lan-dhcp", bad})));
+        for (const char* bad : {"02:00:00:00:aa:77", "02:00:00:00:aa:77 192.168.11.5", "02:00:00:00:aa:77 192.168.10.1",
+                                "02:00:00:00:aa:77 192.168.10.255", "02:00:00:00:aa:77 192.168.10.0", "nobody 192.168.10.5",
+                                "ff:ff:ff:ff:ff:ff 192.168.10.5", "02:00:00:00:aa:77 192.168.10.5 a/b"})
+            CHECK(!conf(c, srv_args({"--lan-dhcp", "lan", "--lan-dhcp-host", bad})));
+        CHECK(!conf(c, srv_args({"--lan-dhcp", "lan", "--lan-dhcp-host", "02:00:00:00:aa:77 192.168.10.5", "--lan-dhcp-host",
+                                 "02:00:00:00:aa:78 192.168.10.5"})));
+        CHECK(!conf(c, srv_args({"--lan-dhcp", "lan", "--lan-dhcp-host", "02:00:00:00:aa:77 192.168.10.5", "--lan-dhcp-host",
+                                 "02:00:00:00:aa:77 192.168.10.6"})));
+        CHECK(!conf(c, srv_args({"--lan-dhcp-host", "02:00:00:00:aa:77 192.168.10.5"})));   // no server on that network
+        CHECK(!conf(c, srv_args({"--lan-dhcp-leases", "/tmp/x"})));                         // no server at all
+        // A subnet on two ports is served once: by the first of its networks.
+        CHECK(conf(c, twin_args({"--lan-dhcp", "lan"})) && c.dhcp_srv[0].on);
+        CHECK(!conf(c, twin_args({"--lan-dhcp", "lan2"})));
+    }
+    {   // A host gets its address: the whole exchange on four workers, through the simulated NIC.
+        Harness h(4, false, 1024, 65535, true, srv);
+        const Config& c = h.sh.cfg;
+        CHECK(h.w[0]->dhcpd() && h.w[0]->dhcpd()->pool.size() == 1 && h.w[0]->dhcpd()->pool[0].range.size() == 127);
+        Ask a;
+        a.opt = {{12, Bytes{'l', 'a', 'p', 't', 'o', 'p'}}, {55, Bytes{1, 3, 6}}};
+        const unsigned q = ask(h, a);
+        // Before the offer, the address is asked for by ARP: nobody may have it.
+        CHECK(served(h).empty() && h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP && srv_stats(h).arp_req_tx == 1);
+        const rte_be32_t asked = h.out.size() == 1 ? ld32(&rte_pktmbuf_mtod_offset(h.out[0].m, rte_arp_hdr*, 14)->arp_data.arp_tip) : 0;
+        CHECK(host_byte(asked) >= 128 && host_byte(asked) <= 254 && c.lan[0].has(asked));
+        h.clear();
+        jump(h, 400);
+        CHECK(served(h).empty());
+        jump(h, 100);
+        auto off = served(h);
+        CHECK(off.size() == 1 && h.out.size() == 1);
+        if (off.size() != 1) return;
+        const Served& o = off[0];
+        // To the host at its MAC address and the address it is being given: it did not ask for a broadcast.
+        CHECK(o.type == OFFER && o.port == 0 && o.yi == asked && o.xid == 0x1234 && o.sip == LAN_IP && o.dip == asked &&
+              same_mac(o.dmac, MAC(0x40)) && same_mac(o.smac, h.sh.mac[0]) && same_mac(o.chaddr, MAC(0x40)) && !o.bcast && o.ci == 0);
+        CHECK(opt_is(o.opt, 54, ip_bytes(LAN_IP)) && opt_is(o.opt, 51, u32_bytes(43200)) && opt_is(o.opt, 58, u32_bytes(21600)) &&
+              opt_is(o.opt, 59, u32_bytes(37800)) && opt_is(o.opt, 1, ip_bytes(MASK24)) && opt_is(o.opt, 3, ip_bytes(LAN_IP)) &&
+              opt_is(o.opt, 6, cat(ip_bytes(IP4(9, 9, 9, 9)), ip_bytes(IP4(1, 1, 1, 1)))) &&
+              opt_is(o.opt, 28, ip_bytes(IP4(192, 168, 10, 255))) && !opt_of(o.opt, 15));
+        h.clear();
+        // It asks for what was offered, to everyone: the other servers of the network learn its choice.
+        a.type = REQUEST;
+        a.opt.push_back({54, ip_bytes(LAN_IP)});
+        a.opt.push_back({50, ip_bytes(asked)});
+        ask(h, a);
+        auto ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].yi == asked && ack[0].dip == asked && same_mac(ack[0].dmac, MAC(0x40)) &&
+              opt_is(ack[0].opt, 51, u32_bytes(43200)) && opt_is(ack[0].opt, 3, ip_bytes(LAN_IP)));
+        CHECK(has_event(h.events(), ("DHCP server, lan: 192.168.10." + std::to_string(host_byte(asked)) +
+                                     " to 02:00:00:00:aa:40 (laptop), lease 43200 s").c_str()));
+        const WorkerStats t = srv_stats(h);
+        // A request the NIC gave to another worker than worker 0 was handed over, and counted as such.
+        CHECK(t.dhcpd_rx == 2 && t.dhcpd_tx == 2 && t.dhcpd_nak == 0 && t.dhcpd_drop == 0 && t.handoff == (q ? 2u : 0u) &&
+              h.total().rss_mismatch == 0);
+        h.clear();
+        // The leases as the main lcore gets them: a second later at most.
+        CHECK(!h.sh.dhcpd_rows || h.sh.dhcpd_rows->empty());
+        jump(h, 1000);
+        jump(h, 1000);
+        CHECK(h.sh.dhcpd_rows && h.sh.dhcpd_rows->size() == 1 && h.sh.dhcpd_gen.load() >= 1);
+        if (h.sh.dhcpd_rows && h.sh.dhcpd_rows->size() == 1) {
+            const DhcpdRow& r = (*h.sh.dhcpd_rows)[0];
+            CHECK(r.net == 0 && r.ip == asked && same_mac(r.mac, MAC(0x40)) && r.name == "laptop" && !r.fixed &&
+                  r.id == std::string("\x01\x02\x00\x00\x00\xaa\x40", 7) && r.end == h.now - 2000 + 43200000);
+        }
+        // Half the lease later it renews: to the server itself, from its address. The answer goes to that address.
+        h.sh.neigh.learn(LAN, asked, MAC(0x40), h.now, true);
+        jump(h, 21600000);
+        h.clear();
+        Ask r;
+        r.type = REQUEST;
+        r.xid = 77;
+        r.ciaddr = r.sip = asked;
+        r.to = LAN_IP;
+        ask(h, r);
+        ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].yi == asked && ack[0].ci == asked && ack[0].dip == asked &&
+              same_mac(ack[0].dmac, MAC(0x40)) && ack[0].xid == 77 && opt_is(ack[0].opt, 51, u32_bytes(43200)));
+        CHECK(h.events().empty());  // a renewal is not news
+        h.clear();
+        jump(h, 2000);
+        CHECK(h.sh.dhcpd_rows && h.sh.dhcpd_rows->size() == 1 && (*h.sh.dhcpd_rows)[0].end == h.now - 2000 + 43200000);
+        // Its traffic is translated as any host's, and what it sends to port 67 of someone else is no business of the server.
+        h.clear();
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x40, asked, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && src(h.out[0].m) == WAN_IP && h.out[0].port == 1);
+        h.clear();
+        nic_rx(h, LAN, mk_udp(h, LAN, 0x40, asked, 68, R1, 67));
+        h.step();
+        CHECK(h.out.size() == 1 && h.out[0].port == 1 && srv_stats(h).dhcpd_rx == 3);
+        h.clear();
+        // The same host asks from the start again (it forgot): the same address, at once, the lease as it was.
+        a = Ask{};
+        ask(h, a);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].yi == asked && srv_stats(h).arp_req_tx == 1);
+        h.clear();
+        // A host that cannot take a frame to an address it does not have yet says so: answered to everyone.
+        Ask b;
+        b.mac = 0x41;
+        b.bcast = true;
+        ask(h, b);
+        jump(h, 500);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].yi != asked && off[0].bcast && off[0].dip == 0xffffffff &&
+              same_mac(off[0].dmac, BROADCAST) && same_mac(off[0].chaddr, MAC(0x41)));
+        h.clear();
+        CHECK(ends_ok(h.ctl("leases")) && h.ctl("leases").find("02:00:00:00:aa:40  laptop  ") != std::string::npos);
+    }
+    {   // Without the question by ARP (probe=0) the offer comes at once; the address a host names is its own when free.
+        Harness h(1, false, 1024, 65535, true, srv_now);
+        Ask a;
+        a.opt = {{50, ip_bytes(IP4(192, 168, 10, 200))}};
+        ask(h, a);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].yi == IP4(192, 168, 10, 200) && srv_stats(h).arp_req_tx == 0);
+        h.clear();
+        // Another host names the same one: it is offered, so not free.
+        Ask b;
+        b.mac = 0x41;
+        b.opt = {{50, ip_bytes(IP4(192, 168, 10, 200))}};
+        ask(h, b);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].yi != IP4(192, 168, 10, 200) && host_byte(off[0].yi) >= 128);
+        const rte_be32_t second = off.size() == 1 ? off[0].yi : 0;
+        h.clear();
+        // One names an address outside the range, and the router's: neither is given.
+        for (rte_be32_t want : {IP4(192, 168, 10, 50), LAN_IP, IP4(10, 0, 0, 1)}) {
+            Ask x;
+            x.mac = 0x42;
+            x.opt = {{50, ip_bytes(want)}};
+            ask(h, x);
+            off = served(h);
+            CHECK(off.size() == 1 && off[0].yi != want && host_byte(off[0].yi) >= 128 && h.sh.cfg.lan[0].has(off[0].yi));
+            h.clear();
+        }
+        // A REQUEST for an address that was not offered to that host is refused, to everyone.
+        b.type = REQUEST;
+        b.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(IP4(192, 168, 10, 200))}};
+        ask(h, b);
+        auto nak = served(h);
+        CHECK(nak.size() == 1 && nak[0].type == NAK && nak[0].yi == 0 && nak[0].dip == 0xffffffff && same_mac(nak[0].dmac, BROADCAST) &&
+              opt_is(nak[0].opt, 54, ip_bytes(LAN_IP)) && !opt_of(nak[0].opt, 51) && !opt_of(nak[0].opt, 3) && srv_stats(h).dhcpd_nak == 1);
+        h.clear();
+        // The host took the offer of another server: nothing is said, and ours is free again.
+        b.opt = {{54, ip_bytes(IP4(192, 168, 10, 9))}, {50, ip_bytes(IP4(192, 168, 10, 77))}};
+        ask(h, b);
+        CHECK(served(h).empty());
+        Ask x;
+        x.mac = 0x43;
+        x.opt = {{50, ip_bytes(second)}};
+        ask(h, x);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].yi == second);
+        h.clear();
+        // A lease shorter than the network's, when the host asks for less; never longer.
+        Ask s;
+        s.mac = 0x44;
+        s.opt = {{51, u32_bytes(600)}};
+        ask(h, s);
+        off = served(h);
+        CHECK(off.size() == 1 && opt_is(off[0].opt, 51, u32_bytes(600)) && opt_is(off[0].opt, 58, u32_bytes(300)));
+        h.clear();
+        s.opt = {{51, u32_bytes(999999)}};
+        ask(h, s);
+        off = served(h);
+        CHECK(off.size() == 1 && opt_is(off[0].opt, 51, u32_bytes(43200)));
+        h.clear();
+        // An offer nobody takes lapses after a minute: the address is anyone's again.
+        Ask y;
+        y.mac = 0x45;
+        y.opt = {{50, ip_bytes(IP4(192, 168, 10, 200))}};
+        jump(h, 61000);
+        h.clear();
+        ask(h, y);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].yi == IP4(192, 168, 10, 200));
+    }
+    {   // Someone uses the address without a lease and answers the question: it is left alone, the host gets another.
+        Harness h(2, false, 1024, 65535, true, srv);
+        Ask a;
+        ask(h, a);
+        CHECK(h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP);
+        const rte_be32_t first = h.out.size() == 1 ? ld32(&rte_pktmbuf_mtod_offset(h.out[0].m, rte_arp_hdr*, 14)->arp_data.arp_tip) : 0;
+        h.clear();
+        h.advance(100);
+        h.in(1, mk_arp(first, LAN_IP, 0x77));  // the one that has it speaks to the router
+        h.clear();
+        jump(h, 400);
+        // No offer of that address: the next one is asked about.
+        CHECK(served(h).empty() && h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP && srv_stats(h).dhcpd_conflict == 1);
+        const rte_be32_t next = h.out.size() == 1 ? ld32(&rte_pktmbuf_mtod_offset(h.out[0].m, rte_arp_hdr*, 14)->arp_data.arp_tip) : 0;
+        CHECK(next && next != first && has_event(h.events(), "is used by 02:00:00:00:aa:77, which has no lease for it"));
+        h.clear();
+        jump(h, 500);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].yi == next && off[0].xid == 0x1234);
+        h.clear();
+        // The host itself answering for the address (it still had it configured) is no conflict.
+        Ask b;
+        b.mac = 0x50;
+        b.opt = {{51, u32_bytes(900)}};
+        ask(h, b);
+        const rte_be32_t mine = h.out.size() == 1 ? ld32(&rte_pktmbuf_mtod_offset(h.out[0].m, rte_arp_hdr*, 14)->arp_data.arp_tip) : 0;
+        h.clear();
+        h.in(0, mk_arp(mine, LAN_IP, 0x50));
+        h.clear();
+        jump(h, 500);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].yi == mine && srv_stats(h).dhcpd_conflict == 1 && opt_is(off[0].opt, 51, u32_bytes(900)));
+        h.clear();
+        // Ten minutes later the first address may be given again.
+        jump(h, 600000);
+        h.clear();
+        Ask z;
+        z.mac = 0x51;
+        z.opt = {{50, ip_bytes(first)}};
+        ask(h, z);
+        CHECK(h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              ld32(&rte_pktmbuf_mtod_offset(h.out[0].m, rte_arp_hdr*, 14)->arp_data.arp_tip) == first);
+    }
+    {   // DECLINE, RELEASE, and a lease that runs out.
+        Harness h(1, false, 1024, 65535, true, srv_now);
+        const rte_be32_t one = join(h, 0x40);
+        CHECK(one && has_event(h.events(), "to 02:00:00:00:aa:40, lease 43200 s"));
+        // The host found someone else with it.
+        Ask d;
+        d.type = DECLINE;
+        d.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(one)}};
+        ask(h, d);
+        CHECK(served(h).empty() && srv_stats(h).dhcpd_conflict == 1 && has_event(h.events(), "declines"));
+        const rte_be32_t two = join(h, 0x40);
+        CHECK(two && two != one);
+        // Nobody else gets the declined one for ten minutes, even by name.
+        Ask x;
+        x.mac = 0x41;
+        x.opt = {{50, ip_bytes(one)}};
+        ask(h, x);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].yi != one && off[0].yi != two);
+        h.clear();
+        // A host cannot give back what is someone else's.
+        const rte_be32_t three = join(h, 0x46);
+        h.events();
+        Ask thief;
+        thief.type = RELEASE;
+        thief.mac = 0x46;
+        thief.ciaddr = two;
+        thief.sip = three;
+        thief.to = LAN_IP;
+        thief.opt = {{54, ip_bytes(LAN_IP)}};
+        ask(h, thief);
+        CHECK(three && served(h).empty() && h.events().empty());
+        // Given back: the lease has run out, and the address is still what that host gets.
+        Ask r;
+        r.type = RELEASE;
+        r.ciaddr = r.sip = two;
+        r.to = LAN_IP;
+        r.opt = {{54, ip_bytes(LAN_IP)}};
+        h.sh.neigh.learn(LAN, two, MAC(0x40), h.now, true);
+        ask(h, r);
+        CHECK(served(h).empty() && has_event(h.events(), "gives 192.168.10."));
+        jump(h, 2000);
+        unsigned run_out = 0, running = 0;
+        if (h.sh.dhcpd_rows)
+            for (const DhcpdRow& x2 : *h.sh.dhcpd_rows) {
+                if (x2.ip == two && x2.end <= h.now) run_out++;
+                if (x2.ip == three && x2.end > h.now) running++;
+            }
+        CHECK(h.sh.dhcpd_rows && h.sh.dhcpd_rows->size() == 2 && run_out == 1 && running == 1);
+        CHECK(h.ctl("leases").find("ran out") != std::string::npos);
+        CHECK(join(h, 0x40) == two && has_event(h.events(), "lease 43200 s"));
+        // A lease that ran out: a renewal that comes late is still granted, nobody took the address.
+        jump(h, 43200000 + 5000);
+        h.clear();
+        Ask late;
+        late.type = REQUEST;
+        late.ciaddr = late.sip = two;
+        late.to = LAN_IP;
+        ask(h, late);
+        auto ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].yi == two && has_event(h.events(), "lease 43200 s"));
+    }
+    {   // A range of three addresses: the fourth host gets none until a lease has run out, then the oldest one.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-dhcp", "lan range=192.168.10.10-192.168.10.12 probe=0 lease=1h"})), "three");
+        });
+        CHECK(h.w[0]->dhcpd()->pool[0].range.size() == 3);
+        const rte_be32_t a1 = join(h, 0x40);
+        jump(h, 60000);
+        const rte_be32_t a2 = join(h, 0x41);
+        jump(h, 60000);
+        const rte_be32_t a3 = join(h, 0x42);
+        CHECK(a1 && a2 && a3 && a1 != a2 && a2 != a3 && a1 != a3 && host_byte(a1) >= 10 && host_byte(a1) <= 12);
+        h.events();
+        Ask x;
+        x.mac = 0x43;
+        ask(h, x);
+        CHECK(served(h).empty() && srv_stats(h).dhcpd_full == 1 && has_event(h.events(), "no address left to give to 02:00:00:00:aa:43"));
+        // It keeps asking: counted, said once a minute, and the range is not searched more than once a second.
+        ask(h, x);
+        jump(h, 2000);
+        ask(h, x);
+        CHECK(served(h).empty() && srv_stats(h).dhcpd_full == 3 && h.events().empty());
+        // The first lease runs out; the two others were renewed. The fourth host gets the first one's address.
+        jump(h, 1800000);
+        h.clear();
+        for (uint8_t mac : {uint8_t{0x41}, uint8_t{0x42}}) {
+            Ask r;
+            r.type = REQUEST;
+            r.mac = mac;
+            r.ciaddr = r.sip = mac == 0x41 ? a2 : a3;
+            r.to = LAN_IP;
+            h.sh.neigh.learn(LAN, r.sip, MAC(mac), h.now, true);
+            ask(h, r);
+        }
+        CHECK(served(h).size() == 2);
+        jump(h, 1800000);
+        h.clear();
+        CHECK(join(h, 0x43) == a1);
+        // The host that had it comes back and asks for it: refused, and it is left without until one runs out.
+        Ask old;
+        old.type = REQUEST;
+        old.opt = {{50, ip_bytes(a1)}};
+        ask(h, old);
+        auto nak = served(h);
+        CHECK(nak.size() == 1 && nak[0].type == NAK);
+    }
+    {   // A host that comes back with the address it remembers (no server named, option 50).
+        Harness h(1, false, 1024, 65535, true, srv_now);
+        const rte_be32_t one = join(h, 0x40);
+        Ask r;
+        r.type = REQUEST;
+        r.opt = {{50, ip_bytes(one)}};
+        ask(h, r);
+        auto ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].yi == one && ack[0].ci == 0 && ack[0].dip == one);
+        h.clear();
+        // A host the server never saw, with a free address of the range: the server lost its leases, the address is given.
+        Ask n;
+        n.type = REQUEST;
+        n.mac = 0x41;
+        n.opt = {{50, ip_bytes(IP4(192, 168, 10, 222))}};
+        ask(h, n);
+        ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].yi == IP4(192, 168, 10, 222));
+        h.clear();
+        // Someone else's address, one outside the range, one of another network: refused.
+        for (rte_be32_t want : {one, IP4(192, 168, 10, 50), IP4(10, 1, 2, 3)}) {
+            Ask x;
+            x.type = REQUEST;
+            x.mac = 0x42;
+            x.opt = {{50, ip_bytes(want)}};
+            ask(h, x);
+            auto nak = served(h);
+            CHECK(nak.size() == 1 && nak[0].type == NAK && same_mac(nak[0].dmac, BROADCAST));
+            h.clear();
+        }
+        // A host that has a lease and asks for another address than its own: refused, it starts anew.
+        r.opt = {{50, ip_bytes(IP4(192, 168, 10, 230))}};
+        ask(h, r);
+        CHECK(served(h).size() == 1 && served(h)[0].type == NAK);
+    }
+    {   // Not the only server of its network (authoritative=off): what it does not know of, it does not answer.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-dhcp", "lan probe=0 authoritative=off"})), "quiet");
+        });
+        const rte_be32_t one = join(h, 0x40);
+        CHECK(one);
+        for (rte_be32_t want : {IP4(192, 168, 10, 222), IP4(10, 1, 2, 3)}) {
+            Ask x;
+            x.type = REQUEST;
+            x.mac = 0x42;
+            x.opt = {{50, ip_bytes(want)}};
+            ask(h, x);
+            CHECK(served(h).empty());
+        }
+        // What it does know is answered as before, and so is a REQUEST that names it.
+        Ask r;
+        r.type = REQUEST;
+        r.opt = {{50, ip_bytes(one)}};
+        ask(h, r);
+        CHECK(served(h).size() == 1 && served(h)[0].type == ACK);
+        h.clear();
+        r.mac = 0x42;
+        r.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(IP4(192, 168, 10, 222))}};
+        ask(h, r);
+        CHECK(served(h).size() == 1 && served(h)[0].type == NAK);
+    }
+    {   // Hosts with an address of their own (lan-dhcp-host), inside the range and outside.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-dhcp", "lan range=192.168.10.10-192.168.10.12 dns=9.9.9.9", "--lan-dhcp-host",
+                                   "02:00:00:00:aa:60 192.168.10.5 printer", "--lan-dhcp-host", "02:00:00:00:aa:61 192.168.10.11"})),
+                 "fixed");
+        });
+        // No question by ARP for such an address: the configuration says whose it is.
+        Ask a;
+        a.mac = 0x60;
+        a.opt = {{12, Bytes{'h', 'p'}}};
+        ask(h, a);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].yi == IP4(192, 168, 10, 5) && srv_stats(h).arp_req_tx == 0);
+        CHECK(join(h, 0x60) == IP4(192, 168, 10, 5) && join(h, 0x61) == IP4(192, 168, 10, 11));
+        CHECK(has_event(h.events(), "192.168.10.5 to 02:00:00:00:aa:60 (printer)"));  // the name of the configuration
+        // The others share what is left of the range: two addresses, and never those two.
+        const rte_be32_t x = join(h, 0x40), y = join(h, 0x41);
+        CHECK(x && y && x != y && x != IP4(192, 168, 10, 11) && y != IP4(192, 168, 10, 11) && join(h, 0x42) == 0);
+        // Which is what the statistics and the metrics give as the most it can lease: two of the range, two hosts of their own.
+        CHECK(h.sh.cfg.dhcp_capacity(0) == 4);
+        // Nobody else gets one by asking for it, at the start or as the address it remembers.
+        Ask t;
+        t.type = REQUEST;
+        t.mac = 0x43;
+        t.opt = {{50, ip_bytes(IP4(192, 168, 10, 5))}};
+        ask(h, t);
+        CHECK(served(h).size() == 1 && served(h)[0].type == NAK);
+        h.clear();
+        t.opt = {{50, ip_bytes(IP4(192, 168, 10, 11))}};
+        ask(h, t);
+        CHECK(served(h).size() == 1 && served(h)[0].type == NAK);
+        h.clear();
+        // The host itself, asking for another address than its own: refused, then given its own.
+        t.mac = 0x60;
+        t.opt = {{50, ip_bytes(IP4(192, 168, 10, 12))}};
+        ask(h, t);
+        CHECK(served(h).size() == 1 && served(h)[0].type == NAK);
+        jump(h, 2000);
+        const std::string list = h.ctl("leases");
+        CHECK(list.find("lan  192.168.10.5  02:00:00:00:aa:60  printer  ") != std::string::npos &&
+              list.find("(lan-dhcp-host)") != std::string::npos && ends_ok(list));
+    }
+    {   // A host with an address of its own asks for the rest (INFORM).
+        Harness h(1, false, 1024, 65535, true, srv);
+        Ask a;
+        a.type = INFORM;
+        a.mac = 0x25;
+        a.ciaddr = a.sip = A;
+        a.to = LAN_IP;
+        ask(h, a);
+        auto ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].yi == 0 && ack[0].ci == A && ack[0].dip == A &&
+              same_mac(ack[0].dmac, MAC(0x25)) && !opt_of(ack[0].opt, 51) && !opt_of(ack[0].opt, 58) &&
+              opt_is(ack[0].opt, 1, ip_bytes(MASK24)) && opt_is(ack[0].opt, 3, ip_bytes(LAN_IP)) && opt_of(ack[0].opt, 6));
+        // It made no lease.
+        jump(h, 2000);
+        CHECK(!h.sh.dhcpd_rows || h.sh.dhcpd_rows->empty());
+    }
+    {   // What the hosts are told: gateways, domain, further options, and what does not fit is left out.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-dhcp", "lan probe=0 dns=192.168.10.3 router=192.168.10.254,192.168.10.253 domain=home.example "
+                                                 "opt=42=ip:192.168.10.5,ip:192.168.10.6 opt=26=hex:05dc lease=10m",
+                                   "--lan-dhcp", "lan opt=43=hex:" BLOB250})), "told");
+        });
+        Ask a;
+        ask(h, a);
+        auto off = served(h);
+        CHECK(off.size() == 1);
+        if (off.size() != 1) return;
+        const Opts& o = off[0].opt;
+        CHECK(opt_is(o, 3, cat(ip_bytes(IP4(192, 168, 10, 254)), ip_bytes(IP4(192, 168, 10, 253)))) &&
+              opt_is(o, 6, ip_bytes(IP4(192, 168, 10, 3))) && opt_is(o, 15, Bytes{'h', 'o', 'm', 'e', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'}) &&
+              opt_is(o, 42, cat(ip_bytes(IP4(192, 168, 10, 5)), ip_bytes(IP4(192, 168, 10, 6)))) && opt_is(o, 26, Bytes{0x05, 0xdc}) &&
+              opt_is(o, 51, u32_bytes(600)));
+        // A host that says nothing takes 576 bytes: the long option does not fit, the message does.
+        CHECK(!opt_of(o, 43) && off[0].ip_len <= 576);
+        // The gateways of the configuration are not given as addresses.
+        const DhcpdPool& pool = h.w[0]->dhcpd()->pool[0];
+        CHECK(pool.range.size() == 127 && pool.range[254 - 128].fixed && pool.range[253 - 128].fixed && !pool.range[252 - 128].fixed &&
+              h.sh.cfg.dhcp_capacity(0) == 125);
+        h.clear();
+        a.opt = {{57, Bytes{0x05, 0xdc}}};
+        ask(h, a);
+        off = served(h);
+        CHECK(off.size() == 1 && opt_of(off[0].opt, 43) && opt_of(off[0].opt, 43)->size() == 250 && off[0].ip_len <= 1500);
+        h.clear();
+        // router=none: no gateway at all.
+        Harness g(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-dhcp", "lan probe=0 router=none"})), "island");
+        });
+        ask(g, a);
+        off = served(g);
+        CHECK(off.size() == 1 && !opt_of(off[0].opt, 3) && !opt_of(off[0].opt, 6) && opt_of(off[0].opt, 1));
+    }
+    {   // dns=uplink: the servers the provider named in the lease of the uplink, once there is one.
+        Harness h(2, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, {"--lan-ip", "192.168.10.1/24", "--max-sessions", "4096", "--wan-ip", "dhcp", "--lan-dhcp", "lan probe=0"}), "dns");
+        });
+        CHECK(h.sh.cfg.dhcp_srv[0].dns_from == DhcpServer::DNS_UPLINK);
+        Ask a;
+        ask(h, a);
+        auto off = served(h);
+        // Nothing to tell yet, and a lease of a minute: the host asks again soon, and is told then.
+        CHECK(off.size() == 1 && off[0].type == OFFER && !opt_of(off[0].opt, 6) && opt_is(off[0].opt, 3, ip_bytes(LAN_IP)) &&
+              opt_is(off[0].opt, 51, u32_bytes(60)) && opt_is(off[0].opt, 58, u32_bytes(30)));
+        const rte_be32_t mine = off.size() == 1 ? off[0].yi : 0;
+        h.clear();
+        a.type = REQUEST;
+        a.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(mine)}};
+        ask(h, a);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].type == ACK && opt_is(off[0].opt, 51, u32_bytes(60)) && !opt_of(off[0].opt, 6));
+        h.clear();
+        CHECK(lease4(h, 0, LEASED, MASK22, SRV));
+        h.clear();
+        Ask r;
+        r.type = REQUEST;
+        r.ciaddr = r.sip = mine;
+        r.to = LAN_IP;
+        ask(h, r);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].type == ACK && opt_is(off[0].opt, 6, ip_bytes(IP4(9, 9, 9, 9))) &&
+              opt_is(off[0].opt, 51, u32_bytes(43200)));
+        // What the provider answers the router and what the hosts ask it do not get mixed up: one ring, two ways.
+        CHECK(h.sh.cfg.wan[0].ip == LEASED && srv_stats(h).dhcpd_drop == 0);
+    }
+    {   // One subnet on two ports: every port hears the host, one answers; each host is told both gateways, in its own order.
+        Harness h(2, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, twin_args({"--lan-dhcp", "lan probe=0 dns=9.9.9.9"})), "twin server");
+        });
+        for (unsigned k = 0; k < 2; k++) {
+            Ask a;
+            a.mac = static_cast<uint8_t>(0x40 + k);
+            const rte_be32_t want = IP4(192, 168, 10, 200 + k);
+            a.opt = {{50, ip_bytes(want)}};
+            for (unsigned n = 0; n < 2; n++) h.in(n, heard_on(h, n, mk_ask(h, a)));
+            h.step();
+            auto off = served(h);
+            CHECK(off.size() == 1 && h.out.size() == 1 && left_on(h, h.out[0], 0) && off[0].sip == LAN_IP && off[0].yi == want &&
+                  opt_is(off[0].opt, 54, ip_bytes(LAN_IP)));
+            // An even address: 192.168.10.1 first; an odd one: 192.168.10.2 first.
+            if (off.size() == 1)
+                CHECK(opt_is(off[0].opt, 3, k ? cat(ip_bytes(LAN_IP2), ip_bytes(LAN_IP)) : cat(ip_bytes(LAN_IP), ip_bytes(LAN_IP2))));
+            h.clear();
+            // It takes the offer, heard by both ports again: one ACK.
+            a.type = REQUEST;
+            a.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(want)}};
+            for (unsigned n = 0; n < 2; n++) h.in(n, heard_on(h, n, mk_ask(h, a)));
+            h.step();
+            off = served(h);
+            CHECK(off.size() == 1 && off[0].type == ACK && off[0].yi == want && left_on(h, h.out[0], 0));
+            h.clear();
+        }
+        CHECK(srv_stats(h).dhcpd_rx == 4 && srv_stats(h).not_for_us == 4);  // the copies the second port heard
+        // Neither address of the router is ever given.
+        CHECK(h.w[0]->dhcpd()->pool[0].range.size() == 127 && !h.w[0]->dhcpd()->pool[0].range[0].fixed);
+    }
+    {   // A server on a network of its own VLAN, none on the untagged one.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-net", "20=192.168.20.1/24 name=iot", "--lan-dhcp", "iot probe=0 range=192.168.20.50-192.168.20.60"})),
+                 "vlan");
+        });
+        Ask a;
+        rte_mbuf* m = tagged(mk_ask(h, a), 20);
+        m->port = 0;
+        h.in(0, m);
+        h.step();
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].tci == 20 && off[0].type == OFFER && off[0].sip == IP4(192, 168, 20, 1) &&
+              host_byte(off[0].yi) >= 50 && host_byte(off[0].yi) <= 60 && opt_is(off[0].opt, 3, ip_bytes(IP4(192, 168, 20, 1))) &&
+              opt_is(off[0].opt, 28, ip_bytes(IP4(192, 168, 20, 255))));
+        h.clear();
+        // The same question on the network without a server: not the router's business, as before there was a server.
+        const uint64_t before = h.total().not_for_us;
+        ask(h, a);
+        CHECK(h.out.empty() && h.total().not_for_us == before + 1 && srv_stats(h).dhcpd_rx == 1);
+        // And a renewal sent to the router there is not taken either.
+        Ask r;
+        r.type = REQUEST;
+        r.mac = 0x25;
+        r.ciaddr = r.sip = A;
+        r.to = LAN_IP;
+        ask(h, r);
+        CHECK(h.out.empty() && srv_stats(h).dhcpd_rx == 1);
+    }
+    {   // LAN networks on VLANs, each with a server of its own: untagged, VLAN 20 with priority 3, and the stacked pair 7.30.
+        auto nets = [](Config& c) {
+            must(conf(c, srv_args({"--lan-net", "20:3=192.168.20.1/24 name=iot", "--lan-net", "7.30=10.30.0.1/16 name=lab",
+                                   "--lan-dhcp", "lan dns=9.9.9.9", "--lan-dhcp",
+                                   "iot range=192.168.20.50-192.168.20.60 dns=192.168.20.1 lease=1h", "--lan-dhcp",
+                                   "lab probe=0 router=none"})), "vlans");
+        };
+        Harness h(1, false, 1024, 65535, true, nets);
+        const rte_be32_t IOT_IP = IP4(192, 168, 20, 1), LAB_IP = IP4(10, 30, 0, 1);
+        const int IOT_TAG = 3 << 13 | 20;
+        const Dhcpd* d = h.w[0]->dhcpd();
+        CHECK(d && d->pool.size() == 3 && d->pool[2].range.size() == 32767 && h.sh.cfg.dhcp_srv[2].first == IP4(10, 30, 128, 0) &&
+              h.sh.cfg.dhcp_srv[2].last == IP4(10, 30, 255, 254));
+        // On VLAN 20: the question by ARP and every answer carry the tag of that network, and say what that network has.
+        Ask a;
+        ask_on(h, 1, a);
+        int tci = 0;
+        const rte_be32_t iot = arp_asked(h, tci);
+        CHECK(tci == IOT_TAG && h.sh.cfg.lan[1].has(iot) && host_byte(iot) >= 50 && host_byte(iot) <= 60);
+        h.clear();
+        jump(h, 500);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].tci == IOT_TAG && off[0].outer == -1 && off[0].yi == iot &&
+              off[0].sip == IOT_IP && off[0].dip == iot && opt_is(off[0].opt, 54, ip_bytes(IOT_IP)) &&
+              opt_is(off[0].opt, 3, ip_bytes(IOT_IP)) && opt_is(off[0].opt, 6, ip_bytes(IOT_IP)) && opt_is(off[0].opt, 1, ip_bytes(MASK24)) &&
+              opt_is(off[0].opt, 28, ip_bytes(IP4(192, 168, 20, 255))) && opt_is(off[0].opt, 51, u32_bytes(3600)));
+        h.clear();
+        a.type = REQUEST;
+        a.opt = {{54, ip_bytes(IOT_IP)}, {50, ip_bytes(iot)}};
+        ask_on(h, 1, a);
+        auto ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].tci == IOT_TAG && ack[0].yi == iot);
+        CHECK(has_event(h.events(), ("DHCP server, iot: 192.168.20." + std::to_string(host_byte(iot)) + " to 02:00:00:00:aa:40, lease 3600 s").c_str()));
+        h.clear();
+        // The same machine on the untagged network too: another lease, of that network, without a tag.
+        Ask b;
+        ask_on(h, 0, b);
+        const rte_be32_t lan = arp_asked(h, tci);
+        CHECK(tci == -1 && h.sh.cfg.lan[0].has(lan) && host_byte(lan) >= 128);
+        h.clear();
+        jump(h, 500);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].tci == -1 && off[0].yi == lan && off[0].sip == LAN_IP && opt_is(off[0].opt, 3, ip_bytes(LAN_IP)) &&
+              opt_is(off[0].opt, 6, ip_bytes(IP4(9, 9, 9, 9))) && opt_is(off[0].opt, 51, u32_bytes(43200)));
+        h.clear();
+        b.type = REQUEST;
+        b.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(lan)}};
+        ask_on(h, 0, b);
+        CHECK(served(h).size() == 1 && served(h)[0].type == ACK && served(h)[0].yi == lan);
+        h.clear();
+        // The REQUEST that took the offer of VLAN 20, heard on the untagged network: it names another server, nothing is said.
+        ask_on(h, 0, a);
+        CHECK(served(h).empty());
+        // A renewal on the VLAN, sent to the router's address there: answered there.
+        Ask r;
+        r.type = REQUEST;
+        r.ciaddr = r.sip = iot;
+        r.to = IOT_IP;
+        ask_on(h, 1, r);
+        ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].tci == IOT_TAG && ack[0].yi == iot && ack[0].dip == iot &&
+              same_mac(ack[0].dmac, MAC(0x40)) && ack[0].sip == IOT_IP);
+        h.clear();
+        // The same renewal without the tag: an address of another network has nothing to say here.
+        const uint64_t spoof = srv_stats(h).spoof, rx = srv_stats(h).dhcpd_rx;
+        ask_on(h, 0, r);
+        CHECK(h.out.empty() && srv_stats(h).spoof == spoof + 1 && srv_stats(h).dhcpd_rx == rx);
+        // A host that comes to a network with the address it had on another is told no, by the server of the network it is on.
+        Ask moved;
+        moved.type = REQUEST;
+        moved.mac = 0x41;
+        moved.opt = {{50, ip_bytes(IP4(192, 168, 20, 55))}};
+        ask_on(h, 0, moved);
+        auto nak = served(h);
+        CHECK(nak.size() == 1 && nak[0].type == NAK && nak[0].tci == -1 && nak[0].sip == LAN_IP && opt_is(nak[0].opt, 54, ip_bytes(LAN_IP)));
+        h.clear();
+        moved.opt = {{50, ip_bytes(IP4(192, 168, 10, 200))}};
+        ask_on(h, 1, moved);
+        nak = served(h);
+        CHECK(nak.size() == 1 && nak[0].type == NAK && nak[0].tci == IOT_TAG && nak[0].sip == IOT_IP && opt_is(nak[0].opt, 54, ip_bytes(IOT_IP)));
+        h.clear();
+        // Someone on the VLAN uses an address without a lease and says so on the VLAN: left alone, as on any network.
+        Ask c2;
+        c2.mac = 0x45;
+        ask_on(h, 1, c2);
+        const rte_be32_t taken = arp_asked(h, tci);
+        CHECK(tci == IOT_TAG && taken && taken != iot);
+        h.clear();
+        h.in(0, tagged(mk_arp(taken, IOT_IP, 0x77), 20));
+        h.clear();
+        h.events();
+        jump(h, 500);
+        const rte_be32_t next = arp_asked(h, tci);
+        CHECK(tci == IOT_TAG && next && next != taken && next != iot && has_event(h.events(), "DHCP server, iot: 192.168.20."));
+        h.clear();
+        // On the stacked pair: both tags on the answer; no gateway there (router=none).
+        Ask l;
+        l.mac = 0x44;
+        ask_on(h, 2, l);
+        off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].outer == 7 && off[0].tci == 30 && off[0].sip == LAB_IP &&
+              h.sh.cfg.lan[2].has(off[0].yi) && (rte_be_to_cpu_32(off[0].yi) & 0xffff) >= 0x8000 && !opt_of(off[0].opt, 3) &&
+              opt_is(off[0].opt, 1, ip_bytes(IP4(255, 255, 0, 0))) && opt_is(off[0].opt, 28, ip_bytes(IP4(10, 30, 255, 255))) &&
+              opt_is(off[0].opt, 54, ip_bytes(LAB_IP)));
+        const rte_be32_t lab = off.size() == 1 ? off[0].yi : 0;
+        h.clear();
+        l.type = REQUEST;
+        l.opt = {{54, ip_bytes(LAB_IP)}, {50, ip_bytes(lab)}};
+        ask_on(h, 2, l);
+        ack = served(h);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].outer == 7 && ack[0].tci == 30 && ack[0].yi == lab);
+        h.clear();
+        // A tag that is no network's: nobody's business.
+        const uint64_t wrong = srv_stats(h).wrong_vlan;
+        h.in(0, tagged(mk_ask(h, Ask{}), 99));
+        h.step();
+        CHECK(h.out.empty() && srv_stats(h).wrong_vlan == wrong + 1);
+        // The list, the file and a restart keep the networks apart, by their names.
+        jump(h, 2000);
+        const std::string list = h.ctl("leases");
+        const size_t at_lan = list.find("lan  192.168.10."), at_iot = list.find("iot  192.168.20."), at_lab = list.find("lab  10.30.");
+        CHECK(ends_ok(list) && at_lan != std::string::npos && at_iot != std::string::npos && at_lab != std::string::npos &&
+              at_lan < at_iot && at_iot < at_lab);
+        CHECK(h.sh.dhcpd_rows && h.sh.dhcpd_rows->size() == 3);
+        const std::string text = h.sh.dhcpd_rows ? dhcpd_text(h.sh.cfg, *h.sh.dhcpd_rows, h.now, 1765620000) : std::string();
+        CHECK(text.find("host iot address 192.168.20.") != std::string::npos && text.find("host lab address 10.30.") != std::string::npos);
+        Harness again(1, false, 1024, 65535, true, nets);
+        std::vector<std::string> notes;
+        CHECK(again.w[0]->dhcpd_restore(dhcpd_parse(text, again.sh.cfg, again.now, 1765620000 + 60, notes), again.now) == 3 && notes.empty());
+        Ask back;
+        back.type = REQUEST;
+        back.opt = {{50, ip_bytes(iot)}};
+        ask_on(again, 1, back);
+        ack = served(again);
+        CHECK(ack.size() == 1 && ack[0].type == ACK && ack[0].tci == IOT_TAG && ack[0].yi == iot);
+        again.clear();
+        // Its address of the VLAN is not one it can ask for on the untagged network, where it has another.
+        ask_on(again, 0, back);
+        CHECK(served(again).size() == 1 && served(again)[0].type == NAK && served(again)[0].tci == -1);
+    }
+    {   // The network of lan-ip itself on a VLAN (lan-vlan): served with its tag, and only with it.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) {
+            must(conf(c, srv_args({"--lan-vlan", "10:5", "--lan-dhcp", "lan probe=0 dns=9.9.9.9"})), "lan-vlan");
+        });
+        Ask a;
+        ask_on(h, 0, a);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].type == OFFER && off[0].tci == (5 << 13 | 10) && off[0].sip == LAN_IP &&
+              opt_is(off[0].opt, 3, ip_bytes(LAN_IP)));
+        h.clear();
+        const uint64_t wrong = srv_stats(h).wrong_vlan;
+        ask(h, a);  // without the tag
+        CHECK(h.out.empty() && srv_stats(h).wrong_vlan == wrong + 1 && srv_stats(h).dhcpd_rx == 1);
+    }
+    {   // What is not a request the server answers, and a host that floods.
+        Harness h(2, false, 1024, 65535, true, srv_now);
+        Ask relay;
+        relay.giaddr = IP4(192, 168, 10, 9);
+        ask(h, relay);
+        Ask reply;
+        reply.op = 2;
+        ask(h, reply);
+        Ask cookie;
+        cookie.cookie = 0x11223344;
+        ask(h, cookie);
+        Ask typeless;
+        typeless.type = 0;
+        ask(h, typeless);
+        rte_mbuf* m = mk_ask(h, Ask{});
+        l4h(m)[UDP_CSUM] ^= 0x55;
+        nic_rx(h, LAN, m);
+        h.step();
+        CHECK(served(h).empty() && h.out.empty() && srv_stats(h).dhcpd_drop == 5 && srv_stats(h).dhcpd_tx == 0);
+        // A frame to everyone that holds a packet for someone else; a hardware address that is no host's.
+        Ask other;
+        other.to = IP4(192, 168, 10, 77);
+        other.everyone = true;
+        ask(h, other);
+        Ask group;
+        group.group = true;
+        ask(h, group);
+        CHECK(served(h).empty() && h.out.empty() && srv_stats(h).dhcpd_drop == 7 && srv_stats(h).dhcpd_rx == 1);
+        // Two hundred requests of a worker in a second reach the server, the rest of that second do not.
+        h.advance(5000);
+        for (unsigned i = 0; i < 260; i++) {
+            Ask a;
+            a.mac = static_cast<uint8_t>(i);
+            a.xid = i;
+            h.in(1, mk_ask(h, a));
+            if (i % 16 == 15) h.step();
+        }
+        h.step();
+        WorkerStats t = srv_stats(h);
+        CHECK(t.dhcpd_drop == 7 + 60 && t.dhcpd_rx == 1 + 200 && h.total().handoff_drop == 0);
+        h.advance(1000);
+        h.clear();
+        ask(h, Ask{});
+        CHECK(served(h).size() == 1);
+    }
+    {   // The file of leases: its text, and what a router that starts again takes from it.
+        Config c;
+        must(conf(c, srv_args({"--lan-net", "20=192.168.20.1/24 name=iot", "--lan-dhcp", "lan lease=1h", "--lan-dhcp", "iot",
+                               "--lan-dhcp-host", "02:00:00:00:aa:60 192.168.10.5 printer"})), "file");
+        const uint64_t now = 5000000;
+        const int64_t wall = 1765620000;
+        DhcpdRows rows;
+        rows.push_back({0, false, IP4(192, 168, 10, 137), MAC(0x40), std::string("\x01\x02\x00\x00\x00\xaa\x40", 7), "laptop", now + 1800000});
+        rows.push_back({1, false, IP4(192, 168, 20, 200), MAC(0x41), std::string("\xff\x00\x01\x02\x03", 5), "", now - 60000});
+        rows.push_back({0, true, IP4(192, 168, 10, 5), MAC(0x60), std::string("\x01\x02\x00\x00\x00\xaa\x60", 7), "printer", now + 600000});
+        const std::string text = dhcpd_text(c, rows, now, wall);
+        CHECK(text.find("written 1765620000\n") != std::string::npos);
+        CHECK(text.find("host lan address 192.168.10.137 mac 02:00:00:00:aa:40 id 0102000000aa40 until 1765621800 name laptop\n") != std::string::npos);
+        CHECK(text.find("host iot address 192.168.20.200 mac 02:00:00:00:aa:41 id ff00010203 until 1765620000\n") != std::string::npos);
+        CHECK(text.find("host lan address 192.168.10.5 ") < text.find("host lan address 192.168.10.137 "));  // by network, then address
+        // Read ten minutes later, on a clock that started anew.
+        std::vector<std::string> notes;
+        DhcpdRows back = dhcpd_parse(text, c, 1000, wall + 600, notes);
+        CHECK(notes.empty() && back.size() == 3);
+        if (back.size() == 3) {
+            CHECK(back[0].ip == IP4(192, 168, 10, 5) && back[0].end == 1000 + 0 && back[0].name == "printer");  // ran out meanwhile: kept, as run out
+            CHECK(back[1].ip == IP4(192, 168, 10, 137) && back[1].end == 1000 + 1200000 && back[1].name == "laptop" &&
+                  same_mac(back[1].mac, MAC(0x40)) && back[1].id == rows[0].id && back[1].net == 0);
+            CHECK(back[2].net == 1 && back[2].ip == IP4(192, 168, 20, 200) && back[2].end <= 1000 && back[2].id == rows[1].id);
+        }
+        // A clock set back since: never more than a lease of the network lasts.
+        back = dhcpd_parse(text, c, 1000, wall, notes);
+        CHECK(back.size() == 3 && back[1].end == 1000 + 1800000);
+        std::string far = text;
+        far.replace(far.find("1765621800"), 10, "1795621800");
+        back = dhcpd_parse(far, c, 1000, wall, notes);
+        CHECK(back.size() == 3 && back[1].end == 1000 + 3600000 && notes.empty());
+        // A clock before the moment the file was written; no such moment; lines that are no leases; a network without a server now.
+        CHECK(dhcpd_parse(text, c, 1000, wall - 5, notes).empty() && notes.size() == 1 && notes[0].find("after what the clock") != std::string::npos);
+        notes.clear();
+        CHECK(dhcpd_parse("host lan address 192.168.10.137 mac 02:00:00:00:aa:40 id 01 until 5\n", c, 1000, wall, notes).empty() && notes.size() == 1);
+        notes.clear();
+        back = dhcpd_parse("written 1765620000\nhost lan address 192.168.99.1 mac 02:00:00:00:aa:40 id 01 until 1765621800\n"
+                           "host lan address 192.168.10.140 mac nobody id 01 until 1765621800\nsomething else\n"
+                           "host lan address 192.168.10.141 mac 02:00:00:00:aa:40 id zz until 1765621800\n"
+                           "host guests address 192.168.30.7 mac 02:00:00:00:aa:40 id 01 until 1765621800\n"
+                           "host lan address 192.168.10.142 mac 02:00:00:00:aa:42 id 0142 until 1765621800 name bad;name\n",
+                           c, 1000, wall, notes);
+        CHECK(back.size() == 1 && back[0].ip == IP4(192, 168, 10, 142) && back[0].name.empty() && notes.size() == 2 &&
+              notes[0].find("4 line(s) cannot be read") == 0 && notes[1].find("1 lease(s) of a network that has no DHCP server") == 0);
+        CHECK(dhcpd_parse("", c, 1000, wall, notes).empty() && dhcpd_parse(dhcpd_text(c, {}, now, wall), c, 1000, wall, notes).empty());
+    }
+    {   // A router that starts again with the leases of its last run.
+        auto setup = [](Config& c) {
+            must(conf(c, srv_args({"--lan-dhcp", "lan dns=9.9.9.9 range=192.168.10.100-192.168.10.110", "--lan-dhcp-host",
+                                   "02:00:00:00:aa:60 192.168.10.5 printer"})), "again");
+        };
+        DhcpdRows rows;
+        const std::string text = [&] {
+            Harness h(1, false, 1024, 65535, true, setup);
+            join(h, 0x40, {{12, Bytes{'p', 'c'}}});
+            join(h, 0x41);
+            join(h, 0x60);
+            jump(h, 2000);
+            rows = *h.sh.dhcpd_rows;
+            return dhcpd_text(h.sh.cfg, rows, h.now, 1765620000);
+        }();
+        CHECK(rows.size() == 3);
+        Harness h(1, false, 1024, 65535, true, setup);
+        std::vector<std::string> notes;
+        DhcpdRows last = dhcpd_parse(text, h.sh.cfg, h.now, 1765620000 + 3600, notes);
+        last.push_back({0, false, IP4(192, 168, 10, 50), MAC(0x70), "\x01zzzzzz", "", h.now + 1000});   // not in the range any more
+        rte_be32_t nobodys = 0;  // an address of the range that was nobody's
+        for (unsigned b = 100; b <= 110 && !nobodys; b++) {
+            bool used = false;
+            for (const DhcpdRow& r : rows) used = used || r.ip == IP4(192, 168, 10, b);
+            if (!used) nobodys = IP4(192, 168, 10, b);
+        }
+        last.push_back({0, false, nobodys, MAC(0x60), "\x01yyyyyy", "", h.now + 1000});  // a host that has its own address now
+        last.push_back({0, false, last[1].ip, MAC(0x71), "\x01xxxxxx", "", h.now + 1000});              // an address twice
+        CHECK(h.w[0]->dhcpd_restore(last, h.now) == 3);
+        // The main lcore has them at once: the file it writes at the start is the one it read.
+        CHECK(h.sh.dhcpd_rows && h.sh.dhcpd_rows->size() == 3);
+        rte_be32_t pc = 0, other = 0;
+        for (const DhcpdRow& r : rows) {
+            if (r.name == "pc") pc = r.ip;
+            else if (!r.fixed) other = r.ip;
+        }
+        // The host that comes back with its address is confirmed, without any question.
+        Ask r;
+        r.type = REQUEST;
+        r.opt = {{50, ip_bytes(pc)}};
+        ask(h, r);
+        auto ack = served(h);
+        CHECK(pc && ack.size() == 1 && ack[0].type == ACK && ack[0].yi == pc && srv_stats(h).arp_req_tx == 0);
+        h.clear();
+        CHECK(h.events().empty());  // the lease still ran: not news
+        // Another host cannot have it, nor the second one's; a new host gets a third address.
+        Ask x;
+        x.type = REQUEST;
+        x.mac = 0x45;
+        x.opt = {{50, ip_bytes(other)}};
+        ask(h, x);
+        CHECK(served(h).size() == 1 && served(h)[0].type == NAK);
+        const rte_be32_t fresh = join(h, 0x46);
+        CHECK(fresh && fresh != pc && fresh != other);
+        // The second host asks from the start: the address it had.
+        Ask d;
+        d.mac = 0x41;
+        ask(h, d);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].yi == other && srv_stats(h).arp_req_tx == 1);  // one question: for the new host's address
+    }
+    {   // The metrics and the list.
+        Harness h(1, false, 1024, 65535, true, srv_now);
+        join(h, 0x40);
+        MetricsInput in;
+        in.cfg = &h.sh.cfg;
+        h.w[0]->publish_stats();
+        in.workers.push_back(h.w[0]->stats.read());
+        in.dhcp_leases[0] = 1;
+        const std::string j = otlp_metrics_json(in);
+        CHECK(j.find("\"natrouter.dhcp.leases\"") != std::string::npos && j.find("\"natrouter.dhcp.leases.limit\"") != std::string::npos &&
+              j.find("\"asInt\":\"127\"") != std::string::npos && j.find("dhcpd_rx") != std::string::npos &&
+              j.find("dhcpd_full") != std::string::npos);
+        Harness plain(1);
+        CHECK(is_error(plain.ctl("leases")) && !plain.w[0]->dhcpd());
+        MetricsInput none;
+        none.cfg = &plain.sh.cfg;
+        CHECK(otlp_metrics_json(none).find("natrouter.dhcp.leases") == std::string::npos);
+    }
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -10544,6 +11666,7 @@ int main() {
     test_dscp_priority();
     test_lan_config();
     test_twin_lans();
+    test_dhcp_server();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

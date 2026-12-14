@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -101,8 +102,11 @@ std::string leases_text(const Config& c, const rte_ether_addr* mac, const Leases
         const Lease4& a = l.v4[u];
         if (!a.addr) continue;
         s += "dhcp " + c.wan[u].name + " mac " + mac_text(mac[c.wan[u].port]) + " address " + ip4_text(a.addr) + "/" +
-             std::to_string(__builtin_popcount(a.mask)) + " gateway " + ip4_text(a.gw) + " server " + ip4_text(a.server) +
-             " lease " + std::to_string(a.lease_s) + " until " + until_text(a.end, now_ms, wall_s) + "\n";
+             std::to_string(__builtin_popcount(a.mask)) + " gateway " + ip4_text(a.gw) + " server " + ip4_text(a.server);
+        // The DNS servers the lease named, for the DHCP server of the LAN networks (dns=uplink).
+        for (unsigned k = 0; k < RTE_DIM(a.dns) && a.dns[k]; k++) s += (k ? "," : " dns ") + ip4_text(a.dns[k]);
+        // The date stays the last word of the line: scripts read it there.
+        s += " lease " + std::to_string(a.lease_s) + " until " + until_text(a.end, now_ms, wall_s) + "\n";
     }
     if (l.v6.plen) {
         const Uplink& u = c.wan[c.up6];
@@ -189,6 +193,14 @@ Leases leases_parse(const std::string& text, const Config& c, const rte_ether_ad
             // Never more than the lease itself was: a clock that was set back since.
             if (a.lease_s != UINT32_MAX && (end.never || end.left > lease)) end = Until{false, lease};
             a.end = end.end(now_ms);
+            // The DNS servers the lease named (a file of before they were kept has none).
+            if (const auto it = kv.find("dns"); it != kv.end()) {
+                std::istringstream list(it->second);
+                unsigned k = 0;
+                for (std::string one; k < RTE_DIM(a.dns) && std::getline(list, one, ',');)
+                    if (inet_pton(AF_INET, one.c_str(), &a.dns[k]) == 1 && a.dns[k]) k++;
+                    else a.dns[k] = 0;
+            }
             out.v4[up] = a;
         } else {
             Lease6 a;
@@ -227,7 +239,87 @@ Leases leases_parse(const std::string& text, const Config& c, const rte_ether_ad
     return out;
 }
 
-bool leases_read(const std::string& path, std::string& text, bool& missing) {
+std::string dhcpd_text(const Config& c, const DhcpdRows& rows, uint64_t now_ms, int64_t wall_s) {
+    std::string s =
+        "# dpdk-nat-router: the addresses its DHCP server gave the hosts of the LAN. The router writes this\n"
+        "# file whenever a lease changes and reads it when it starts, to know which address is whose.\n"
+        "# Times are seconds since 1970; a lease that has run out stays here while nobody else needed its\n"
+        "# address. Without this file a router that starts again gives the addresses anew.\n";
+    s += "written " + std::to_string(wall_s) + "\n";
+    std::vector<const DhcpdRow*> sorted;
+    for (const DhcpdRow& r : rows) if (r.net < c.nlan && !r.id.empty()) sorted.push_back(&r);
+    std::sort(sorted.begin(), sorted.end(), [](const DhcpdRow* a, const DhcpdRow* b) {
+        return a->net != b->net ? a->net < b->net : rte_be_to_cpu_32(a->ip) < rte_be_to_cpu_32(b->ip);
+    });
+    for (const DhcpdRow* r : sorted) {
+        s += "host " + c.lan[r->net].name + " address " + ip4_text(r->ip) + " mac " + mac_text(r->mac) + " id " +
+             hex(reinterpret_cast<const uint8_t*>(r->id.data()), r->id.size()) + " until " + until_text(r->end, now_ms, wall_s);
+        if (!r->name.empty()) s += " name " + r->name;
+        s += "\n";
+    }
+    return s;
+}
+
+DhcpdRows dhcpd_parse(const std::string& text, const Config& c, uint64_t now_ms, int64_t wall_s, std::vector<std::string>& notes) {
+    DhcpdRows out;
+    std::vector<std::vector<std::string>> lines;
+    int64_t written = -1;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        std::istringstream ws(line);
+        std::vector<std::string> w;
+        for (std::string x; ws >> x;) w.push_back(x);
+        if (w.empty()) continue;
+        if (w[0] == "written" && w.size() == 2 && number(w[1], written)) continue;
+        lines.push_back(std::move(w));
+    }
+    if (lines.empty()) return out;
+    // As for the leases of the uplinks: a clock that is before the moment
+    // the file was written cannot say how old a lease is.
+    if (written < 0) {
+        notes.push_back("no line says when it was written: not used");
+        return out;
+    }
+    if (wall_s < written) {
+        notes.push_back("it was written " + std::to_string(written - wall_s) + " s after what the clock of this machine says now: not used");
+        return out;
+    }
+    unsigned unread = 0, no_server = 0;
+    for (const auto& w : lines) {
+        if (w[0] != "host" || w.size() < 2 || w.size() % 2) { unread++; continue; }
+        std::map<std::string, std::string> kv;
+        for (size_t i = 2; i + 1 < w.size(); i += 2) kv[w[i]] = w[i + 1];
+        int net = -1;
+        for (unsigned i = 0; i < c.nlan; i++) if (c.lan[i].name == w[1]) net = static_cast<int>(i);
+        if (net < 0 || !c.dhcp_srv[net].on) { no_server++; continue; }
+        DhcpdRow r;
+        r.net = static_cast<uint8_t>(net);
+        uint8_t id[255];
+        size_t idl = 0;
+        Until end;
+        const bool ok = inet_pton(AF_INET, kv["address"].c_str(), &r.ip) == 1 && c.lan[net].has(r.ip) &&
+                        rte_ether_unformat_addr(kv["mac"].c_str(), &r.mac) == 0 && unhex(kv["id"], id, sizeof id, idl) && idl &&
+                        until_of(kv["until"], wall_s, end);
+        if (!ok) { unread++; continue; }
+        r.id.assign(reinterpret_cast<const char*>(id), idl);
+        // A name is letters, digits, '-', '.' and '_': anything else was not written by the router.
+        const std::string& name = kv["name"];
+        bool good = name.size() <= 31;
+        for (char ch : name) good = good && (std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '.' || ch == '_');
+        if (good) r.name = name;
+        // Never more than a lease of this network lasts: a clock that was set back since.
+        const int64_t most = c.dhcp_srv[net].lease_s;
+        if (end.never || end.left > most) end = Until{false, most};
+        r.end = end.end(now_ms);
+        out.push_back(std::move(r));
+    }
+    if (unread) notes.push_back(std::to_string(unread) + " line(s) cannot be read: not used");
+    if (no_server) notes.push_back(std::to_string(no_server) + " lease(s) of a network that has no DHCP server in this configuration: not used");
+    return out;
+}
+
+bool leases_read(const std::string& path, std::string& text, bool& missing, size_t most) {
     missing = false;
     text.clear();
     FILE* f = std::fopen(path.c_str(), "re");
@@ -237,7 +329,7 @@ bool leases_read(const std::string& path, std::string& text, bool& missing) {
     }
     char buf[4096];
     size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && text.size() < 65536) text.append(buf, n);
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && text.size() < most) text.append(buf, n);
     const bool ok = !std::ferror(f);
     std::fclose(f);
     return ok;

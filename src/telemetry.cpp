@@ -297,7 +297,8 @@ const Named DROPS[] = {
     {&WorkerStats::fw_lan, "fw_lan"},
     {&WorkerStats::portmap_drop, "portmap_drop"}, {&WorkerStats::no_uplink, "no_uplink"},
     {&WorkerStats::no_addr, "no_addr"}, {&WorkerStats::host_limit, "host_limit"},
-    {&WorkerStats::dhcp_stray, "dhcp_stray"},
+    {&WorkerStats::dhcp_stray, "dhcp_stray"}, {&WorkerStats::dhcpd_drop, "dhcpd_drop"},
+    {&WorkerStats::dhcpd_full, "dhcpd_full"},
 };
 const Named HANDLED[] = {
     {&WorkerStats::hairpin, "hairpin"}, {&WorkerStats::arp_rx, "arp_rx"}, {&WorkerStats::arp_req_tx, "arp_req_tx"},
@@ -310,6 +311,8 @@ const Named HANDLED[] = {
     {&WorkerStats::portmap_refused, "portmap_refused"}, {&WorkerStats::failover, "failover"},
     {&WorkerStats::probe_tx, "probe_tx"}, {&WorkerStats::dhcp_tx, "dhcp_tx"}, {&WorkerStats::dhcp_rx, "dhcp_rx"},
     {&WorkerStats::lan_fwd, "lan_fwd"}, {&WorkerStats::lan_note, "lan_note"}, {&WorkerStats::fw_log_lost, "fw_log_lost"},
+    {&WorkerStats::dhcpd_rx, "dhcpd_rx"}, {&WorkerStats::dhcpd_tx, "dhcpd_tx"}, {&WorkerStats::dhcpd_nak, "dhcpd_nak"},
+    {&WorkerStats::dhcpd_conflict, "dhcpd_conflict"},
 };
 }  // namespace
 
@@ -397,6 +400,16 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         for (unsigned u = 0; u < nwan; u++)
             for (size_t w = 0; w < nw; w++)
                 m.point(in.workers[w].mappings_on[u], {{"worker", wid[w]}, {"uplink", in.cfg->wan[u].name}});
+    }
+
+    if (in.cfg->dhcpd) {
+        m.gauge("natrouter.dhcp.leases", "{lease}", "Leases the DHCP server of a LAN network has given that still run");
+        for (unsigned i = 0; i < in.cfg->nlan; i++)
+            if (in.cfg->dhcp_srv[i].on) m.point(in.dhcp_leases[i], {{"network", in.cfg->lan[i].name}});
+        m.gauge("natrouter.dhcp.leases.limit", "{lease}",
+                "Hosts the DHCP server of a LAN network can give an address at once: its range and the hosts of the configuration");
+        for (unsigned i = 0; i < in.cfg->nlan; i++)
+            if (in.cfg->dhcp_srv[i].on) m.point(in.cfg->dhcp_capacity(i), {{"network", in.cfg->lan[i].name}});
     }
 
     std::vector<std::string> pname(in.nports);

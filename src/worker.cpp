@@ -87,6 +87,7 @@ Worker::Worker(unsigned id_, Shared& sh, int socket)
             if (sh.cfg.wan[u].dhcp) dyn_->v4[u].state = Dhcp4::INIT;
         if (sh.cfg.wan[sh.cfg.up6].dhcp6) dyn_->v6.state = sh.cfg.wan[sh.cfg.up6].dhcp ? Dhcp6::WAIT4 : Dhcp6::INIT;
     }
+    if (id == 0 && sh.cfg.dhcpd) dhcpd_make();
     // An uplink that waits for its address starts dead: with several uplinks
     // its hosts use the others meanwhile (Worker::watch_uplinks).
     if (id == 0 && sh.cfg.nwan > 1)
@@ -278,21 +279,6 @@ bool Worker::untag(rte_mbuf* m, Side side) const {
     return false;
 }
 
-bool Worker::parse(rte_mbuf* m, Pkt& p) const {
-    unsigned dl = rte_pktmbuf_data_len(m);
-    if (dl < ETH + 20) return false;
-    p.ip = rte_pktmbuf_mtod_offset(m, uint8_t*, ETH);
-    if ((p.ip[0] >> 4) != 4) return false;
-    unsigned ihl = (p.ip[0] & 0xf) * 4;
-    unsigned tot = rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN));
-    if (ihl < 20 || tot < ihl || ETH + tot > rte_pktmbuf_pkt_len(m)) return false;
-    unsigned have = RTE_MIN(tot, dl - ETH);
-    if (have < ihl) return false;
-    p.l4 = p.ip + ihl;
-    p.l4_len = have - ihl;
-    return true;
-}
-
 // Extracts the protocol and the steering key. For a packet quoted in an ICMP
 // error the key comes from the quoted headers, which describe the flow the
 // error is about.
@@ -355,7 +341,8 @@ void Worker::ingress(rte_mbuf* m, uint64_t now) {
     if (eth->ether_type == BE_IPV6 && sh_.cfg.v6) return ip6_in(m, side, true);
     if (eth->ether_type != BE_IPV4) return drop(m, st.not_ip);
     if (!rte_is_same_ether_addr(&eth->dst_addr, &mac_of(m, side))) {
-        // A DHCP server may answer to everyone (dhcp.cpp).
+        // A DHCP server may answer to everyone (dhcp.cpp), and a host
+        // without an address asks everyone for one (dhcpd.cpp).
         if (rte_is_broadcast_ether_addr(&eth->dst_addr) && dhcp4_for_us(m, side)) return;
         return drop(m, st.not_for_us);
     }
@@ -561,6 +548,9 @@ void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
             if (dst == net.ip && !c.portmap.empty() && p.ip[IPH_PROTO] == IPPROTO_UDP && !frag && p.l4_len >= 8 &&
                 ld16(p.l4 + 2) == RTE_BE16(PORTMAP_PORT))
                 return portmap_in(m, p, from_nic);
+            // A host renews its lease with the DHCP server of its network (dhcpd.cpp).
+            if (unlikely(c.dhcpd) && dhcpd_unicast(m, p)) return;
+
             // TCP/UDP to a public address is hairpinned; nothing else is served.
             if (hair < 0 || icmp) return drop(m, st.not_for_us);
         } else if (const int to = c.lan_of(dst); to >= 0) {
@@ -1263,13 +1253,6 @@ void Worker::pass(unsigned owner, rte_mbuf* m, Side side, bool from_nic) {
     if (b.n == RTE_DIM(b.p)) flush_handoff(owner);
 }
 
-void Worker::tx(Side side, rte_mbuf* m) {
-    const unsigned port = port_of(m, side);
-    Buf& b = txb_[port];
-    b.p[b.n++] = m;
-    if (b.n == RTE_DIM(b.p)) flush_tx(port);
-}
-
 void Worker::flush_tx(unsigned port) {
     Buf& b = txb_[port];
     if (!b.n) return;
@@ -1429,6 +1412,7 @@ int Worker::run() {
         release(clock_ms());
         flush();
     }
+    if (dhcpd_ && dhcpd_->dirty) dhcpd_publish();  // the leases as they are at the end, for the file
     if (id == 0 && c.v6 && c.ra) {  // tell the LAN hosts this router is going away
         for (unsigned n = 0; n < c.nlan; n++) send_ra(n, 0);
         flush();

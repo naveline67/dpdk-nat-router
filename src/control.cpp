@@ -7,6 +7,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +28,8 @@ const char* HELP =
     "forward add tcp|udp|both:PUBLIC[-LAST]:HOST[:PORT][@UPLINK]\n"
     "forward del tcp|udp|both:PUBLIC[-LAST][@UPLINK]\n"
     "dmz show | dmz ADDR[@UPLINK] | dmz off\n"
+    "leases                          the leases the DHCP server gave the LAN hosts (lan-dhcp): network, address,\n"
+    "                                MAC address, host name, and how long the lease still runs\n"
     "stats                           the statistics, as the router prints them\n"
     "A change lasts until the router stops: the configuration file is not written.\n";
 
@@ -96,6 +100,31 @@ std::string control_exec(Shared& sh, const std::string& line, const ControlHooks
 
     if (w[0] == "help") return std::string(HELP) + "ok\n";
     if (w[0] == "stats" && w.size() == 1) return (hooks.stats ? hooks.stats() : std::string()) + "ok\n";
+
+    if (w[0] == "leases" && w.size() == 1) {
+        if (!c.dhcpd) return fail("no LAN network has a DHCP server (lan-dhcp)");
+        // What worker 0 last copied for the main lcore: a second or two old at most.
+        rte_spinlock_lock(&sh.status_lock);
+        const std::shared_ptr<const DhcpdRows> rows = sh.dhcpd_rows;
+        rte_spinlock_unlock(&sh.status_lock);
+        std::vector<const DhcpdRow*> sorted;
+        if (rows) for (const DhcpdRow& r : *rows) sorted.push_back(&r);
+        std::sort(sorted.begin(), sorted.end(), [](const DhcpdRow* a, const DhcpdRow* b) {
+            return a->net != b->net ? a->net < b->net : rte_be_to_cpu_32(a->ip) < rte_be_to_cpu_32(b->ip);
+        });
+        const uint64_t now = hooks.clock ? hooks.clock() : clock_ms();
+        std::string out;
+        for (const DhcpdRow* r : sorted) {
+            char mac[RTE_ETHER_ADDR_FMT_SIZE];
+            rte_ether_format_addr(mac, sizeof mac, &r->mac);
+            for (char* p = mac; *p; p++) *p = static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+            out += c.lan[r->net].name + "  " + ip4(r->ip) + "  " + mac + "  " + (r->name.empty() ? "-" : r->name) + "  ";
+            if (r->end > now) out += std::to_string((r->end - now) / 1000) + " s left";
+            else out += "ran out " + std::to_string((now - r->end) / 1000) + " s ago";
+            out += r->fixed ? "  (lan-dhcp-host)\n" : "\n";
+        }
+        return out + "ok\n";
+    }
 
     if (w[0] == "fw" && w.size() >= 2) {
         if (w[1] == "list" && w.size() == 2) {

@@ -82,6 +82,18 @@ wan-gw 203.0.113.1
 # (manual, "One LAN subnet on two ports").
 #lan-net untagged=192.168.10.2/24 port=2
 
+# A DHCP server for the hosts of a LAN network: the name of the network
+# (lan for the one of lan-ip), then what differs from the defaults. Without
+# range= it gives the upper half of the subnet; without dns= the hosts are
+# told the servers the provider gave the router (wan-ip dhcp), and none when
+# the uplink has a fixed address. Manual, "A DHCP server for the LAN hosts".
+#lan-dhcp lan range=192.168.10.100-192.168.10.199 lease=12h dns=9.9.9.9,149.112.112.112
+#lan-dhcp guests lease=1h
+# A host that always gets the same address: MAC address, address, a name.
+#lan-dhcp-host aa:bb:cc:dd:ee:ff 192.168.10.5 printer
+# The leases, kept from one run to the next (another file than lease-file).
+#lan-dhcp-leases /var/lib/natrouter/dhcp-leases
+
 # Several uplinks instead of wan-port, wan-ip and wan-gw: a name, then
 # port=, ip=, gw= and what else the uplink has. The alive uplinks with the
 # lowest priority number carry the traffic and share the LAN hosts by
