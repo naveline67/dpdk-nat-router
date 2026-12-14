@@ -94,20 +94,33 @@ CONF
 start_router() {  # extra application arguments in "$@"
     "$BIN" -- --config "$TMP/router.conf" "$@" >"$TMP/router.log" 2>&1 &
     ROUTER_PID=$!
-    for _ in $(seq 50); do
-        ip link show nrtap-lan >/dev/null 2>&1 && ip link show nrtap-wan >/dev/null 2>&1 && break
+    # The kernel ends of the TAP devices may only be moved once the router
+    # has set up all its ports (it says so with its first line): moved while
+    # it still makes its queues, the router dies ("fatal: rx queue setup").
+    for _ in $(seq 150); do
+        grep -q '^dpdk-nat-router: ' "$TMP/router.log" && break
+        kill -0 "$ROUTER_PID" 2>/dev/null || break
         sleep 0.1
     done
+    if ! grep -q '^dpdk-nat-router: ' "$TMP/router.log" || ! kill -0 "$ROUTER_PID" 2>/dev/null; then
+        echo "the router did not start:"; sed 's/^/    /' "$TMP/router.log" | tail -20
+        exit 1
+    fi
+    # Paused while its devices move, as in e2e-dualwan.sh: the link state
+    # it reads at that moment would stay.
+    kill -STOP "$ROUTER_PID"
+    for _ in $(seq 100); do grep -q '^State:.*stopped' /proc/"$ROUTER_PID"/status && break; sleep 0.01; done
+    ip link set nrtap-lan netns nr-lan
+    ip link set nrtap-wan netns nr-wan
+    kill -CONT "$ROUTER_PID"
     # The kernel end of each tap gets its own MAC, distinct from the router's.
     LDEV=nrtap-lan
     WDEV=nrtap-wan
-    ip link set nrtap-lan netns nr-lan
     ip -n nr-lan link set nrtap-lan address 02:00:00:77:00:10
     ip -n nr-lan link set nrtap-lan up
     [ -n "${LAN_VLAN:-}" ] && LDEV=$(vlan_dev nr-lan nrtap-lan "$LAN_VLAN")
     ip -n nr-lan addr add 192.168.77.10/24 dev $LDEV
     ip -n nr-lan route add default via 192.168.77.1
-    ip link set nrtap-wan netns nr-wan
     ip -n nr-wan link set nrtap-wan address 02:00:00:51:00:01
     ip -n nr-wan link set nrtap-wan up
     [ -n "${WAN_VLAN:-}" ] && WDEV=$(vlan_dev nr-wan nrtap-wan "$WAN_VLAN")
