@@ -142,6 +142,9 @@ static void usage(const char* prog) {
         "                          each other). The \"lan\" firewall rules judge each new flow; without a\n"
         "                          matching rule it is accepted\n"
         "  --outer-tpid 88a8|8100  EtherType of the outer tag of stacked tags (default 88a8)\n"
+        "  --vlan-strip auto|on|off  the tag of received frames removed by the NIC instead of the router.\n"
+        "                          auto (default): on a port whose frames leave untagged on the other side,\n"
+        "                          where it is a gain; on: on every port that has a VLAN; off: never\n"
         "  --lan-mtu BYTES         largest IP packet on the LAN link, 1500 (default) to 9000. Above 1500 the\n"
         "                          LAN port takes jumbo frames and every packet buffer grows to hold one;\n"
         "                          the WAN link stays at 1500\n"
@@ -198,6 +201,10 @@ static void usage(const char* prog) {
         "  --idle-sleep US         longest sleep of a worker or the shaper while no packet comes, in\n"
         "                          microseconds, 0 to 1000 (default 100). The first packet after a quiet\n"
         "                          moment waits that long at most; 0 = never sleep, every lcore always busy\n"
+        "  --idle-interrupt auto|on|off  in place of that sleep, an lcore without packets waits until one\n"
+        "                          comes: the port wakes it by an interrupt. auto (default): where every port\n"
+        "                          can, the sleep otherwise; on: a start error where one cannot; off: the\n"
+        "                          sleep. --idle-sleep is then the time it goes on polling after a packet\n"
         "  --otlp-endpoint URL     push the counters as OpenTelemetry metrics (OTLP over HTTP, JSON) to\n"
         "                          http://HOST[:PORT][/PATH]; HOST is an address or localhost, e.g. a\n"
         "                          Prometheus server: http://127.0.0.1:9090/api/v1/otlp/v1/metrics\n"
@@ -668,8 +675,8 @@ static bool parse_dhcp_host(const char* v, Config& c, std::string& err) {
 }
 
 enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UDPD, TCPE, TCPT, ICMPT,
-       MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
-       LANVLAN, WANVLAN, LANNET, TPID, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
+       MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, IDLEINTR, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
+       LANVLAN, WANVLAN, LANNET, TPID, VLANSTRIP, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
        WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO, DHCPREL, LEASEFILE,
        LANROUTE, FWLOGRATE, CTLSOCK, HOSTSHARE, LANDHCP, LANDHCPHOST, LANDHCPLEASES,
        CONFIG, HELP };
@@ -688,7 +695,7 @@ static const option opts[] = {
     {"shape-up", required_argument, nullptr, UP},
     {"shape-down", required_argument, nullptr, DOWN}, {"shape-host", required_argument, nullptr, HOST},
     {"shape-overhead", required_argument, nullptr, OVH}, {"stats-interval", required_argument, nullptr, STATS},
-    {"idle-sleep", required_argument, nullptr, IDLE},
+    {"idle-sleep", required_argument, nullptr, IDLE}, {"idle-interrupt", required_argument, nullptr, IDLEINTR},
     {"lan-ip6", required_argument, nullptr, LANIP6}, {"wan-ip6", required_argument, nullptr, WANIP6},
     {"wan-gw6", required_argument, nullptr, GW6}, {"ip6-firewall", required_argument, nullptr, FW6},
     {"ra", required_argument, nullptr, RA}, {"ra-interval", required_argument, nullptr, RAINT},
@@ -697,6 +704,7 @@ static const option opts[] = {
     {"fw", required_argument, nullptr, FWRULE}, {"lan-vlan", required_argument, nullptr, LANVLAN},
     {"wan-vlan", required_argument, nullptr, WANVLAN}, {"lan-net", required_argument, nullptr, LANNET},
     {"outer-tpid", required_argument, nullptr, TPID}, {"lan-mtu", required_argument, nullptr, LANMTU},
+    {"vlan-strip", required_argument, nullptr, VLANSTRIP},
     {"mbufs", required_argument, nullptr, MBUFS}, {"otlp-endpoint", required_argument, nullptr, OTLPEP},
     {"otlp-interval", required_argument, nullptr, OTLPINT}, {"otlp-attr", required_argument, nullptr, OTLPATTR},
     {"portmap", required_argument, nullptr, PORTMAP}, {"uplink", required_argument, nullptr, UPLINK},
@@ -828,6 +836,12 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     case OVH: if (!parse_u32(v, c.shape_overhead)) return bad(); break;
     case STATS: if (!parse_u32(v, c.stats_interval_s)) return bad(); break;
     case IDLE: if (!parse_u32(v, c.idle_sleep_us) || c.idle_sleep_us > IDLE_SLEEP_MAX_US) return bad("0 to 1000"); break;
+    case IDLEINTR:
+        if (std::string(v) == "auto") c.idle_intr = Config::INTR_AUTO;
+        else if (std::string(v) == "on") c.idle_intr = Config::INTR_ON;
+        else if (std::string(v) == "off") c.idle_intr = Config::INTR_OFF;
+        else return bad("auto, on or off");
+        break;
     case LANIP6: if (!parse_lan6(v, c.lan[0])) return bad(); break;
     case WANIP6: if (!parse_cidr6(v, wan->ip6, wan->plen6)) return bad(); break;
     case GW6:
@@ -925,6 +939,12 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         if (std::string(v) == "88a8") c.outer_tpid = 0x88a8;
         else if (std::string(v) == "8100") c.outer_tpid = 0x8100;
         else return bad();
+        break;
+    case VLANSTRIP:
+        if (std::string(v) == "auto") c.vlan_strip = Config::STRIP_AUTO;
+        else if (std::string(v) == "on") c.vlan_strip = Config::STRIP_ON;
+        else if (std::string(v) == "off") c.vlan_strip = Config::STRIP_OFF;
+        else return bad("auto, on or off");
         break;
     case LANMTU: {
         uint32_t n;
@@ -1172,6 +1192,10 @@ bool parse_args(int argc, char** argv, Config& c) {
         if (!u.nat_ip) c.wan[i].nat_ip = u.ip;
         if (u.dhcp6 && u.gw6.zero()) c.wan[i].gw6_auto = true;
         c.dyn = c.dyn || u.dhcp || u.dhcp6 || c.wan[i].gw6_auto;
+    }
+    if (c.idle_intr == Config::INTR_ON && !c.idle_sleep_us) {
+        std::fprintf(stderr, "--idle-interrupt on with --idle-sleep 0: an lcore that never stops polling waits for nothing\n");
+        return false;
     }
     if (!c.lease_file.empty()) {
         bool leases = false;

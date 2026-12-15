@@ -63,6 +63,8 @@ service, and the build for another machine.
 | 23 | Wherever checking would cost state, the router believes what a packet says about itself. A reset or a FIN ends a TCP session, whoever sent it. The first fragment of a datagram is remembered before anything is known of its fate, in the one table. A NAT-PMP request is the host's because it carries the host's address. An answer to the router's own DHCP clients is the server's because it carries the identifier of the exchange. One LAN host may take all the sessions and public ports of a worker. The tables hash with CRC32. | Each is checked against something the sender cannot know or cannot choose: the sequence number the inside host waits for; a second part of the fragment table for the datagrams that were accepted; the nonce; the server that was asked, the address that was asked for, the link-local destination, and an identifier from a key of the kernel; a share per host (`host-share`); a hash under a key made at start (section 4, "What the outside may not do", "Fragments", "Port mappings on request"; section 3, "Addresses from the provider"). | The review of 2026-12-13 (section 8). None of these was a way into the LAN. Each was a way for someone who only sends packets, from outside or from one LAN host, to end or to starve what the others have. |
 | 24 | Every LAN network is a link of its own with a subnet of its own: two LAN networks with the same subnet are refused. A LAN host has one gateway. | A LAN subnet may be on several ports of one link (the ports plugged into one switch), each port with an address of the router of its own: its hosts have a gateway per port, and what a host sends by one gateway is answered by the port of that gateway. A session remembers the port its host last used; without a session, the port on which the host last spoke to the router decides (section 3, "One subnet on several ports"). | The user's wish, 2026-12-13: two LAN ports of a card with four, and a machine that uses both. It does not touch the steering: every LAN port has the LAN key already, so an inside endpoint has the same owner whichever port its packets come in by, and the return path is chosen by the worker that owns the session, from the session. It is not link aggregation: the router answers by the port a flow came in by and shares nothing itself; which gateway a flow uses is the host's choice. |
 | 25 | The router gives the LAN hosts no addresses: a home network is expected to have a DHCP server of its own, and the DNS servers of the provider's lease are not used (amendments 19 and 24 both say "the router has no DHCP server"). | A DHCP server for the LAN networks, built into the router (`lan-dhcp`). It runs on worker 0, off the packet path, like the clients of amendment 19; the requests of the hosts reach it over the ring those clients use; its leases are worker 0's own, and the main lcore gets a copy for a file and for the control socket (section 3, "A DHCP server for the LAN networks"). | The router is to take the place of a provider's box, and that box is the DHCP server of the house. A server on another machine works, but it is a second thing to keep running, and only the router knows two of the things the hosts should be told: both gateways of a subnet on two ports (amendment 24), and the DNS servers its own DHCP client was given. The price is one more exception on the hand-off ring: a few frames per host and half lease, at most 200 a second from each worker, never the traffic. |
+| 26 | VLAN tags are the router's work at both edges: it takes them off a received frame and writes them on a sent one, and asks nothing of the NIC (section 3: "The router does not ask a NIC to do that", "Nothing is left to the NIC on transmission"). | The NIC removes the tag of the frames it receives on a port whose frames leave untagged, as those of an uplink on a VLAN do when the LAN has none (`vlan-strip`, `auto` by default; section 3, "VLAN tags and the NIC"). The tag of a sent frame stays the router's. | Measured on 2026-12-14. Removal by the NIC saves 39 instructions and 1.5 to 2 ns per packet from the uplink, 3 % of the worker's time for it, and on the X710 changes neither the driver's receive function nor the queue or the hash of a frame. It is a loss of 2.5 to 3.5 ns when the frame leaves with a tag, hence the condition. Insertion by the NIC saves the worker about 5 ns per packet and takes the X710 driver to its scalar transmit function, which costs 4.5 ns more per frame: nothing is left, so it is not built. |
+| 27 | An lcore without packets sleeps between two rounds of its loop, by the clock. Receive interrupts were refused in amendment 18: "a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers". | Where every port can raise an interrupt for a received frame, an lcore that has had nothing to do for `idle-sleep` microseconds waits until something comes: a frame on one of its queues, work another lcore left it (the lcores wake each other, each through an eventfd of its own), or 10 ms for its timers. The router finds out at start whether its ports can (`idle-interrupt auto`, the default) and sleeps by the clock as before where one cannot; under traffic an lcore polls as before (section 3, "Waiting for an interrupt"). | The user's wish, 2026-12-15: idling by interrupts, chosen by the router itself. The sleep by the clock wakes each lcore 9 500 times a second, which costs little processor time but keeps its core out of the deep idle states (C1E at best, measured); an lcore that waits comes back 100 times a second and its core is in C6 for 90 to 97 % of the time. The shared state amendment 18 would not have is one word per lcore, "about to wait": its owner writes it twice per wait, the others read it after they left it work, once per buffer of packets handed over and never per packet. Nothing of a NAT table is shared, the steering is not concerned, and the packet path costs what it did (`bench 3 instr`). The price is the wake-up of a core from a deeper sleep in front of the first packet after a quiet moment, and of one core after another where a packet crosses several lcores: measured, section 3. |
 
 ## 3. Threads and ownership
 
@@ -298,7 +300,8 @@ Reception:
   A frame with more tags than its network has (three, or a 0x88a8 tag when
   the outer type is 0x8100) is dropped as `not_ip`.
 - A tag the NIC removed itself and reported beside the frame counts as the
-  first tag. The router does not ask a NIC to do that.
+  first tag. The router asks the NIC for that where it is a gain ("VLAN
+  tags and the NIC", below).
 
 Several networks on the LAN port:
 
@@ -397,8 +400,122 @@ Not verified:
 - Reception without promiscuous mode on port 1 (the untagged control
   frames did not all come back either).
 
-Not built: more than two tags; tag insertion, removal or filtering by the
-NIC; forwards that name a network instead of addresses.
+Not built: more than two tags; tag insertion or filtering by the NIC
+(removal is: "VLAN tags and the NIC", below, which also says why
+insertion is not); forwards that name a network instead of addresses.
+
+#### VLAN tags and the NIC
+
+A NIC can take the tag off a received frame and write the tag of a sent
+one. Both were measured on 2026-12-14, the worker's code with
+`build/bench` and the card with its driver by `build/hw-steer-test ...
+cost` on the X710. Removal is used, where it is a gain. Insertion is not
+built: on this card it gains nothing.
+
+**Removal** (`RTE_ETH_RX_OFFLOAD_VLAN_STRIP`). The NIC leaves the VLAN
+beside the frame, where `Worker::untag` reads it as it always could; the
+rest of the router sees no difference. Which ports ask for it is
+`Config::nic_strip`, from the setting `vlan-strip auto|on|off`:
+
+- Never: a port without a VLAN; a port with stacked tags (it is in
+  double-VLAN mode, where the driver has other receive functions and
+  removes another tag); a port that several uplinks share (the look-ahead
+  tells them apart by the tag it finds in the frame, and reading the VLAN
+  beside the frame there as well cost two instructions per packet in
+  every configuration, with one uplink too).
+- `auto` (the default): a port whose tagged frames leave untagged. That
+  is: no network of the other side has a VLAN and, for a LAN port,
+  `lan-routing` is off. An uplink on VLAN 832 with an untagged LAN, which
+  is the Orange line, is the case it is made for.
+- `on`: every port the first list leaves. `off`: none.
+- A NIC that cannot do it is not asked, and the start says so.
+
+Why the condition: a frame whose tag the router removes itself keeps the
+4 bytes of the tag free in front of it, in a cache line the processor
+already holds, and a tag written there on the way out costs little.
+Without them the tag on the way out is written into the buffer's
+headroom, a cache line nothing has touched (a received frame begins at
+the start of a line), and that costs more than the removal saved. For
+the same reason a frame that comes in untagged and leaves tagged, as
+every packet from the LAN to an uplink on a VLAN does, pays for that
+line whatever the NIC removes: 5.5 ns in the first column below.
+
+`build/bench 3 huge`, 960,000 flows, nanoseconds per packet (two runs)
+and, from `build/bench 3 instr`, instructions per packet. The driver is
+not in these numbers.
+
+| Tags | IPv4 out | IPv4 in | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| none | 57.6, 57.7 / 1219.3 | 48.3, 48.5 / 968.9 | 65.4, 65.7 / 1255.0 | 64.1, 64.5 / 1226.0 |
+| uplink on VLAN 832 (`vlan`), removed by the router | 63.2, 63.8 / 1269.7 | 49.4, 49.8 / 1006.9 | 72.1, 72.2 / 1305.3 | 66.2, 66.7 / 1264.0 |
+| the same, removed by the NIC (`strip`) | 63.9, 64.1 / 1269.7 | 48.0, 48.3 / 967.9 | 72.0, 72.4 / 1305.3 | 64.2, 64.7 / 1225.0 |
+| LAN on VLAN 10 as well (`lanvlan`), removed by the router | 60.5, 60.5 / 1307.7 | 51.3, 51.4 / 1056.3 | 69.6, 69.7 / 1343.3 | 68.3, 69.0 / 1313.3 |
+| the same, removed by the NIC (`lanvlan strip`) | 63.7, 63.8 / 1268.7 | 54.4, 54.8 / 1017.3 | 72.3, 72.5 / 1304.3 | 71.2, 71.7 / 1274.3 |
+
+- Uplink tagged, LAN not: a packet from the uplink costs 39 instructions
+  and 1.5 to 2 ns less with removal by the NIC, 3 % of the worker's time
+  for it, and then costs what it costs with no VLAN at all. The other
+  direction does not change.
+- Both sides tagged: 39 instructions less and 2.5 to 3.5 ns more, in
+  both directions. Hence the condition; `vlan-strip on` there is a loss.
+
+On the X710 (port 0 alone, in loopback, 4 queues, hugepages; port 1
+carried the workstation's connections that day and was left to the
+kernel, which `hw-steer-test` allows since then):
+
+- With removal asked, the driver keeps its receive function ("Vector
+  AVX2", as without).
+- Steering does not see it: VLAN 832, 100 endpoints, once with the LAN
+  key and once with the WAN key (`swap`), 4,800 frames each: every frame
+  on the predicted queue with the predicted hash, IPv4 and IPv6, the tag
+  reported beside the frame on every one, VLAN and priority as sent.
+  Without promiscuous mode, frames to the port's own address come back
+  200 of 200 at 64 and at 1518 bytes.
+- The router itself, port 0 as an uplink on VLAN 832 and a TAP device as
+  LAN: the start line reads `WAN port 0: VLAN tag of received frames
+  removed by the NIC, receive path "Vector AVX2"`, and the untagged
+  broadcasts of the home network are received and counted as `wrong_vlan`
+  as they are with `vlan-strip off` (6 and 6). No tagged frame went
+  through the router there: the home switch does not carry VLAN 832
+  between its ports (a ping from a VLAN interface on the workstation's
+  uplink found no neighbour).
+
+**Insertion** (`RTE_ETH_TX_OFFLOAD_VLAN_INSERT`) is not built. Tried in
+the worker (the VLAN in the buffer's fields in the place of the tag in
+the frame), it saved 20 instructions and 4.6 to 5 ns per packet towards
+the uplink, the cost of the cache line above. But the i40e driver has no
+vector transmit function with any offload but the bulk freeing
+(`I40E_TX_VECTOR_OFFLOADS`), and its scalar one costs as much as was
+saved. `hw-steer-test ... cost` forwards frames that go round through
+the port in loopback, on one core, in bursts of 32: receive call, the
+tag off, new addresses, the tag on, transmit call. Nanoseconds per
+frame, the median of 11 windows of 200 ms, two or three runs:
+
+| Frames | Removed by | Written by | Transmit function | ns per frame |
+|---|---|---|---|---|
+| no tag | | | Vector AVX2 | 5.1, 5.1 |
+| no tag, insertion asked for and not used | | | Scalar | 9.6, 9.7 |
+| VLAN 832 | the test | the test | Vector AVX2 | 9.4 to 9.6 |
+| VLAN 832 | the NIC | the test | Vector AVX2 | 10.9 to 11.4 |
+| VLAN 832 | the test | the NIC | Scalar | 12.3, 12.3, 12.3 |
+| VLAN 832 | the NIC | the NIC | Scalar | 10.7, 10.7, 10.8 |
+
+- The scalar transmit function costs 4.5 ns more per frame than the
+  vector one (the first two lines), for every frame the port sends,
+  tagged or not. That is what insertion saves the worker, so nothing is
+  left, and a port that also sends untagged frames would lose 4.5 ns on
+  each.
+- The loop is not the router: it writes the tag right after the
+  addresses, which the router does a burst later, and a frame that comes
+  back tagged has room in front that a frame from an untagged LAN has
+  not. The third and fourth lines show the cache line of the condition
+  above once more (removal by the NIC and a tag written by software:
+  slower than both by software); the last two show what removal by
+  software costs with the same functions on both sides, 1.6 ns.
+- On a card whose driver keeps a vector transmit function with insertion
+  the 5 ns would be a gain. `hw-steer-test -- 4 100 0 cost`, `... 0
+  insert cost` and `... 832 strip insert cost` tell for a card; the
+  transmit function chosen is printed at the top of each run.
 
 #### Priority from DSCP
 
@@ -508,6 +625,22 @@ How it is built (`src/lan.cpp`):
   packet's destination, so an error received by another worker is handed
   to it (`handoff`, `icmp_err`). This is the one kind of traffic between
   LAN networks that crosses cores, like ICMP errors through the NAT.
+- An error is forwarded only when that half exists, and it is kept as a
+  packet without a half is, until the rings have been read at the end of
+  the round, before it is dropped (`filtered`): the "port unreachable"
+  that a host answers the first datagram of a flow with is about the
+  very half the note makes. Until 2026-12-15 such an error was dropped
+  at once, and whether it got through was a race between the note and
+  the error, on the worker's own port or in the ring of a third worker
+  that is read before the ring the note is in. Counted that day on TAP
+  devices, 300 datagrams to a closed port of another network, 20 ms
+  apart: with workers that poll all 300 errors came back; with the
+  sleep by the clock 265; with workers that wait for an interrupt, which
+  the note and the error wake at the same moment, 95. With the rule, 300
+  in each of the three. `test_lan_rules` has the four cases (IPv4 and
+  IPv6, on the port and through a third worker) and fails in each
+  without it; `tests/e2e-lan.sh` sends 40 such datagrams over each
+  family.
 - Routing is on or off for the whole router; the table exists on each
   worker only when it is on, and the packet path to and from the
   Internet does not look at it.
@@ -1525,7 +1658,9 @@ and the NIC does the work:
   incrementally (RFC 1624), a few additions per packet; preparing a packet
   for the offload costs as much, and on the X710 any transmit offload
   other than the one below moves the driver from its vector transmit path
-  to the slow one (`I40E_TX_VECTOR_OFFLOADS` in the driver).
+  to the slow one (`I40E_TX_VECTOR_OFFLOADS` in the driver), which costs
+  4.5 ns per frame (measured for the VLAN tag: "VLAN tags and the NIC"
+  above).
 
 Two smaller things:
 
@@ -1673,7 +1808,10 @@ A DPDK loop never blocks: it asks the card for packets again and again, so
 each worker and the shaper kept a core at 100 % whether packets came or
 not. Since 2026-12-12 a loop that has had nothing to do sleeps
 (`src/idle.hpp`; setting `idle-sleep`, microseconds, default 100, 0 to
-1000, 0 = never sleep, which is the behaviour before).
+1000, 0 = never sleep, which is the behaviour before). Since 2026-12-15
+the sleep is what such a loop does only where it cannot wait for an
+interrupt: the next part, "Waiting for an interrupt". When a loop stops
+polling is the same rule in both.
 
 The rule, the same for a worker and for the shaper, with S the setting:
 
@@ -1771,16 +1909,247 @@ Considered and not taken:
 - receive interrupts (`rte_eth_dev_rx_intr_enable` and `rte_epoll_wait`):
   a core then sleeps until a packet comes, nearer to 0 %, with a wake-up
   that is not shorter (290 us from the deepest sleep state of this
-  processor). The reason against is in amendment 18.
+  processor). The reason against was in amendment 18. Taken on
+  2026-12-15, at the user's wish: the next part, and amendment 27.
 
 On the X710 with the sleep on (the default, 100 us): one run of the
 two-port live test on 2026-12-13, every check passed, with TCP at the
 speed of the link as before the sleep (16 streams, 928 Mbit/s up and
 925 Mbit/s down in IPv4, 913 and 912 in IPv6), `rx missed`, `rx
 no-buffer` and `tx_drop` 0 on both ports, `rss_mismatch` 0; and one run of
-the one-cable live test, the same. Not looked at on the card: the share
-of time the lcores sleep when it is idle, the latency of the first packet
-after a quiet moment, and anything above 1 Gbit/s.
+the one-cable live test, the same. The share of time the lcores sleep on
+the card when it is idle, and the delay of a packet after a quiet moment,
+were measured on 2026-12-15: the table of the next part. Not looked at:
+anything above 1 Gbit/s.
+
+### Waiting for an interrupt
+
+The sleep above wakes each lcore 9 500 times a second to look at empty
+queues. That is little processor time, but a core that is woken that often
+never reaches its deep idle states: on this machine it stays in C1E. Since
+2026-12-15 an lcore with nothing to do waits instead, where the ports allow
+it, until something happens (`src/idle.hpp`, `src/idle.cpp`: `Waiter`;
+amendment 27). Nothing is to be set for it. The router chooses twice:
+
+- **at start, between waiting and sleeping.** Every port is set up with
+  interrupts for received frames asked for (`intr_conf.rxq`), and every
+  receive queue a worker polls is added to that worker's epoll instance
+  (`rte_eth_dev_rx_intr_ctl_q`; `waiters_open` in `src/main.cpp`). If every
+  port takes both, the lcores wait. If one does not, all of them sleep by
+  the clock as before, and the start message names the port and what it
+  answered. All or nothing: a worker polls a queue of each port, and one
+  queue it must look at by the clock makes the wait on the others useless.
+  A port that does not start with interrupts asked for is set up again
+  without them. Setting `idle-interrupt`: `auto` (the default) is the
+  above, `on` makes the fall-back a start error, `off` is the sleep on any
+  port; `on` with `idle-sleep 0` is refused;
+- **while it runs, between polling and waiting.** Under traffic nothing has
+  changed: a round that took packets in is followed by the next at once.
+  `idle-sleep` (S, 100 us) is now the time a loop goes on polling after its
+  last packet; then it waits, and the first packet puts it back to
+  polling. Traffic with gaps shorter than S never meets a wait.
+
+At start: `idle: an lcore without packets for 100 us waits until one
+comes, woken by an interrupt of its port (and every 10 ms for its timers)`,
+or the line of the sleep with the reason (`idle sleep: ... (no interrupts
+for received frames: the driver of the LAN2 port has none for its receive
+queues)`). The X710 on `vfio-pci` and TAP devices have them; a null device
+has not.
+
+What a loop does once it has been idle for S (`Worker::run`,
+`shaper_loop`), in this order:
+
+1. `arm()`: it sets a word, "about to wait", and arms the interrupts of its
+   queues;
+2. one whole round more: the last look;
+3. if that round found nothing either, `wait()`: `epoll_wait`, for 10 ms
+   at most (`IDLE_WAIT_MAX_MS`);
+4. `disarm()`: the word is taken back; then the next round.
+
+What ends a wait:
+
+- a frame on one of its receive queues: the X710 has an interrupt per
+  queue, which `vfio-pci` hands over as an eventfd; a queue of a TAP device
+  is a descriptor that becomes readable;
+- another lcore that left it work, through an eventfd each lcore has for
+  that (`Shared::wake`): a packet in its hand-off ring (`flush_handoff`), a
+  message for the DHCP clients or server passed to worker 0 (`Shared::ctl`),
+  a packet for the shaper (`flush_shape`), a change of the configuration
+  for which every worker stops (`Shared::change`), a question of the main
+  lcore to worker 0, the stop;
+- its time, 10 ms, for the timers.
+
+The shaper has no receive queue: it waits on its eventfd alone, and never
+with a packet in a queue (a backlog is work, as before).
+
+**Nothing may be lost between the last look and the wait.** The order is
+fixed on both sides. The one that waits says so first and looks after. The
+one that leaves work does the work first (the ring) and reads the word
+after, and each side has a full memory barrier between its write and its
+read (`Waiter::arm`, `Waiter::wake`): one of the two then always sees the
+other. The interrupts have the same hole and the same answer: arming one
+makes the card forget the frames that came before, so they are armed
+before the last look, not after it. A `wake()` writes to the eventfd only
+when the other lcore is waiting or about to; the eventfd is
+level-triggered and read empty when the wait returns, so a wake-up that
+came for nothing costs one round.
+
+That word is the shared state amendment 18 would not have: one cache line
+per lcore, written by its owner twice per wait and read by the others at
+the end of `flush_handoff` and `flush_shape`, once per buffer of packets
+handed over, never per packet. Under load nobody waits, so nobody writes
+it. `bench 3 instr` after the change: 1217.1 / 966.6 / 1251.7 / 1222.7
+(before: 1218.6 / 968.2 / 1254.3 / 1225.3); with `tcp` 1227.1 / 967.6 /
+1267.7 / 1232.7; with `vlan` 1267.4 / 1004.6 / 1302.1 / 1260.7; with
+`strip` 1267.4 / 965.6 / 1302.1 / 1221.7. Two things it took to stay
+there, both of the kind section 3 already knows: `flush()` tests its
+buffers before it calls `flush_handoff` and `flush_shape` (with the wake
+in them they were no longer inlined: 1.1 instructions per packet), and
+`NeighTableT::lookup` is always inline (the code added for the interrupts'
+processors, far from the path, had the compiler leave the IPv4 lookup out
+of line: 37 instructions per packet out, 27 in).
+
+**What a wait changes for the timers.** A round still does everything a
+round does, but the rounds of an idle lcore come 10 ms apart instead of
+100 us:
+
+- the expiry of the tables goes one step forward per millisecond seen. The
+  steps a wait jumped over are made right after it
+  (`Worker::expire_missed`, 11 at most), or a table would take ten times
+  its 8 s to be gone through;
+- a worker that holds something whose time is shorter than that does not
+  wait but sleeps by the clock as before (`Worker::settled`): a packet
+  held until a neighbour answers (another worker may learn the neighbour,
+  and wakes nobody for it), a review of its sessions after a change of the
+  rules (paced by rounds);
+- the rest counts in tens of milliseconds or more and is 10 ms late at
+  most: router advertisements, the watch on the uplinks, the DHCP clients
+  and server, the fragments held, the sign of life for the watchdog.
+
+**What the wait brought to light beside it.** A worker that polls finds
+the things that come to it in the order they came, a few to a round. A
+worker that waits is woken by several at once, and reads them in the
+order of its round: its ports, then the rings, by the number of the
+worker they come from. One rule had counted on the first without saying
+so: an ICMP error between LAN networks whose half was not there yet was
+dropped at once, although the note that makes the half was already in a
+ring. It is now kept until the rings have been read, as an answer is
+("Between LAN networks" above has the rule and the count: 95 of 300 such
+errors got through with the wait before it, 300 after). Anything new that
+one lcore tells another must be read with that in mind: what is told
+first is not what is read first.
+
+**What the X710 needs** (found on the card, 2026-12-15; none of it shows on
+TAP devices):
+
+- *The interrupt of a queue is armed before a wait and never turned off.*
+  The first version turned it off after each wait, as the library's
+  example does (`rte_eth_dev_rx_intr_disable`). With the interrupt of a
+  queue off, the X710 keeps a received frame to itself until the interrupt
+  is armed again or more frames come. Seen three ways: a ping of the
+  router's own address took 18.3 ms on average, with 0.9 % lost, where
+  the lcores slept by the clock beside a port without interrupts (0.74 ms
+  with the interrupts left on); the live test in that setup gave 313 ms
+  for a sparse ping, 16 of 60 UDP sockets answered and 124 Mbit/s for the
+  downloads (1.2 ms, 60 of 60 and 900 Mbit/s with them on); and with
+  `idle-sleep 1000`, an answer that came 0.6 or 0.8 ms after another one,
+  to an lcore still polling, was seen only when that lcore armed again
+  (1.74 and 1.56 ms, against 1.05 and 1.02). Left on, the card raises one
+  interrupt per arming and no more (1 interrupt for 5 000 frames on a
+  queue never armed again; 2 100 interrupts for 2 098 waits that a frame
+  ended), so a loop that polls is not interrupted. Under 8 parallel
+  downloads the live test counted 5 508 interrupts for 138 000 frames:
+  the waits of lcores between two bursts. `rte_eth_dev_rx_intr_disable`
+  is called nowhere, also not at start and not where the lcores end up
+  sleeping by the clock. A card that goes on raising interrupts while
+  armed would pay for their handling under a loop that polls; the live
+  test counts them for that.
+- *Each queue's interrupt is handled on the processor of its lcore.* The
+  kernel puts the interrupt of a queue on a processor of its choice, and
+  that one then wakes the lcore's: two processors come out of C6 one after
+  the other in front of the frame. At start the router writes the lcore's
+  processor into `/proc/irq/N/smp_affinity_list` for the vector of each
+  queue (`irq_pin`; vector q + 1 for queue q, as the Intel drivers count;
+  found in `/proc/interrupts` by the name `vfio-pci` gives it), and says
+  so: `WAN port 0: the interrupt of each receive queue is handled on the
+  processor of its lcore`, or that it could not and why. Measured before
+  it was built in, by hand: 1.41 ms to 1.30 ms for a sparse ping, 1.35
+  to 1.28 ms for one every 10 ms. It needs root, which the service has;
+  nothing is to be undone at stop, the interrupts go with the device.
+- With interrupts asked for, the driver takes its own events (the link)
+  by an interrupt in place of an alarm every 50 ms. The link messages
+  come as before; seen for the link coming up at start only.
+
+**What a TAP device needs.** Its driver reads a queue only after the
+handler of a signal has run, which the kernel sends to the process when a
+frame comes. The wait can be over before that handler ran on another
+thread: the round after it then read nothing and the lcore waited again,
+for all of its 10 ms (seen as pings of 10 ms through an idle router while
+every check of the end-to-end test passed). `Waiter::wait` raises that
+signal on its own thread when something ended the wait.
+
+**What it costs: the first packet after a quiet moment waits for a core to
+wake from a deeper sleep**, and for one core after the other when it
+crosses several lcores (a hand-off, a worker then the shaper). Packets
+that follow each other closely meet none of it, and the throughput is
+what it was.
+
+On the X710 (port 0 as the uplink, a TAP device as the LAN, 4 workers; an
+idle router for 5 s, then pings from the LAN host through the router to a
+host of the home network, the kernel on port 1; `tests/idle-report.py` for
+the first three columns):
+
+| How the lcores idle | Each worker, of a core | Back from a wait or a sleep | Idle state of its core | Ping every 200 ms | Ping every 10 ms |
+|---|---|---|---|---|---|
+| wait for an interrupt (the default there) | 0.35 % | 99 /s | C6, 97 to 99 % | 1.31 ms | 1.21 ms |
+| sleep, `idle-interrupt off` | 1.36 to 1.40 % | 9 555 /s | C1E, 95 % | 1.06 ms | 1.04 ms |
+| polling, `idle-sleep 0` | 99.9 % | 0 | none | 0.90 ms | 0.89 ms |
+
+The downloads of the live test ran at 890 and 895 Mbit/s with the wait
+and at 900 Mbit/s with the sleep (the run with a third port), `rx missed`
+0, `rss_mismatch` 0; they were not run that day with every lcore
+polling. A ping is the worst case here: its
+request comes in by the TAP device, which has no RSS, and its answer is
+ICMP, so both are handed from one worker to another, and each hand-off
+wakes one more core. TCP and UDP between two ports of the card reach
+their worker without that (not measured: the second port was in use).
+
+On two TAP devices (4 workers; pings from the LAN host to the far side):
+
+| How the lcores idle | Each worker, of a core | Back from a wait or a sleep | Idle state of its core | Ping every second | Ping every 10 ms |
+|---|---|---|---|---|---|
+| wait for an interrupt | 0.19 to 0.26 % | 100 /s | C6, 90 to 97 % | 0.32 to 0.35 ms | 0.28 to 0.31 ms |
+| sleep, `idle-sleep 100` | 1.34 to 1.41 % | 9 550 /s | C1E, 95 % | 0.42 to 0.44 ms | 0.33 ms |
+| sleep, `idle-sleep 1000` | 0.3 % | 992 /s | C1E | 0.87 ms | 0.75 ms |
+| polling | 99.8 % | 0 | none | 0.21 ms | 0.16 ms |
+
+With the shaper in the path (5 lcores) the wait costs more than the sleep:
+0.87 to 1.0 ms against 0.53 to 0.58 ms for a sparse ping, four cores
+woken from C6 one after the other. C6 has an exit latency of 290 us in
+this processor's table; about 100 us per core is what the pings show.
+
+Counted: the statistics print, under the line of the time asleep, `waits
+for an interrupt, ended by a frame or another lcore / all: workers
+48/1835 312/2103 252/2043 206/1997, shaper 161/1955` (the rest ran out of
+time: 100 a second on an lcore with nothing to do), and the metrics
+`natrouter.worker.waits` and `natrouter.shaper.waits` carry the same
+(section 9). The time waited is in the time asleep.
+
+One rule here has no test that fails without it: the memory barrier in
+`Waiter::wake`. The two sides must meet within some tens of nanoseconds
+for its absence to show. A model of the two sides alone, with real waits,
+lost wake-ups in 2 of 13 runs without the barrier (5 of 39 540 exchanges,
+1 of 60 000) and in none of 4 runs with it; the unit test of the order
+(`test_idle_wait`) passed without it in every run. It rests on the
+reasoning above, and the comment at the barrier says so.
+
+Late and lost answers that are not the wait's: port 0 damages a few
+received frames, mostly the first after a short pause (section 8, the
+live tests; `rx_crc_errors`). A probe that sends pings in pairs, 250 to
+500 us apart (`tests/ping-pairs.py`), saw it in the same numbers with every lcore polling
+(`idle-sleep 0`: 9 second answers later than 20 ms and 24 lost of 1 200,
+38 damaged frames) and with the wait (9 and 14, 38 damaged frames). The
+same probe on TAP devices: 800 pairs, none late, none lost.
 
 ### Jumbo frames on the LAN
 
@@ -3041,6 +3410,14 @@ end-to-end test through kernel network namespaces and TAP devices):
 - VLANs with priorities and stacked tags, and several networks on the LAN
   port (section 3), in the unit tests and in three runs of the end-to-end
   test.
+- the tag of received frames removed by the NIC (2026-12-14, amendment
+  26; section 3, "VLAN tags and the NIC"): the rule that says which ports
+  ask for it and the setting in the unit tests (`test_vlan`; frames a NIC
+  untagged were already there), the gain with `build/bench`, the card's
+  part on X710 port 0 in loopback, and a start of the router on that
+  port. `tests/e2e-netns.sh` passed with it (TAP devices cannot remove
+  tags: there it only shows that nothing else moved). Not done: a tagged
+  frame through the router on the card (item 15 below).
 
 - the configuration file (section 7), in the unit tests (the format, the
   order of file and options, every kind of refused line, the EAL lines,
@@ -3156,6 +3533,54 @@ end-to-end test through kernel network namespaces and TAP devices):
   on the X710, no run with the DNS traffic of a real LAN, and the
   defaults (30 s, 10 s) are chosen from what other routers do, not
   measured here.
+
+- waiting for an interrupt (section 3, "Waiting for an interrupt",
+  amendment 27), 2026-12-15, chosen by the router where every port has
+  interrupts. Unit tests (`test_idle_wait`, and the settings and the
+  metrics in their own): one waiter alone and woken from another thread;
+  the order of the two sides over a ring; a hand-off, a packet for the
+  shaper, a DHCP request for worker 0 and `Shared::change` each end a
+  wait; `settled`; `expire_missed` and its limit; the interrupt of a
+  queue found in a list of the kernel's and written to a made-up `/proc`.
+  Each of those rules was taken out once and a check seen to fail, except
+  the barrier in `Waiter::wake` (section 3 says why). `tests/e2e-netns.sh`
+  has ten checks for it (152 in all): the start line, four idle workers
+  back about 100 times a second (99 seen; 9 550 with `idle-interrupt
+  off`, checked too), sparse pings under 5 ms also when the shaper is in
+  the path (0.37 and 1.05 ms), the waits in the metrics and in the
+  statistics. The five other TAP suites and the service test passed with
+  it, the service under the unit's system call filter: `e2e-twin-lan.sh`
+  17, `e2e-lan-dhcp.sh` 72, `e2e-dualwan.sh` 37, `e2e-dhcp.sh` 102,
+  `e2e-lan.sh` 104, `systemd-test.sh` 18, on the last build of the day.
+  One of them found something first: `e2e-lan.sh` failed its check of an
+  ICMP error between LAN networks, one run in two, on a race that was
+  older than the wait (section 3, "Between LAN networks" and "What the
+  wait brought to light beside it"). The check sent one datagram and had
+  passed by luck before; it now sends 40 over each family and wants every
+  error back, and against a build without the rule it gets 13 and 35.
+  On the X710
+  (port 0 alone as the uplink, a TAP device as the LAN; port 1 carried
+  the workstation's connections): `tests/live-wan-test.sh` passed with
+  the lcores waiting (890 Mbit/s over 8 downloads, `rx missed` 0,
+  `rss_mismatch` 0, 0.32 to 0.35 % of a core per idle worker, C6 for 94
+  to 99 % of the time; again on the last build of the day, after the
+  rule for the ICMP errors: 884 Mbit/s, 0.37 to 0.38 %, C6 for 98 to
+  99 %, a sparse ping in 1.33 ms) and with `MIXED=1`, a third port without
+  interrupts that makes the lcores sleep by the clock (900 Mbit/s). The
+  test has two checks of its own for this: a sparse ping under 3 ms on
+  average in either mode, and under the downloads fewer interrupts of
+  the card than a fifth of the frames. The first was seen to fail with
+  the queue interrupts turned off (313 ms), in the mixed run; the second
+  has never failed (the X710 raises one interrupt per arming whatever is
+  done). Not done:
+  both ports of the card at once with the wait (`live-two-port-test.sh`),
+  so no TCP or UDP timing without a hand-off; the shaper on the card; a
+  link that goes down and comes back while the lcores wait (the driver
+  serves the link by interrupt then: seen coming up at start only); a
+  card other than the X710; the power itself (only the idle states were
+  read); a service started by the installed unit, and with it the
+  interrupts' processors set under the unit's restrictions (set as root
+  from a shell only).
 
 - the idle sleep of the workers and the shaper (section 3, "Idle sleep",
   amendment 18), 2026-12-12, on by default at 100 us. Unit tests: the
@@ -3371,9 +3796,10 @@ Not built yet, in the order I would do them:
    (802.3 frames with a length field of 39, padded to 60 bytes, one every
    2 s, seen with a capture on the uplink). The card counts and drops them;
    nothing is lost.
-   Then, with VLANs: the router itself on the card, a port in double-VLAN
-   mode that also receives single-tagged and untagged frames, and outer
-   type 0x8100 (section 3, "Not verified").
+   Then, with VLANs: tagged traffic through the router on the card (it
+   has started there with an uplink on a VLAN, item 15), a port in
+   double-VLAN mode that also receives single-tagged and untagged frames,
+   and outer type 0x8100 (section 3, "Not verified").
 2. **IPv4 fragments, what remains** (they are forwarded now: section 4,
    "Fragments"). A ping to the router itself in fragments, which needs
    reassembly; ICMP errors that arrive in fragments; rewriting the
@@ -3515,6 +3941,48 @@ Not built yet, in the order I would do them:
    with this even though it is not DHCP; names for the hosts, which
    needs a small DNS answerer in the router; the reserved hosts and the
    leases through the control socket; a relay.
+15. **VLAN tags and the NIC, what remains** (removal built 2026-12-14,
+   section 3). First a tagged frame through the router on the X710 with
+   the card removing the tag: the home switch does not carry a VLAN
+   between two of its ports as it is set, so it needs the VLAN made on
+   the switch, or a cable between the two ports and a second test host,
+   or the provider's line itself. Port 1 has not been through the
+   loopback test with removal (port 0 only). Then: insertion on a card
+   whose driver has a vector transmit function for it (the planned
+   four-port card, if it is not an X710: `hw-steer-test ... insert cost`
+   tells in a minute), which would save the 5 ns that a packet towards a
+   tagged uplink pays for the tag; and removal on a port that several
+   uplinks share, which needs the look-ahead to read the VLAN beside the
+   frame at no cost for everyone else.
+
+16. **Waiting for an interrupt, what remains** (built 2026-12-15, section
+   3). First the two-port live test with the wait, when port 1 is free:
+   it is the only place where TCP and UDP reach their worker straight
+   from the card on both sides, and so the only honest number for what a
+   first packet waits. Then, by what the measurements say would pay:
+   - a limit on how deep the lcores' cores may sleep. The delay of a
+     first packet is the wake-up from C6, about 100 us per core crossed.
+     The kernel takes a limit per processor
+     (`/sys/devices/system/cpu/cpuN/power/pm_qos_resume_latency_us`):
+     with C6 ruled out a waiting core would sit in C1E, as the sleep by
+     the clock leaves it, and should then answer faster than that sleep
+     does, at 100 wake-ups a second in place of 9 500. Not tried. It
+     would be a setting (a delay against a deeper sleep is the user's
+     choice), written at start and taken back at stop;
+   - the same question for the shaper, where four cores wake in a row
+     for one packet (0.9 ms against 0.55 ms on TAP devices): the worker
+     that passes a packet to the shaper could go on polling for the time
+     the shaper needs, in place of waiting for its turn again;
+   - another card. Two things here are the X710's: its interrupt is
+     never turned off, because the card then holds frames back, and it
+     raises one interrupt per arming. A card that raises one per frame
+     while armed needs it turned off after a wait and must not hold
+     frames back for that; the live test's count of interrupts under the
+     downloads and its sparse ping tell which kind a card is. The vector
+     of a queue (q + 1) is the Intel drivers' numbering too;
+   - a link that goes down and up while the lcores wait, on the card;
+   - the power: read at the wall or from the processor's counters, for
+     an idle router in each of the three ways.
 
 ## 9. Operation
 
@@ -3603,6 +4071,17 @@ flows take two ports, one comes back), `promtool check rules` for the
 alert file. Not done: this version of the dashboard is not in the
 installed Grafana, the alert file is not in the installed Prometheus
 (both need access I do not have), and no alert has been seen firing.
+
+Waiting for an interrupt (section 3) added two sums of events,
+`natrouter.worker.waits` per worker and `natrouter.shaper.waits`, each
+with an attribute `end`: `woken` (a frame or another lcore ended the
+wait) or `timeout` (its 10 ms ran out). They are sent only where the
+lcores wait. An lcore with nothing to do shows 100 timeouts a second and
+no more; `woken` near the packet rate means the traffic comes in gaps
+longer than `idle-sleep`, each packet paying a wake-up. The time waited
+is counted in the two sums below, with the time slept. No panel yet.
+Verified: the unit test of the document and `tests/e2e-netns.sh` (the
+values of a run, and the line of the statistics).
 
 The idle sleep (section 3) added two sums, `natrouter.worker.sleep.time`
 per worker and `natrouter.shaper.sleep.time`, in microseconds: the time

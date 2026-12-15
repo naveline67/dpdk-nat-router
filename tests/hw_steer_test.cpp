@@ -8,6 +8,7 @@
 // in src/steer.hpp.
 //
 //   sudo build/hw-steer-test -l 0 -a 0000:04:00.0 -a 0000:04:00.1 -- [workers] [flows] [vlan] [8100] [qinq] [swap]
+//                            [strip] [insert] [cost]
 //
 // With a VLAN ([OUTER.]ID, as the router's --wan-vlan) every frame is sent
 // with that 802.1Q tag, or with two stacked tags: the NIC must hash the
@@ -19,11 +20,24 @@
 // tagged frames to the port's own address must come back as untagged ones
 // do, at the minimum size and at full size (1518 bytes with the tag).
 //
+// "strip" asks the NIC to remove the tag of received frames
+// (RTE_ETH_RX_OFFLOAD_VLAN_STRIP), "insert" to write the tag of sent ones
+// from the buffer's fields (RTE_ETH_TX_OFFLOAD_VLAN_INSERT); one tag only.
+// The frames must then land on the same queues with the same hash, and the
+// test prints which receive and transmit functions the driver chose. "cost"
+// adds a measure: frames go round through the port, forwarded by one core as
+// a router would (tag off, new addresses, tag on), and the time per frame is
+// printed, driver included. Run it with and without "strip" and "insert" to
+// know what they are worth on a card. With VLAN 0 the frames have no tag:
+// "0 cost" and "0 insert cost" then tell what the transmit function the
+// driver takes for "insert" costs by itself.
+//
 // Port 0 is tested with the LAN key, port 1 with the WAN key. IPv4 frames
 // must follow their endpoint (source on the LAN port, destination on the WAN
 // port); IPv6 frames must land on Steering::owner6 of their flow, which is
 // the same worker on both ports.
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -43,6 +57,8 @@ static uint16_t g_vlan;   // 0: untagged frames
 static uint16_t g_outer;  // 0: one tag; else the VLAN of a second tag in front
 static uint16_t g_outer_type = 0x88a8;
 static bool g_qinq;  // configure the port for two tags (RTE_ETH_RX_OFFLOAD_VLAN_EXTEND)
+static bool g_strip, g_insert, g_cost;
+static uint16_t g_prio;  // 802.1p priority written in the tag
 static uint32_t g_rng = 0x2545F491;
 static uint32_t rnd() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng; }
 static rte_be32_t IP4(unsigned a, unsigned b, unsigned c, unsigned d) { return rte_cpu_to_be_32(RTE_IPV4(a, b, c, d)); }
@@ -55,7 +71,11 @@ static void fail(const char* what) {
 
 static rte_mbuf* with_tag(rte_mbuf* m) {
     if (!g_vlan) return m;
-    m->vlan_tci = g_vlan;
+    m->vlan_tci = static_cast<uint16_t>(g_prio << 13 | g_vlan);
+    if (g_insert) {  // the NIC writes it
+        m->ol_flags |= RTE_MBUF_F_TX_VLAN;
+        return m;
+    }
     if (rte_vlan_insert(&m) != 0) fail("vlan insert");
     if (!g_outer) return m;
     m->vlan_tci = g_outer;
@@ -175,6 +195,105 @@ static unsigned echoed(uint16_t port, unsigned nw, const rte_ether_addr& mac, bo
     return back;
 }
 
+// What forwarding one frame costs with the tags done this way, driver
+// included. 64 frames per queue go round through the port in loopback. One
+// core takes them in bursts and does to each what a router does at its two
+// edges: the tag off (already done when the NIC removed it), new addresses
+// and one hop less, the tag on (left to the NIC with "insert"). Timed: from
+// before the receive call to after the transmit call, for the bursts that
+// brought frames. Between two rounds the core waits, untimed, for the frames
+// to come back, so that the bursts are full.
+static bool cost(uint16_t port, unsigned nw, const rte_ether_addr& mac) {
+    g_prio = 5;  // the whole tag must come back, not only the VLAN
+    const uint16_t tci = static_cast<uint16_t>(g_prio << 13 | g_vlan);
+    const unsigned inflight = 64 * nw;
+    for (unsigned k = 0; k < inflight; k++) {
+        rte_mbuf* m = frame(mac, IP4(192, 168, 10, 2 + rnd() % 250), rte_cpu_to_be_32(rnd() | 0x01000000), IPPROTO_UDP,
+                            static_cast<uint16_t>(1024 + rnd() % 64000), static_cast<uint16_t>(1 + rnd() % 65000));
+        if (rte_eth_tx_burst(port, 0, &m, 1) != 1) rte_pktmbuf_free(m);
+        rte_delay_us(20);
+    }
+    g_prio = 0;
+    const rte_ether_addr src{{0x02, 0, 0, 0, 0, 0x01}};
+    const uint64_t hz = rte_get_tsc_hz();
+    const unsigned windows = 11;
+    std::vector<double> per;
+    uint64_t pkts = 0, bursts = 0, stripped = 0, in_frame = 0, wrong = 0, refused = 0;
+    for (unsigned w = 0; w <= windows; w++) {  // window 0 warms up and is not counted
+        uint64_t cyc = 0, n = 0;
+        const uint64_t end = rte_rdtsc() + hz / 5;
+        while (rte_rdtsc() < end) {
+            for (uint16_t q = 0; q < nw; q++) {
+                rte_mbuf* rx[32];
+                const uint64_t t0 = rte_rdtsc();
+                const uint16_t nr = rte_eth_rx_burst(port, q, rx, 32);
+                if (!nr) continue;
+                for (uint16_t i = 0; i < nr; i++) {
+                    rte_mbuf* m = rx[i];
+                    auto* d = rte_pktmbuf_mtod(m, uint8_t*);
+                    uint16_t got = 0xffff;
+                    if (!g_vlan) {  // no tag at all: what the receive and transmit functions cost by themselves
+                        got = tci;
+                    } else if (m->ol_flags & RTE_MBUF_F_RX_VLAN_STRIPPED) {
+                        got = m->vlan_tci;
+                        stripped += w > 0;
+                    } else if (ld16(d + 12) == RTE_BE16(RTE_ETHER_TYPE_VLAN)) {
+                        got = rte_be_to_cpu_16(ld16(d + 14));
+                        std::memmove(d + 4, d, 12);
+                        d = reinterpret_cast<uint8_t*>(rte_pktmbuf_adj(m, 4));
+                        in_frame += w > 0;
+                    }
+                    wrong += got != tci;
+                    std::memcpy(d, mac.addr_bytes, 6);
+                    std::memcpy(d + 6, src.addr_bytes, 6);
+                    d[14 + IPH_TTL]--;
+                    if (!g_vlan) {
+                    } else if (g_insert) {
+                        m->vlan_tci = tci;
+                        m->ol_flags |= RTE_MBUF_F_TX_VLAN;
+                    } else {
+                        auto* t = reinterpret_cast<uint8_t*>(rte_pktmbuf_prepend(m, 4));
+                        std::memmove(t, d, 12);
+                        put<uint16_t>(t + 12, RTE_BE16(RTE_ETHER_TYPE_VLAN));
+                        put<uint16_t>(t + 14, rte_cpu_to_be_16(tci));
+                    }
+                }
+                const uint16_t sent = rte_eth_tx_burst(port, 0, rx, nr);
+                cyc += rte_rdtsc() - t0;
+                n += sent;
+                if (w > 0) { bursts++; refused += nr - sent; }
+                if (sent < nr) rte_pktmbuf_free_bulk(rx + sent, nr - sent);
+            }
+            rte_delay_us(30);
+        }
+        if (w > 0 && n) per.push_back(static_cast<double>(cyc) / static_cast<double>(n));
+        if (w > 0) pkts += n;
+    }
+    // Take the frames out again.
+    for (int spin = 0; spin < 200; spin++) {
+        for (uint16_t q = 0; q < nw; q++) {
+            rte_mbuf* rx[32];
+            rte_pktmbuf_free_bulk(rx, rte_eth_rx_burst(port, q, rx, 32));
+        }
+        rte_delay_us(100);
+    }
+    if (per.size() < windows || !bursts) {
+        std::printf("  cost: the frames did not keep going round (%lu forwarded)  FAIL\n", pkts);
+        return false;
+    }
+    std::sort(per.begin(), per.end());
+    const double ns = 1e9 / static_cast<double>(hz);
+    const bool ok = wrong == 0 && (g_strip ? in_frame == 0 : stripped == 0);
+    if (!g_vlan) std::printf("  frames without a tag:\n");
+    std::printf("  cost of a forwarded frame, receive and transmit functions included: median %.1f ns (lowest %.1f, highest %.1f; "
+                "%u windows of 200 ms)\n", per[per.size() / 2] * ns, per.front() * ns, per.back() * ns, windows);
+    std::printf("     %lu frames in bursts of %.1f; tag removed by the NIC on %lu, by the test on %lu; "
+                "came back with another tag than sent (VLAN %u, priority 5): %lu; refused by the transmit queue %lu  %s\n",
+                pkts, static_cast<double>(pkts + refused) / static_cast<double>(bursts), stripped, in_frame, g_vlan, wrong,
+                refused, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 struct Result {
     unsigned sent = 0, rx = 0, queue_ok = 0, hash_ok = 0, hash_present = 0;
     unsigned tag_stripped = 0;  // frames whose tag the NIC had taken off
@@ -206,6 +325,17 @@ static bool test_port(uint16_t port, Side side, unsigned nw, unsigned flows) {
         if (!(info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_VLAN_EXTEND)) fail("the port has no double-VLAN mode");
         conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_EXTEND;
     }
+    if (g_strip) {
+        if (!(info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)) fail("the port cannot remove VLAN tags");
+        conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
+    }
+    if (g_insert) {
+        if (!(info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_VLAN_INSERT)) fail("the port cannot insert VLAN tags");
+        conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
+    }
+    // The two the router always asks for: they take part in the driver's choice of its functions.
+    conf.rxmode.offloads |= info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_IPV4_CKSUM;
+    conf.txmode.offloads |= info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
     if (rte_eth_dev_configure(port, static_cast<uint16_t>(nw), 1, &conf) != 0) fail("configure");
     if (g_qinq) {
         int rc = rte_eth_dev_set_vlan_ether_type(port, RTE_ETH_VLAN_TYPE_OUTER, g_outer_type);
@@ -215,6 +345,12 @@ static bool test_port(uint16_t port, Side side, unsigned nw, unsigned flows) {
         if (rte_eth_rx_queue_setup(port, q, 1024, rte_eth_dev_socket_id(port), nullptr, g_pool) != 0) fail("rxq");
     if (rte_eth_tx_queue_setup(port, 0, 1024, rte_eth_dev_socket_id(port), nullptr) != 0) fail("txq");
     if (rte_eth_dev_start(port) != 0) fail("start");
+    {
+        rte_eth_burst_mode rxm{}, txm{};
+        if (rte_eth_rx_burst_mode_get(port, 0, &rxm) == 0 && rte_eth_tx_burst_mode_get(port, 0, &txm) == 0)
+            std::printf("  VLAN tag removed by %s, written by %s; receive path \"%s\", transmit path \"%s\"\n",
+                        g_strip ? "the NIC" : "the software", g_insert ? "the NIC" : "the software", rxm.info, txm.info);
+    }
     rte_eth_promiscuous_enable(port);
     std::vector<rte_eth_rss_reta_entry64> rc(st.reta[side].size() / RTE_ETH_RETA_GROUP_SIZE + 1);
     for (size_t i = 0; i < st.reta[side].size(); i++) {
@@ -346,6 +482,7 @@ static bool test_port(uint16_t port, Side side, unsigned nw, unsigned flows) {
             }
         }
         bool ok = r.rx == r.sent && r.rx > 0 && r.queue_ok == r.rx && r.hash_ok == r.hash_present;
+        if (g_strip) ok = ok && r.tag_stripped == r.rx;
         // IPv4 with ports: one endpoint must stay on one queue whatever its
         // peers are. IPv6 flows are spread by both ends, so there it says nothing.
         bool endpoint_rule = !kind.v6 && (ports || side == LAN);
@@ -359,6 +496,7 @@ static bool test_port(uint16_t port, Side side, unsigned nw, unsigned flows) {
         for (unsigned q = 0; q < nw; q++) std::printf(" %u", r.per_queue[q]);
         std::printf("\n");
     }
+    if (g_cost) all_ok = cost(port, nw, mac) && all_ok;
     if (g_vlan) {
         // The router does not run promiscuous. The untagged frames are the
         // control: if they do not come back either, loopback itself needs
@@ -413,23 +551,32 @@ int main(int argc, char** argv) {
         if (std::string_view(argv[i]) == "swap") swap = true;
         else if (std::string_view(argv[i]) == "8100") g_outer_type = 0x8100;
         else if (std::string_view(argv[i]) == "qinq") g_qinq = true;
+        else if (std::string_view(argv[i]) == "strip") g_strip = true;
+        else if (std::string_view(argv[i]) == "insert") g_insert = true;
+        else if (std::string_view(argv[i]) == "cost") g_cost = true;
         else fail("unknown argument");
     }
     if (nw < 2 || nw > 32) fail("workers must be 2..32");
     if (vlan > 4094 || outer > 4094) fail("vlan must be 1..4094");
     g_vlan = static_cast<uint16_t>(vlan);
     g_outer = static_cast<uint16_t>(outer);
+    if ((g_strip || g_insert || g_cost) && (g_outer || g_qinq)) fail("strip, insert and cost go with one VLAN tag");
+    if (g_strip && !g_vlan) fail("strip needs a VLAN");
     if (g_outer) std::printf("every frame is sent with two tags: VLAN %u (type 0x%04x) outside, VLAN %u inside\n", g_outer, g_outer_type, g_vlan);
     else if (g_vlan) std::printf("every frame is sent with the 802.1Q tag of VLAN %u\n", g_vlan);
     g_pool = rte_pktmbuf_pool_create("hw_pool", 16383, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
     if (!g_pool) fail(rte_strerror(rte_errno));
-    if (rte_eth_dev_count_avail() < 2) fail("two ports are needed");
+    // With one port only (-a given once) that port is tested alone, with the
+    // LAN key, or the WAN key with "swap": the other one can stay with the
+    // kernel and whatever uses it.
+    const bool both = rte_eth_dev_count_avail() >= 2;
+    if (rte_eth_dev_count_avail() < 1) fail("a port is needed");
     // "swap" gives port 0 the WAN key and port 1 the LAN key: it tells a
     // property of a port from a property of a key.
     bool ok = test_port(0, swap ? WAN : LAN, nw, flows);
-    ok = test_port(1, swap ? LAN : WAN, nw, flows) && ok;
-    std::printf("\n%s\n", ok ? "NIC steering matches the model on both ports (IPv4 by endpoint, IPv6 by flow, same worker both ways)"
-                              : "NIC steering does NOT match the model");
+    if (both) ok = test_port(1, swap ? LAN : WAN, nw, flows) && ok;
+    std::printf("\n%s%s\n", ok ? "NIC steering matches the model (IPv4 by endpoint, IPv6 by flow, same worker both ways)"
+                                : "NIC steering does NOT match the model", both ? ", both ports" : ", one port tested");
     rte_eal_cleanup();
     return ok ? 0 : 1;
 }

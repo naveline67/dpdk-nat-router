@@ -177,6 +177,11 @@ struct Config {
     std::vector<UplinkRule> up_rules;   // --uplink-rule, first match decides
     bool failback_move = false;         // --failback move: a mapping follows its host back to the preferred uplink
     uint16_t outer_tpid = 0x88a8;       // EtherType of the outer tag of a stacked pair (the inner one is 0x8100)
+    // The tag of a received frame removed by the NIC, which then leaves the
+    // VLAN beside the frame (Worker::untag reads it there): where that is a
+    // gain (nic_strip below), on every port that has a VLAN, or nowhere.
+    enum VlanStrip : uint8_t { STRIP_AUTO, STRIP_ON, STRIP_OFF };
+    VlanStrip vlan_strip = STRIP_AUTO;
     uint32_t lan_mtu = WAN_MTU;         // largest IP packet on the LAN links, all networks alike; above 1500 = jumbo frames
     uint32_t mbufs = 0;                 // packet buffers in the pool; 0 = as many as the workers and the shaper call for
     uint16_t nat_port_first = 1024, nat_port_last = 65535;
@@ -202,6 +207,14 @@ struct Config {
     // its loop when no packet comes (idle.hpp), in microseconds. 0 = never
     // sleep: every lcore polls all the time.
     uint32_t idle_sleep_us = 100;
+    // In place of that sleep, an lcore waits until a frame comes: the port
+    // raises an interrupt for it (idle.hpp, Waiter). Where every port can
+    // (auto, and the sleep where one cannot), or it is a start error (on),
+    // or never (off). With it, idle_sleep_us is how long a loop goes on
+    // polling after its last packet. Nothing of this with idle_sleep_us 0.
+    enum IdleIntr : uint8_t { INTR_AUTO, INTR_ON, INTR_OFF };
+    IdleIntr idle_intr = INTR_AUTO;
+    bool want_intr() const { return idle_sleep_us && idle_intr != INTR_OFF; }
     // Metrics pushed to an OpenTelemetry backend (telemetry.hpp). Empty endpoint = off.
     std::string otlp_endpoint;          // http://HOST[:PORT][/PATH]
     uint32_t otlp_interval_s = 10;
@@ -314,6 +327,37 @@ struct Config {
     bool tagged(Side s) const {
         for (unsigned i = 0; i < nets(s); i++) if (net(s, i).tag.vid) return true;
         return false;
+    }
+    // Is the NIC of that port (an index in `ports`) asked to remove the tag
+    // of received frames? Never on a port without a VLAN, nor on one with
+    // stacked tags (the port is then in double-VLAN mode, where the driver
+    // has other receive functions and removes another tag), nor on a port
+    // that several uplinks share (Worker::look_ahead tells them apart by the
+    // tag it finds in the frame; reading it beside the frame as well cost
+    // every packet of every configuration two instructions).
+    //
+    // Otherwise by the setting, and by default only where it is a gain: a
+    // frame whose tag the router removes itself keeps 4 free bytes in front,
+    // in memory the processor already holds, and a tag written there on the
+    // way out is cheap. Without them the tag on the way out goes into the
+    // buffer's headroom, memory nobody has touched, and that costs more than
+    // the removal saved (SPEC section 3, "VLAN tags and the NIC"). So the NIC
+    // removes the tags of a port when the frames that come in there leave
+    // without one: no network of the other side has a VLAN and, for a LAN
+    // port, the LAN networks are not routed to each other.
+    bool nic_strip(unsigned pi) const {
+        const Side s = ports[pi].side;
+        bool vlan = false;
+        unsigned here = 0;
+        for (unsigned i = 0; i < nets(s); i++) {
+            if (net(s, i).port != pi) continue;
+            if (net(s, i).tag.outer) return false;
+            vlan = vlan || net(s, i).tag.vid;
+            here++;
+        }
+        if (!vlan || vlan_strip == STRIP_OFF || (s == WAN && here > 1)) return false;
+        if (vlan_strip == STRIP_ON) return true;
+        return !tagged(s == LAN ? WAN : LAN) && !(s == LAN && lan_routing);
     }
     // Is that direction shaped on some uplink?
     bool shaped(Side egress) const {

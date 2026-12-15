@@ -23,6 +23,15 @@
 // then, when there is still nothing, is it the first packet of a new flow
 // for the rules to judge. The note of a flow is put in the ring before the
 // packet that opened it is sent, so the answer cannot come first.
+//
+// The same for an ICMP error, which is forwarded only when it is about a
+// half that exists: the "port unreachable" a host answers the first datagram
+// of a flow with is about the half that the note makes. It is kept as an
+// answer is, and dropped when the rings have been read and there is still
+// nothing. (Until 2026-12-15 it was dropped at once. With workers that poll
+// that was never seen; with the timed sleep one such error in eight was
+// lost, and two in three with workers that wait for an interrupt, which a
+// note and an error wake at the same moment.)
 #include <netinet/in.h>
 
 #include <rte_ring.h>
@@ -127,7 +136,7 @@ void Worker::lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic) {
         return drop(m, st.ttl);
     }
     if (err) {  // errors never create or refresh state
-        if (!lan.find(k)) return drop(m, st.filtered);
+        if (!lan.find(k)) return lan_later(m) ? void() : drop(m, st.filtered);
         st.icmp_err++;
     } else {
         Session6* s = lan_flow(m, k, p.l4);
@@ -159,7 +168,7 @@ void Worker::lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic) {
         return drop(m, st.ttl);
     }
     if (f.err) {
-        if (!lan.find(f.k)) return drop(m, st.filtered);
+        if (!lan.find(f.k)) return lan_later(m) ? void() : drop(m, st.filtered);
         st.icmp_err++;
     } else {
         Session6* s = lan_flow(m, f.k, p.l4);
@@ -175,17 +184,23 @@ void Worker::lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic) {
 // A TCP packet that opens a connection: SYN without ACK.
 static bool tcp_opens(uint8_t flags) { return (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN; }
 
+// Keeps a packet whose half this worker does not have until the rings have
+// been read, at the end of this round (lan_retry). False when it has to be
+// judged now: the rings have been read, or there is no room. (Nor a first
+// fragment: what is remembered of its datagram is being written.)
+bool Worker::lan_later(rte_mbuf* m) {
+    if (lan_final_ || first_frag_ || nlheld_ >= LAN_HOLD) return false;
+    lheld_[nlheld_++] = m;
+    return true;
+}
+
 // This worker's half of the flow of a packet. Null when the packet is not to
 // be forwarded now: it is kept until the notes of this round have been read,
 // or the rules refuse the flow it would open, or the table is full; the
 // packet is then no longer the caller's.
 Session6* Worker::lan_flow(rte_mbuf* m, const Flow6Key& k, const uint8_t* l4) {
     if (Session6* s = lan.find(k)) return s;
-    // (Not a fragment: what is remembered of its datagram is being written.)
-    if (!lan_final_ && !first_frag_ && nlheld_ < LAN_HOLD) {
-        lheld_[nlheld_++] = m;
-        return nullptr;
-    }
+    if (lan_later(m)) return nullptr;
     const bool ports = k.proto != P_ICMP;
     const uint16_t ip = ports ? rte_be_to_cpu_16(k.inside_port) : 0, rp = ports ? rte_be_to_cpu_16(k.remote_port) : 0;
     if (lan_verdict(k.inside, ip, k.remote, rp, static_cast<Proto>(k.proto), fw_ctx(), true) == V_DENY) {

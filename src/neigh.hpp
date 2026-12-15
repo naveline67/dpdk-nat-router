@@ -36,7 +36,10 @@ public:
 
     // Returns true and fills mac when a usable entry exists. want_req is set
     // when the caller should send an ARP request for ip (miss or refresh).
-    bool lookup(unsigned s, const Addr& ip, rte_ether_addr& mac, uint64_t now, bool& want_req) {
+    // Always inline: every forwarded packet asks, and the compiler has left
+    // the IPv4 one out of line when code was added elsewhere in the program
+    // (37 instructions per packet, seen with "bench 3 instr").
+    [[gnu::always_inline]] bool lookup(unsigned s, const Addr& ip, rte_ether_addr& mac, uint64_t now, bool& want_req) {
         Entry e{};
         bool found = false;
         uint32_t sn;

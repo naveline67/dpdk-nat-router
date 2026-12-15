@@ -243,6 +243,33 @@ fragments() {
     else fail "the router forwarded ${fwd:-no} fragments and dropped ${drop:-?} (expected $1 or more, and 0)"; fi
 }
 
+# How the lcores idle. Wake-ups per second of each lcore thread of the router
+# over two quiet seconds, as the kernel counts them: a thread that waits for
+# an interrupt comes back for its timers about 100 times a second, one that
+# sleeps between two rounds about 9600 times (idle-sleep 100), one that polls
+# never.
+lcore_threads() {
+    local t
+    for t in /proc/"$ROUTER_PID"/task/*; do
+        case $(cat "$t/comm" 2>/dev/null) in dpdk-worker*) awk '/^voluntary_ctxt/{print $2}' "$t/status";; esac
+    done
+}
+lcore_wakeups() { paste <(lcore_threads) <(sleep 2; lcore_threads) | awk '{printf "%d ", ($2 - $1) / 2}'; }
+# True when at least $1 of the numbers in $2 are from $3 to $4 and none is above $4.
+wakeups_within() { echo "$2" | awk -v need="$1" -v lo="$3" -v hi="$4" '{n = 0; for (i = 1; i <= NF; i++) { if ($i > hi) exit 1; if ($i >= lo) n++ } exit n >= need ? 0 : 1}'; }
+# The worst average of four pings of five packets, 0.2 s apart, to the far
+# host. Each ping has an identifier of its own, so their echoes are not all
+# owned by the same worker: some are passed from one worker to another. A
+# wait that only its time ended would add up to 10 ms to each packet it held.
+sparse_ping_ms() {
+    local worst=0 rtt
+    for _ in 1 2 3 4; do
+        rtt=$(ip netns exec nr-lan ping -c 5 -i 0.2 -W 2 100.64.9.9 | sed -n 's/.*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p')
+        worst=$(python3 -c "print(max($worst, float('${rtt:-999}')))")
+    done
+    echo "$worst"
+}
+
 echo "== plain NAT, 4 workers =="
 start_router
 check "ping router LAN address"        ip netns exec nr-lan ping -c 2 -W 2 192.168.77.1
@@ -250,6 +277,15 @@ first_packet ""
 check "ping WAN gateway through NAT"   ip netns exec nr-lan ping -c 2 -W 2 198.51.100.1
 check "ping far host through NAT"      ip netns exec nr-lan ping -c 2 -W 2 100.64.9.9
 check "ping router WAN address from outside" ip netns exec nr-wan ping -c 2 -W 2 198.51.100.2
+# An lcore without packets waits for an interrupt of its ports: a TAP device has one per queue.
+if grep -q '^idle: an lcore without packets for 100 us waits until one comes' "$TMP/router.log"; then ok "the lcores wait for an interrupt when they have no packets"
+else fail "the lcores wait for an interrupt when they have no packets: $(grep '^idle' "$TMP/router.log")"; fi
+WAKES=$(lcore_wakeups)
+if wakeups_within 4 "$WAKES" 20 500; then ok "four idle workers come back about 100 times a second (${WAKES% })"
+else fail "four idle workers come back about 100 times a second: $WAKES"; fi
+RTT=$(sparse_ping_ms)
+if python3 -c "import sys; sys.exit(0 if 0 < $RTT < 5 else 1)"; then ok "a packet ends the wait, also one passed to another worker: sparse pings, $RTT ms at worst"
+else fail "a packet ends the wait: sparse pings take $RTT ms"; fi
 if ip netns exec nr-lan ping -c 1 -W 2 -t 1 100.64.9.9 2>&1 | grep -q "From 192.168.77.1.*exceeded"; then
     ok "TTL 1 gets Time Exceeded from the router"; else fail "TTL 1 gets Time Exceeded from the router"; fi
 check "TCP download 20 MB" ip netns exec nr-lan curl -sS --max-time 60 -o "$TMP/got" http://100.64.9.9:8080/blob
@@ -316,6 +352,16 @@ stop_router
 held 3
 fragments 100
 echo "-- router statistics --"; grep -A4 '^workers rx' "$TMP/router.log" | tail -5
+
+echo "== the sleep between two rounds, where waiting for an interrupt is turned off =="
+start_router --idle-interrupt off
+if grep -q '^idle sleep: an lcore without packets sleeps up to 100 us between two rounds' "$TMP/router.log"; then ok "the lcores sleep between two rounds"
+else fail "the lcores sleep between two rounds: $(grep '^idle' "$TMP/router.log")"; fi
+check "ping far host through NAT" ip netns exec nr-lan ping -c 3 -i 0.2 -W 2 100.64.9.9
+WAKES=$(lcore_wakeups)
+if wakeups_within 4 "$WAKES" 2000 20000; then ok "four idle workers come back thousands of times a second (${WAKES% })"
+else fail "four idle workers come back thousands of times a second: $WAKES"; fi
+stop_router
 
 echo "== IPv6 firewall off =="
 start_router --ip6-firewall off
@@ -596,6 +642,12 @@ echo "== 4 workers + shaper, both directions limited to 20 Mbit/s =="
 start_router --shape-down 20 --shape-up 20
 first_packet " (shaped)"
 check "ping through shaper" ip netns exec nr-lan ping -c 4 -W 2 100.64.9.9
+WAKES=$(lcore_wakeups)
+if wakeups_within 5 "$WAKES" 20 500; then ok "four idle workers and the shaper come back about 100 times a second (${WAKES% })"
+else fail "four idle workers and the shaper come back about 100 times a second: $WAKES"; fi
+RTT=$(sparse_ping_ms)
+if python3 -c "import sys; sys.exit(0 if 0 < $RTT < 5 else 1)"; then ok "a packet left for the shaper ends its wait: sparse pings, $RTT ms at worst"
+else fail "a packet left for the shaper ends its wait: sparse pings take $RTT ms"; fi
 check "a 5000-byte datagram comes back whole through the shaper" big_udp 5000
 SPEED=$(ip netns exec nr-lan curl -s --max-time 60 -o "$TMP/got2" -w '%{speed_download}' http://100.64.9.9:8080/blob)
 MBIT=$(python3 -c "print(round($SPEED * 8 / 1e6, 1))")
@@ -726,6 +778,11 @@ if [ "${SESS:-0}" -ge 1 ] && [ "$MISM" = 0 ] && [ "${SHP:-0}" -ge 1 ] && [ "$LIN
     ok "sessions $SESS, rss mismatches $MISM, shaper packets $SHP, both links up"
 else fail "sessions ${SESS:-none}, rss mismatches ${MISM:-none}, shaper packets ${SHP:-none}, links up ${LINK:-none}"; fi
 if [ "$INST" = "natrouter e2e" ]; then ok "resource: service natrouter, instance from otlp-attr"; else fail "resource attributes: $INST"; fi
+WOKEN=$(otlp_sum natrouter.worker.waits end=woken); TIMED=$(otlp_sum natrouter.worker.waits end=timeout)
+SWOKEN=$(otlp_sum natrouter.shaper.waits end=woken)
+if [ "${WOKEN:-0}" -ge 3 ] && [ "${TIMED:-0}" -ge 100 ] && [ "${SWOKEN:-0}" -ge 3 ]; then
+    ok "waits for an interrupt in the metrics: $WOKEN ended by a packet or another lcore, $TIMED by their time; the shaper woken $SWOKEN times"
+else fail "waits for an interrupt in the metrics: woken ${WOKEN:-none}, timeout ${TIMED:-none}, shaper woken ${SWOKEN:-none}"; fi
 # The pools of public ports are in the metrics. Two UDP flows nobody answers
 # take one port each. The one to the DNS port gives its port back after 10 s
 # (udp-dns-timeout) and the time the expiry round takes to come by; the
@@ -756,6 +813,9 @@ else fail "SIGUSR1 prints the statistics once: $(grep -c '^workers rx' "$TMP/rou
 if grep -Eq '^  public ports free, in the fullest pool: tcp [0-9]+ of [0-9]+ \(worker [0-9]+\), udp [0-9]+ of [0-9]+ \(worker [0-9]+\), icmp [0-9]+ of [0-9]+ \(worker [0-9]+\)$' "$TMP/router.log"; then
     ok "the statistics show the fullest pool of public ports: $(sed -n 's/^  public ports free, in the fullest pool: //p' "$TMP/router.log")"
 else fail "the statistics show the fullest pool of public ports"; fi
+if grep -Eq '^  waits for an interrupt, ended by a frame or another lcore / all: workers( [0-9]+/[0-9]+){4}, shaper [0-9]+/[0-9]+$' "$TMP/router.log"; then
+    ok "the statistics show the waits: $(sed -n 's/^  waits for an interrupt, ended by a frame or another lcore \/ all: //p' "$TMP/router.log")"
+else fail "the statistics show the waits for an interrupt: $(grep '^  waits' "$TMP/router.log")"; fi
 # A receiver that goes away is one line in the log, not one per attempt, and one more when it is back.
 kill $OTLP_PID; wait $OTLP_PID 2>/dev/null; OTLP_PID=
 sleep 3.5

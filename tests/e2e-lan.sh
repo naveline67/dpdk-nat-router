@@ -244,14 +244,32 @@ check "iot to lan: UDP round trip"       udp_echo nr-lan2 nr-lan 192.168.77.10 5
 check "lan to iot: 4000 bytes of UDP, in fragments both ways" udp_echo nr-lan nr-lan2 192.168.78.10 4000
 if ip netns exec nr-lan ping -c 1 -W 2 -t 1 192.168.78.10 2>&1 | grep -q "From 192.168.77.1.*exceeded"; then
     ok "TTL 1 gets Time Exceeded from the router"; else fail "TTL 1 gets Time Exceeded from the router"; fi
-check "a closed UDP port of the other network answers port unreachable" ip netns exec nr-lan python3 -c "
-import socket, sys
-c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); c.settimeout(2)
-c.connect(('192.168.78.10', 5999)); c.send(b'x')
-try: c.recv(100)
-except ConnectionRefusedError: sys.exit(0)
-except OSError: pass
-sys.exit(1)"
+# The error a host answers the first datagram of a flow with is about the half
+# of the flow that a note between two workers makes, and it comes back within
+# some tens of microseconds: many times, each a new flow, because a router
+# that judged the error before it had read the note let most of them through
+# with workers that poll, and a single one proved nothing (one in eight was
+# lost with the sleep by the clock, two in three with the wait for an
+# interrupt). The kernel answers one closed port a second unless told otherwise.
+unreachable() {  # NAME ADDRESS
+    check "$1" ip netns exec nr-lan python3 -c "
+import socket, sys, time
+fam = socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET
+got = 0
+for i in range(40):
+    c = socket.socket(fam, socket.SOCK_DGRAM); c.settimeout(1)
+    c.connect((sys.argv[1], 5999)); c.send(b'x')
+    try: c.recv(100)
+    except ConnectionRefusedError: got += 1
+    except OSError: pass
+    c.close(); time.sleep(0.02)
+print(got, 'of 40 datagrams were answered')
+sys.exit(got != 40)" "$2"
+}
+ip netns exec nr-lan2 sysctl -qw net.ipv4.icmp_ratelimit=0 net.ipv6.icmp.ratelimit=0
+unreachable "a closed UDP port of the other network answers port unreachable, 40 times of 40" 192.168.78.10
+unreachable "the same over IPv6" "$IOT6"
+ip netns exec nr-lan2 sysctl -qw net.ipv4.icmp_ratelimit=1000 net.ipv6.icmp.ratelimit=1000
 # The rules: who may open a flow to whom. The answers of a flow pass.
 refused "guest to lan: ping refused by the rule"          ip netns exec nr-lan3 ping -c 2 -W 1 192.168.77.10
 refused "guest to lan: TCP refused by the rule"           tcp_to nr-lan3 nr-lan 192.168.77.10 2222

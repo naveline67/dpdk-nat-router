@@ -192,8 +192,13 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
     const unsigned nwan = sh.cfg.nwan;
     // The shaper sleeps (idle.hpp) only with nothing in its queues: a packet
     // that waits for tokens is work, and is sent the moment they are there.
+    // It has no receive queue: where the lcores wait for an interrupt
+    // (Shared::intr), the workers wake it when they leave it a packet.
     Idle idle(sh.cfg.idle_sleep_us, clock_ns());
     if (idle.on()) idle_thread_setup();
+    Waiter* const wt = sh.intr && idle.on() ? &sh.wait[WAIT_SHAPER] : nullptr;
+    bool armed = false;
+    uint64_t waits = 0, woken = 0;
     auto publish = [&](bool final) {
         for (unsigned u = 0; u < nwan; u++)
             for (auto* s : shapers[u])
@@ -231,13 +236,33 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
             publish(false);
             next_stats = now + STATS_INTERVAL_MS * 1000000;
         }
-        if (const uint64_t nap = idle.after_round(now, work != 0)) {
-            const uint64_t t0 = clock_ns();
-            idle_sleep(nap);
-            slept += clock_ns() - t0;
-            sh.shaper_sleep_ns.store(slept, std::memory_order_relaxed);
+        const uint64_t nap = idle.after_round(now, work != 0);
+        if (!nap) {
+            if (unlikely(armed)) {  // the last look found packets
+                wt->disarm();
+                armed = false;
+            }
+            continue;
         }
+        if (wt && !armed) {  // as Worker::run: say so, look once more, then wait
+            wt->arm();
+            armed = true;
+            continue;
+        }
+        const uint64_t t0 = clock_ns();
+        if (wt) {
+            woken += wt->wait(IDLE_WAIT_MAX_MS);
+            wt->disarm();
+            armed = false;
+            sh.shaper_waits.store(++waits, std::memory_order_relaxed);
+            sh.shaper_woken.store(woken, std::memory_order_relaxed);
+        } else {
+            idle_sleep(nap);
+        }
+        slept += clock_ns() - t0;
+        sh.shaper_sleep_ns.store(slept, std::memory_order_relaxed);
     }
+    if (armed) wt->disarm();
     publish(true);
 }
 

@@ -1371,7 +1371,7 @@
       "id": 21,
       "type": "timeseries",
       "title": "Lcores: share of time busy",
-      "description": "Share of the time each worker and the shaper spent out of the idle sleep: polling or forwarding. Near 0 on a quiet line; at 1 the lcore never sleeps, because it is loaded or because its packets come less than the idle-sleep setting apart. No data with idle-sleep 0, where every lcore polls all the time.",
+      "description": "Share of the time each worker and the shaper spent neither asleep nor waiting for an interrupt: polling or forwarding. Near 0 on a quiet line; at 1 the lcore never stops, because it is loaded or because its packets come less than the idle-sleep setting apart. No data with idle-sleep 0, where every lcore polls all the time.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

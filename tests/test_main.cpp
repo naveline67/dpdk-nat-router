@@ -1851,6 +1851,33 @@ static void test_vlan() {
         CHECK(f.lan[0].tag.vid == 10 && f.lan[0].tag.outer == 0 && f.lan[0].tag.prio == 3 && f.outer_tpid == 0x8100);
         Config g;
         CHECK(!parse({"--outer-tpid", "9100"}, g));
+        // Where the NIC is asked to remove the tag of received frames (Config::nic_strip).
+        auto strip = [](const Config& c, Side s) {
+            for (unsigned i = 0; i < c.nports; i++)
+                if (c.ports[i].side == s) return c.nic_strip(i);
+            return false;
+        };
+        auto strips = [&](std::vector<const char*> a, bool lan, bool wan) {
+            Config c;
+            return parse(a, c) && strip(c, LAN) == lan && strip(c, WAN) == wan;
+        };
+        CHECK(strips({}, false, false));                                   // no VLAN: nothing to remove
+        CHECK(strips({"--wan-vlan", "832"}, false, true));                 // its frames leave untagged on the LAN
+        CHECK(strips({"--lan-vlan", "10"}, true, false));
+        CHECK(strips({"--wan-vlan", "832", "--lan-vlan", "10"}, false, false));  // they leave with a tag: no gain
+        CHECK(strips({"--wan-vlan", "832", "--lan-net", "20=192.168.20.1/24"}, false, false));
+        CHECK(strips({"--lan-vlan", "10", "--lan-net", "20=192.168.20.1/24"}, true, false));
+        CHECK(strips({"--lan-vlan", "10", "--lan-net", "20=192.168.20.1/24", "--lan-routing", "on"}, false, false));
+        CHECK(strips({"--wan-vlan", "832", "--lan-routing", "on", "--lan-net", "untagged=192.168.20.1/24 port=2"}, false, true));
+        CHECK(strips({"--wan-vlan", "100.832"}, false, false));            // stacked tags: never
+        CHECK(strips({"--wan-vlan", "100.832", "--vlan-strip", "on"}, false, false));
+        CHECK(strips({"--wan-vlan", "100.832", "--lan-vlan", "10", "--vlan-strip", "on"}, true, false));
+        CHECK(strips({"--wan-vlan", "832", "--lan-vlan", "10", "--vlan-strip", "on"}, true, true));
+        CHECK(strips({"--wan-vlan", "832", "--vlan-strip", "on"}, false, true));  // a port without a VLAN: never
+        CHECK(strips({"--wan-vlan", "832", "--vlan-strip", "off"}, false, false));
+        CHECK(strips({"--wan-vlan", "832", "--vlan-strip", "auto"}, false, true));
+        Config vs;
+        CHECK(!parse({"--vlan-strip", "yes"}, vs));
         // More networks on the LAN port.
         Config n;
         CHECK(parse({"--lan-ip6", "fd00:10::1/64", "--wan-gw6", "fe80::1", "--lan-net", "20=192.168.20.1/24",
@@ -3838,6 +3865,7 @@ static void test_telemetry() {
         h.w[1]->st.filtered = 9; h.w[0]->st.rss_mismatch = 2;
         h.w[0]->st.handoff = 12; h.w[0]->st.handoff_wan = 5; h.w[1]->st.hairpin = 4;
         h.w[1]->st.sleep_ns = 2500999;  // exported in microseconds
+        h.w[1]->st.waits = 40; h.w[1]->st.wait_woken = 7;
         h.sh.cfg.wan[0].shape_bps[WAN] = 50000000;
         Shaper up(50000000, 24);
         up.sent_pkts = 77; up.sent_bytes = 7700; up.q.drops_codel = 3;
@@ -3864,6 +3892,31 @@ static void test_telemetry() {
             std::string never = otlp_metrics_json(in);
             CHECK(json_ok(never) && never.find("sleep.time") == std::string::npos);
             h.sh.cfg.idle_sleep_us = 100;
+        }
+        {   // The waits for an interrupt, by what ended them: only where the lcores wait for one.
+            CHECK(j.find("natrouter.worker.waits") == std::string::npos && j.find("natrouter.shaper.waits") == std::string::npos);
+            in.intr = true;
+            in.shaper_waits = 30; in.shaper_woken = 12;
+            const std::string k = otlp_metrics_json(in);
+            auto point = [&k](const std::string& name, const std::string& attrs, const std::string& value) {
+                const size_t at = k.find("{\"name\":\"" + name + "\"");
+                if (at == std::string::npos) return false;
+                const size_t end = k.find("{\"name\":", at + 1);
+                const std::string body = k.substr(at, end == std::string::npos ? end : end - at);
+                return body.find(attrs + "],") != std::string::npos &&
+                       body.find(attrs + "],\"startTimeUnixNano\":\"5\",\"timeUnixNano\":\"6\",\"asInt\":\"" + value + "\"") != std::string::npos;
+            };
+            auto at2 = [](const std::string& a, const std::string& av, const std::string& b, const std::string& bv) {
+                return "{\"key\":\"" + a + "\",\"value\":{\"stringValue\":\"" + av + "\"}},{\"key\":\"" + b +
+                       "\",\"value\":{\"stringValue\":\"" + bv + "\"}}";
+            };
+            CHECK(json_ok(k));
+            CHECK(point("natrouter.worker.waits", at2("worker", "1", "end", "woken"), "7"));
+            CHECK(point("natrouter.worker.waits", at2("worker", "1", "end", "timeout"), "33"));
+            CHECK(point("natrouter.worker.waits", at2("worker", "0", "end", "woken"), "0"));
+            CHECK(point("natrouter.shaper.waits", "{\"key\":\"end\",\"value\":{\"stringValue\":\"woken\"}}", "12"));
+            CHECK(point("natrouter.shaper.waits", "{\"key\":\"end\",\"value\":{\"stringValue\":\"timeout\"}}", "18"));
+            in.intr = false;
         }
         auto has = [&j](const std::string& name, const std::string& attrs, const std::string& value) {
             size_t at = j.find("{\"name\":\"" + name + "\"");
@@ -4123,6 +4176,15 @@ static void test_idle() {
         CHECK(parse({"--idle-sleep", "250"}, c) && c.idle_sleep_us == 250);
         CHECK(parse({"--idle-sleep", "1000"}, c) && c.idle_sleep_us == 1000);
         CHECK(!parse({"--idle-sleep", "1001"}, c) && !parse({"--idle-sleep", "50us"}, c) && !parse({"--idle-sleep", "-1"}, c));
+        // Waiting for an interrupt in place of the sleep: where the ports can, unless told otherwise.
+        CHECK(d.idle_intr == Config::INTR_AUTO && d.want_intr());
+        CHECK(parse({"--idle-interrupt", "off"}, c) && c.idle_intr == Config::INTR_OFF && !c.want_intr());
+        CHECK(parse({"--idle-interrupt", "on"}, c) && c.idle_intr == Config::INTR_ON && c.want_intr());
+        CHECK(parse({"--idle-interrupt", "auto"}, c) && c.idle_intr == Config::INTR_AUTO);
+        CHECK(!parse({"--idle-interrupt", "yes"}, c) && !parse({"--idle-interrupt", ""}, c));
+        // An lcore that never stops polling waits for nothing: not asked for by itself, refused when insisted on.
+        CHECK(parse({"--idle-sleep", "0"}, c) && !c.want_intr());
+        CHECK(!parse({"--idle-sleep", "0", "--idle-interrupt", "on"}, c));
     }
 }
 
@@ -4646,7 +4708,8 @@ static rte_mbuf* on_net(Harness& h, unsigned i, rte_mbuf* m) {
     return m;
 }
 // The simulated NIC of nic_rx for a frame that arrives by uplink u.
-static unsigned nic_by(Harness& h, unsigned u, rte_mbuf* m) {
+// With `strip` the frame is as a NIC leaves it that removes the tag itself: the VLAN beside the frame.
+static unsigned nic_by(Harness& h, unsigned u, rte_mbuf* m, bool strip = false) {
     uint8_t* ip = iph(m);
     uint8_t t[12];
     std::memcpy(t, ip + IPH_SRC, 8);
@@ -4654,6 +4717,7 @@ static unsigned nic_by(Harness& h, unsigned u, rte_mbuf* m) {
     if (ports) std::memcpy(t + 8, l4h(m), 4);
     uint32_t hash = toeplitz(h.sh.steer.key[WAN], 52, t, ports ? 12 : 8);
     m = by(h, u, m);
+    if (strip && rte_vlan_strip(m) != 0) CHECK(!"a frame with a tag");
     m->hash.rss = hash;
     m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
     unsigned q = h.sh.steer.queue_of(WAN, hash);
@@ -4739,6 +4803,12 @@ static void test_uplink_config() {
                      "--uplink", "b port=1 vlan=200 ip=192.168.1.3/24 gw=192.168.1.1",
                      "--uplink", "c port=2 ip=192.168.1.2/24 gw=192.168.1.1"}, e));
         CHECK(e.nwan == 3 && e.nports == 3 && e.wan[1].port == 1 && e.wan[2].port == 2);
+        // The NIC is not asked to remove the tags of a port that two uplinks share, whatever the setting.
+        e.vlan_strip = Config::STRIP_ON;
+        CHECK(!e.nic_strip(0) && !e.nic_strip(1) && !e.nic_strip(2));
+        Config e1;
+        CHECK(parse({"--lan-ip", "192.168.10.1/24", "--uplink", "a port=1 vlan=100 ip=192.168.1.2/24 gw=192.168.1.1",
+                     "--uplink", "c port=2 ip=192.168.2.2/24 gw=192.168.2.1"}, e1) && e1.nic_strip(1) && !e1.nic_strip(2));
     }
     {   // In a file the same settings are lines.
         char path[] = "/tmp/nr-conf-XXXXXX";
@@ -5246,6 +5316,14 @@ static void test_dual_wan() {
             CHECK(nic_by(h, u, mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp)) == q);
             CHECK(h.out.size() == 1 && h.out[0].port == 0 && dst(h.out[0].m) == H && dport(h.out[0].m) == 5000);
             h.clear();
+            // The same from a NIC that removes the tag itself and reports the VLAN beside the frame. (The router
+            // does not ask for that on a port several uplinks share, Config::nic_strip; a driver may do it unasked.)
+            CHECK(nic_by(h, u, mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp), true) == q);
+            CHECK(h.out.size() == 1 && h.out[0].port == 0 && dst(h.out[0].m) == H && dport(h.out[0].m) == 5000);
+            h.clear();
+            const uint64_t nfu0 = h.total().not_for_us;
+            nic_by(h, 1 - u, mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp), true);
+            CHECK(h.out.empty() && h.total().not_for_us == nfu0 + 1);
             // In the VLAN of the other uplink the address is not the router's; in a VLAN nobody has, the frame is nobody's.
             const uint64_t nfu = h.total().not_for_us, wv = h.total().wrong_vlan;
             nic_by(h, 1 - u, mk_udp(h, WAN, 0x99, R1, 53, c.wan[u].nat_ip, pp));
@@ -8496,6 +8574,77 @@ static void test_lan_rules() {
         h.pump();
         CHECK(h.out.size() == 2);
     }
+    // The ICMP error that is read before the note: C answers the first
+    // datagram of A with "port unreachable". The half the error is about is
+    // the one the note makes on C's worker, and the note is in the ring
+    // before the datagram leaves; an error judged before the ring was read
+    // would be about nothing known, and dropped. It is kept as the answer
+    // above is. Seen on the kernel's own answer to a closed port, with
+    // workers that wait for an interrupt: woken by the note and the error
+    // at once, the worker reads its port first. Both ways an error can come
+    // ahead of the note: on the port of C's worker, and handed over by a
+    // third worker whose ring is read before the one the note is in; and
+    // for IPv4 and IPv6.
+    for (int v6 = 0; v6 < 2; v6++)
+        for (int third = 0; third < 2; third++) {
+            Harness h(4, false, 1024, 65535, true, guarded);
+            routed_learn(h);
+            auto own_a = [&](uint16_t sp) {
+                return v6 ? h.sh.steer.owner6(A6, C6, rte_cpu_to_be_16(sp), RTE_BE16(53)) : h.sh.steer.inside(A, rte_cpu_to_be_16(sp));
+            };
+            auto own_c = [&](uint16_t sp) {
+                return v6 ? h.sh.steer.owner6(C6, A6, RTE_BE16(53), rte_cpu_to_be_16(sp)) : h.sh.steer.inside(C, RTE_BE16(53));
+            };
+            // A's worker, C's worker, and a third one whose ring C's worker reads before A's.
+            uint16_t sp = 5000;
+            unsigned ia = 0, ic = 0, ix = 0;
+            bool found = false;
+            for (; sp < 9000 && !found; sp += !found) {
+                ia = own_a(sp), ic = own_c(sp), ix = ic == 0 ? 1 : 0;
+                found = ia != ic && ia > ix;
+            }
+            CHECK(found);
+            if (!found) continue;
+            Worker &wa = *h.w[ia], &wc = *h.w[ic], &wx = *h.w[ix];
+            auto datagram = [&] { return v6 ? mk_udp6(h, LAN, 0x25, A6, sp, C6, 53) : mk_udp(h, LAN, 0x25, A, sp, C, 53); };
+            rte_mbuf* q = datagram();
+            wa.sync();
+            wa.burst(&q, 1, h.now);
+            wa.lan_retry(h.now);  // judged, opened, and the note written
+            CHECK(wa.st.lan_note == 1 && wa.lan.sessions_in_use() == 1 && wc.lan.sessions_in_use() == 0);
+            rte_mbuf* e = from_lan(h, 1, v6 ? mk_err6(h, LAN, 0x35, C6, A6, I6_UNREACH, datagram()) : mk_err(h, LAN, 0x35, C, A, datagram()));
+            if (third) {
+                wx.sync();
+                wx.burst(&e, 1, h.now);
+                wx.flush();  // into its ring to C's worker
+                CHECK(wx.st.handoff == 1);
+                wc.sync();
+                wc.drain_handoff(h.now);  // the error, then the note
+            } else {
+                wc.sync();
+                wc.burst(&e, 1, h.now);
+            }
+            CHECK(h.total().filtered == 0 && h.total().icmp_err == 0);
+            wc.lan_retry(h.now);  // reads the rings to their end before it judges
+            CHECK(wc.lan.sessions_in_use() == 1 && h.total().filtered == 0 && h.total().icmp_err == 1 && h.total().lan_fwd == 2);
+            h.pump();
+            CHECK(h.out.size() == 2);
+            unsigned errs = 0;
+            for (Out& o : h.out) {
+                if (etype(o.m) == RTE_ETHER_TYPE_VLAN) continue;  // the datagram, on C's VLAN
+                errs += v6 ? dst6(o.m) == A6 && l6h(o.m)[0] == I6_UNREACH : dst(o.m) == A && l4h(o.m)[0] == 3;
+            }
+            CHECK(errs == 1);
+            // An error about nothing known is still dropped, once the rings were read.
+            h.clear();
+            rte_mbuf* stray = v6 ? mk_udp6(h, LAN, 0x25, A6, static_cast<uint16_t>(sp + 1000), C6, 53)
+                                 : mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(sp + 1000), C, 53);
+            rte_mbuf* e2 = from_lan(h, 1, v6 ? mk_err6(h, LAN, 0x35, C6, A6, I6_UNREACH, stray) : mk_err(h, LAN, 0x35, C, A, stray));
+            for (auto& x : h.w) x->sync();
+            wc.burst(&e2, 1, h.now);
+            h.pump();
+            CHECK(h.out.empty() && h.total().filtered == 1 && h.total().icmp_err == 1);
+        }
     {
         Harness h(4, false, 1024, 65535, true, guarded);
         routed_learn(h);
@@ -11576,6 +11725,339 @@ static void test_dhcp_server() {
     }
 }
 
+// ---- waiting for an interrupt (idle.hpp, Waiter) ---------------------------------
+
+static void test_idle_wait() {
+    auto ms_since = [](uint64_t t0) { return (clock_ns() - t0) / 1000000; };
+    {   // One waiter: what ends its wait.
+        Waiter w;
+        CHECK(!w.usable() && !w.waiting());
+        w.wake();  // not open: nobody to wake
+        CHECK(w.open() && w.usable() && !w.waiting());
+        uint64_t t0 = clock_ns();
+        w.arm();
+        CHECK(w.waiting());
+        CHECK(!w.wait(30) && ms_since(t0) >= 29 && ms_since(t0) < 2000);  // nothing: its time runs out
+        w.disarm();
+        CHECK(!w.waiting());
+        // A wake-up while it does not wait is not kept for later: the next wait is a whole one.
+        w.wake();
+        t0 = clock_ns();
+        w.arm();
+        CHECK(!w.wait(30) && ms_since(t0) >= 29);
+        w.disarm();
+        // One that comes after "about to wait" and before the wait is not lost: the wait is over at once.
+        w.arm();
+        w.wake();
+        CHECK(!w.waiting());
+        w.wake();  // a second one finds nobody waiting
+        t0 = clock_ns();
+        CHECK(w.wait(2000) && ms_since(t0) < 1000);
+        w.disarm();
+        // And it is used up by that wait.
+        t0 = clock_ns();
+        w.arm();
+        CHECK(!w.wait(30) && ms_since(t0) >= 29);
+        w.disarm();
+        w.close();
+        CHECK(!w.usable());
+        w.wake();
+        CHECK(w.open());  // and can be opened again
+    }
+    {   // From another thread, in the middle of a wait.
+        Waiter w;
+        CHECK(w.open());
+        std::atomic<int> state{0};
+        uint64_t took = 0;
+        bool woken = false;
+        std::thread t([&] {
+            w.arm();
+            state = 1;
+            const uint64_t t0 = clock_ns();
+            woken = w.wait(5000);
+            took = ms_since(t0);
+            w.disarm();
+        });
+        while (state != 1) usleep(100);
+        usleep(20000);
+        w.wake();
+        t.join();
+        CHECK(woken && took >= 10 && took < 3000);
+    }
+    {   // Nothing is lost between the last look and the wait (idle.hpp). One
+        // thread leaves an item in a ring and wakes; the other says it is
+        // about to wait, looks once more and waits. An item left lying for
+        // the whole of a wait would be a wake-up lost. Each item comes as
+        // the other thread has taken the one before and is about to wait, a
+        // little sooner or later each time, and no further item comes to its
+        // rescue.
+        //
+        // This shows the order holds as written; it does not show what the
+        // barrier in wake() is for. Without it the two sides must meet
+        // within some tens of nanoseconds for an item to be lost, and no
+        // timing tried here made that happen in this test (2026-12-15). A
+        // model of the two sides alone lost 5 items of 39540 in one run and
+        // 1 of 60000 in another without the barrier, none in eleven more,
+        // and none in four runs with it.
+        rte_ring* ring = rte_ring_create("t_wait_ring", 1024, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+        Waiter w;
+        CHECK(ring && w.open());
+        const uintptr_t N = 60000;
+        std::atomic<uintptr_t> taken{0};
+        std::atomic<bool> stop{false};
+        std::thread prod([&] {
+            uint64_t x = 0x9e3779b97f4a7c15ull;
+            volatile uintptr_t seen = 0;
+            for (uintptr_t i = 1; i <= N; i++) {
+                // The flag is kept at hand meanwhile, as a worker that passes
+                // packets on at every round has it: read from its own cache,
+                // it is read before the item can be seen by the other thread.
+                while (taken.load(std::memory_order_relaxed) != i - 1 && !stop.load(std::memory_order_relaxed)) seen = seen + w.waiting();
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                for (unsigned k = x & 31; k; k--) {
+                    seen = seen + w.waiting();
+                    rte_pause();
+                }
+                if (stop.load(std::memory_order_relaxed)) break;
+                rte_ring_sp_enqueue(ring, reinterpret_cast<void*>(i));
+                w.wake();
+            }
+        });
+        uintptr_t got = 0, waits = 0, lost = 0;
+        uint64_t y = 0x2545f4914f6cdd1dull;
+        bool order = true;
+        const uint64_t t0 = clock_ns();
+        while (got < N && !lost && ms_since(t0) < 60000) {
+            void* p;
+            if (rte_ring_sc_dequeue(ring, &p) == 0) {
+                order = order && reinterpret_cast<uintptr_t>(p) == got + 1;
+                taken.store(++got, std::memory_order_relaxed);
+                y ^= y << 13; y ^= y >> 7; y ^= y << 17;
+                for (unsigned k = y & 31; k; k--) rte_pause();  // a little sooner or later, on this side too
+                continue;
+            }
+            w.arm();
+            if (!rte_ring_empty(ring)) {  // the last look found something
+                w.disarm();
+                continue;
+            }
+            waits++;
+            if (!w.wait(300) && !rte_ring_empty(ring)) lost++;
+            w.disarm();
+        }
+        stop.store(true);  // after a loss: the rest would only be more of them
+        prod.join();
+        CHECK(lost == 0);
+        CHECK((got == N || lost) && order);
+        CHECK(waits > 1000);  // the test did wait: it is not a test of a ring that is never empty
+        rte_ring_free(ring);
+    }
+    {   // Workers: who leaves work for another lcore wakes it, and nobody else.
+        Harness h(4);
+        h.sh.intr = true;
+        for (unsigned i = 0; i < 4; i++) CHECK(h.sh.wait[i].open());
+        CHECK(h.sh.wait[WAIT_SHAPER].open());
+        auto all_wait = [&h] {
+            for (unsigned i = 0; i < 4; i++) h.sh.wait[i].arm();
+            h.sh.wait[WAIT_SHAPER].arm();
+        };
+        auto waiting = [&h] {  // one bit per worker, bit 4 for the shaper
+            unsigned m = 0;
+            for (unsigned i = 0; i < 4; i++) m |= static_cast<unsigned>(h.sh.wait[i].waiting()) << i;
+            return m | static_cast<unsigned>(h.sh.wait[WAIT_SHAPER].waiting()) << 4;
+        };
+        const unsigned owner = h.sh.steer.inside(A, RTE_BE16(5000));
+        // A packet its own worker receives stays there: nobody is woken.
+        all_wait();
+        rte_mbuf* m = mk_udp(h, LAN, 0x25, A, 5000, R1, 53);
+        h.w[owner]->burst(&m, 1, h.now);
+        h.w[owner]->flush();
+        CHECK(h.out.size() == 1 && waiting() == 0x1f);
+        h.clear();
+        // Received by another worker, it is passed to its owner, which is woken: that one and no other.
+        const unsigned other = (owner + 1) % 4;
+        m = mk_udp(h, LAN, 0x25, A, 5000, R1, 53);
+        h.w[other]->burst(&m, 1, h.now);
+        CHECK(waiting() == 0x1f);  // still in the worker's own buffer
+        h.w[other]->flush();
+        CHECK(waiting() == (0x1fu & ~(1u << owner)));
+        uint64_t t0 = clock_ns();
+        CHECK(h.sh.wait[owner].wait(2000) && ms_since(t0) < 1000);  // its wait is over at once
+        CHECK(h.w[owner]->drain_handoff(h.now) == 1);
+        h.w[owner]->flush();
+        CHECK(h.out.size() == 1);
+        h.clear();
+        // Where no lcore waits for an interrupt, nobody is woken either.
+        h.sh.intr = false;
+        all_wait();
+        m = mk_udp(h, LAN, 0x25, A, 5000, R1, 53);
+        h.w[other]->burst(&m, 1, h.now);
+        h.w[other]->flush();
+        CHECK(waiting() == 0x1f);
+        h.pump();
+        h.clear();
+        h.sh.intr = true;
+        // A packet left for the shaper wakes the shaper.
+        rte_ring* up = rte_ring_create("t_wait_shape", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+        h.sh.cfg.wan[0].shape_bps[WAN] = 50000000;
+        for (unsigned i = 0; i < 4; i++) h.sh.shape[i][WAN] = up;
+        all_wait();
+        m = mk_udp(h, LAN, 0x25, A, 5000, R1, 53);
+        h.w[owner]->burst(&m, 1, h.now);
+        CHECK(waiting() == 0x1f);
+        h.w[owner]->flush();
+        CHECK(h.out.empty() && rte_ring_count(up) == 1 && waiting() == 0x0f);
+        void* held = nullptr;
+        if (rte_ring_dequeue(up, &held) == 0) rte_pktmbuf_free(static_cast<rte_mbuf*>(held));
+        h.sh.cfg.wan[0].shape_bps[WAN] = 0;
+        for (unsigned i = 0; i < 4; i++) h.sh.shape[i][WAN] = nullptr;
+        rte_ring_free(up);
+        for (Waiter& x : h.sh.wait) x.disarm();
+    }
+    {   // What a host asks the router's DHCP server is worker 0's: the worker that received it wakes worker 0.
+        Harness h(4, false, 1024, 65535, true, srv);
+        h.sh.intr = true;
+        for (unsigned i = 0; i < 4; i++) CHECK(h.sh.wait[i].open());
+        for (unsigned rx : {0u, 2u, 3u}) {  // the worker the frame is received by (the NIC gives them all to one)
+            for (unsigned i = 0; i < 4; i++) h.sh.wait[i].arm();
+            Ask a;
+            a.mac = static_cast<uint8_t>(0x40 + rx);
+            rte_mbuf* m = mk_ask(h, a);
+            h.w[rx]->burst(&m, 1, h.now);
+            h.w[rx]->flush();
+            CHECK(h.sh.wait[0].waiting() == (rx == 0));  // worker 0 has it already, or is woken for it
+            for (unsigned i = 1; i < 4; i++) CHECK(h.sh.wait[i].waiting());
+            h.step();
+            CHECK(!h.out.empty());  // the server's question by ARP before it offers: the request reached it
+            h.clear();
+        }
+        for (Waiter& x : h.sh.wait) x.disarm();
+    }
+    {   // A change of the settings (Shared::change) does not wait for a worker's wait to run out: it ends it.
+        Harness h(2);
+        h.sh.intr = true;
+        CHECK(h.sh.wait[1].open());
+        std::atomic<int> state{0};
+        std::thread t([&] {  // worker 1, as Worker::run goes: about to wait, a last look at the pause, the wait, the pause again
+            h.sh.in_run[1].store(true);
+            h.sh.wait[1].arm();
+            state = 1;
+            if (!(h.sh.pause_seq.load() & 1)) h.sh.wait[1].wait(5000);
+            h.sh.wait[1].disarm();
+            const uint32_t seq = h.sh.pause_seq.load();
+            if (seq & 1) {
+                h.sh.pause_ack[1].store(seq);
+                while (h.sh.pause_seq.load() == seq) rte_pause();
+            }
+            h.sh.in_run[1].store(false);
+        });
+        while (state != 1) usleep(100);
+        usleep(20000);  // it waits
+        const uint64_t t0 = clock_ns();
+        bool written = false;
+        h.sh.change(0, [&] { written = true; });
+        const uint64_t took = ms_since(t0);
+        t.join();
+        CHECK(written && took < 2500);  // not the 5 s the wait had left
+    }
+    {   // A worker that holds a packet for a neighbour, or looks at its sessions again, needs rounds of its own: it does not wait.
+        Harness h(1);
+        CHECK(h.w[0]->settled());
+        const rte_be32_t far = IP4(203, 0, 113, 50);  // on the WAN subnet, not known yet
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, far, 1));
+        CHECK(h.total().neigh_wait == 1 && !h.w[0]->settled());
+        h.clear();
+        h.in(0, mk_arp_reply(h, far, 0x50));
+        CHECK(h.out.size() == 1 && h.w[0]->settled());
+        h.clear();
+        CHECK(h.ctl("fw add out deny udp to any port 9") == "ok\n");
+        CHECK(h.w[0]->reviewing() && !h.w[0]->settled());
+        h.review();
+        CHECK(!h.w[0]->reviewing() && h.w[0]->settled());
+    }
+    {   // The expiry goes one step per millisecond seen. A worker that looks
+        // every 10 ms would take ten times its 8 s to go round a table; with
+        // the steps of the milliseconds each wait jumped over, it does not.
+        for (int caught_up = 0; caught_up < 2; caught_up++) {
+            Harness h(1, false, 1024, 65535, true, [](Config& c) { c.max_sessions = 65536; });
+            for (int i = 0; i < 100; i++) h.w[0]->nat.expire(++h.now);  // the scan is past the first sessions of the table
+            h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+            h.clear();
+            CHECK(h.sessions() == 1);
+            h.advance(31000);  // unanswered: forgotten after 30 s, at the scan's next pass
+            for (int i = 0; i < 900 && h.sessions(); i++) {  // 9 s of a look every 10 ms
+                const uint64_t before = h.now;
+                h.now += 10;
+                if (caught_up) h.w[0]->expire_missed(before, h.now);
+                h.w[0]->nat.expire(h.now);
+            }
+            CHECK(h.sessions() == (caught_up ? 0u : 1u));
+        }
+        // A wait that came back late is made up for by its longest time, not more.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { c.max_sessions = 65536; });
+        for (int i = 0; i < 100; i++) h.w[0]->nat.expire(++h.now);
+        h.in(0, mk_udp(h, LAN, 0x25, A, 5000, R1, 53));
+        h.clear();
+        h.advance(31000);
+        h.w[0]->expire_missed(h.now, h.now + 3600000);
+        CHECK(h.sessions() == 1);
+    }
+    // The interrupt of a queue, found in the kernel's list by the name
+    // vfio-pci gives it, and moved to the processor of its lcore.
+    {
+        const std::string list =
+            "            CPU0       CPU1       CPU2       CPU3\n"
+            "   8:          0          0          0          0  IR-IO-APIC    8-edge      rtc0\n"
+            " 163:          0          1          0          0  IR-PCI-MSIX-0000:04:00.0    0-edge      vfio-msix[0](0000:04:00.0)\n"
+            " 164:          0          0          3          0  IR-PCI-MSIX-0000:04:00.0    1-edge      vfio-msix[1](0000:04:00.0)\n"
+            " 175:          0          0          0          0  IR-PCI-MSIX-0000:04:00.0   11-edge      vfio-msix[11](0000:04:00.0)\n"
+            " 201:          0          0          0          9  IR-PCI-MSIX-0000:04:00.1    1-edge      vfio-msix[1](0000:04:00.1)\n"
+            " 202:          0          0          0          0  IR-PCI-MSI-0000:05:00.0     0-edge      vfio-msi[0](0000:05:00.0)\n"
+            " 210:          7          0          0          0  IR-PCI-MSIX-0000:04:00.0    2-edge      i40e-eno3np0-TxRx-1\n"
+            " NMI:          0          0          0          0   Non-maskable interrupts\n";
+        CHECK(irq_of_vector(list, "0000:04:00.0", 0) == 163);
+        CHECK(irq_of_vector(list, "0000:04:00.0", 1) == 164);   // not vector 11, whose name ends alike
+        CHECK(irq_of_vector(list, "0000:04:00.0", 11) == 175);
+        CHECK(irq_of_vector(list, "0000:04:00.1", 1) == 201);   // the other port of the card
+        CHECK(irq_of_vector(list, "0000:05:00.0", 0) == 202);   // one interrupt for the whole device
+        CHECK(irq_of_vector(list, "0000:04:00.0", 2) == -1);    // on the kernel's driver: not ours to move
+        CHECK(irq_of_vector(list, "04:00.0", 1) == -1);         // the whole name, not its end
+        CHECK(irq_of_vector(list, "net_tap0", 1) == -1);
+        CHECK(irq_of_vector("", "0000:04:00.0", 1) == -1);
+
+        char dir[] = "/tmp/nr-irq-XXXXXX";
+        if (!mkdtemp(dir)) { CHECK(false); return; }
+        const std::string proc = dir;
+        auto put = [&proc](const std::string& name, const std::string& text) {
+            std::ofstream(proc + "/" + name) << text;
+        };
+        auto get = [&proc](const std::string& name) {
+            std::ifstream in(proc + "/" + name);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        CHECK(irq_pin("0000:04:00.0", 1, 5, proc) != 0);       // no list at all
+        put("interrupts", list);
+        mkdir((proc + "/irq").c_str(), 0700);
+        mkdir((proc + "/irq/164").c_str(), 0700);
+        mkdir((proc + "/irq/201").c_str(), 0700);
+        put("irq/164/smp_affinity_list", "0-51\n");
+        put("irq/201/smp_affinity_list", "0-51\n");
+        CHECK(irq_pin("0000:04:00.0", 1, 5, proc) == 0);
+        CHECK(get("irq/164/smp_affinity_list") == "5\n");
+        CHECK(get("irq/201/smp_affinity_list") == "0-51\n");   // the other port's is left alone
+        CHECK(irq_pin("0000:04:00.0", 2, 6, proc) == ENOENT);   // no such interrupt
+        CHECK(irq_pin("net_tap0", 1, 6, proc) == ENOENT);
+        CHECK(irq_pin("0000:04:00.0", 11, 6, proc) == ENOENT);  // in the list, gone from /proc/irq
+        if (geteuid() != 0) {
+            chmod((proc + "/irq/201/smp_affinity_list").c_str(), 0400);
+            CHECK(irq_pin("0000:04:00.1", 1, 6, proc) == EACCES);   // not root: said, not fatal
+            chmod((proc + "/irq/201/smp_affinity_list").c_str(), 0600);
+        }
+        for (const char* f : {"/irq/164/smp_affinity_list", "/irq/201/smp_affinity_list", "/interrupts"}) unlink((proc + f).c_str());
+        for (const char* d : {"/irq/164", "/irq/201", "/irq", ""}) rmdir((proc + d).c_str());
+    }
+}
+
 int main() {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
@@ -11667,6 +12149,7 @@ int main() {
     test_lan_config();
     test_twin_lans();
     test_dhcp_server();
+    test_idle_wait();
     CHECK(rte_mempool_avail_count(g_pool) == before && rte_mempool_avail_count(g_big) == 255);  // no packet leaked anywhere
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     rte_eal_cleanup();

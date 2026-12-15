@@ -1277,6 +1277,7 @@ void Worker::flush_shape(Side side) {
     st.shape_drop += b.n - q;
     if (q < n) rte_pktmbuf_free_bulk(b.p + q, n - q);
     b.n = 0;
+    sh_.wake(WAIT_SHAPER);
 }
 
 void Worker::flush_handoff(unsigned to) {
@@ -1288,6 +1289,7 @@ void Worker::flush_handoff(unsigned to) {
         rte_pktmbuf_free_bulk(b.p + q, b.n - q);
     }
     b.n = 0;
+    sh_.wake(to);
 }
 
 unsigned Worker::drain_handoff(uint64_t now) {
@@ -1312,9 +1314,14 @@ unsigned Worker::drain_handoff(uint64_t now) {
     return took;
 }
 
+// The two tests are here, not left to the functions: with the wake-up in
+// them the compiler no longer puts them inline, and a round of a worker that
+// passes nothing on would pay six calls for nothing (1 instruction a packet).
 void Worker::flush() {
-    for (unsigned w = 0; w < sh_.nworkers; w++) flush_handoff(w);
-    for (Side s : {LAN, WAN}) flush_shape(s);
+    for (unsigned w = 0; w < sh_.nworkers; w++)
+        if (hob_[w].n) flush_handoff(w);
+    for (Side s : {LAN, WAN})
+        if (shb_[s].n) flush_shape(s);
     for (unsigned p = 0; p < sh_.cfg.nports; p++) flush_tx(p);
 }
 
@@ -1344,6 +1351,20 @@ unsigned Worker::poll(uint64_t now) {
     lan.expire(now);
     if (unlikely(reviewing())) review(now);
     return took;
+}
+
+// The expiry of a table goes one step forward per millisecond a round sees
+// (Nat::expire). A wait for an interrupt jumps over milliseconds: their steps
+// are made here, so that a whole look at a table takes its 8 s on a worker
+// that waits as on one that polls. A wait that came back late is not made up
+// for beyond its longest time.
+void Worker::expire_missed(uint64_t from, uint64_t to) {
+    to = RTE_MIN(to, from + IDLE_WAIT_MAX_MS + 1);
+    for (uint64_t t = from + 1; t < to; t++) {
+        nat.expire(t);
+        fw6.expire(t);
+        lan.expire(t);
+    }
 }
 
 void Worker::publish_stats(bool final) {
@@ -1390,6 +1411,14 @@ int Worker::run() {
     // end, and the timers are looked at once a round, asleep or not.
     Idle idle(c.idle_sleep_us, clock_ns());
     if (idle.on()) idle_thread_setup();
+    // Where the ports raise an interrupt for a received frame (Shared::intr),
+    // the loop waits for one in place of the sleep: it says so and turns the
+    // interrupts on (arm), goes round once more, and waits if that round
+    // found nothing either. What comes in ends the wait; so does another
+    // lcore that left it work (Shared::wake), and the time it is given, for
+    // the timers. A worker that holds something (settled) sleeps as before.
+    Waiter* const wt = sh_.intr && idle.on() ? &sh_.wait[id] : nullptr;
+    bool armed = false;
     uint64_t next_stats = 0;
     while (!sh_.stop.load(std::memory_order_relaxed)) {
         // Worker 0 is about to write a change of the settings (Shared::change).
@@ -1401,12 +1430,40 @@ int Worker::run() {
             publish_stats();
             next_stats = now + STATS_INTERVAL_MS;
         }
-        if (const uint64_t nap = idle.after_round(ns, took != 0)) {
-            const uint64_t t0 = clock_ns();
-            idle_sleep(nap);
-            st.sleep_ns += clock_ns() - t0;
+        const uint64_t nap = idle.after_round(ns, took != 0);
+        if (likely(!nap)) {
+            if (unlikely(armed)) {  // the last look found work: back to polling
+                wt->disarm();
+                armed = false;
+            }
+            continue;
         }
+        if (wt && settled()) {
+            if (!armed) {
+                wt->arm();
+                armed = true;
+                continue;  // the last look
+            }
+            const uint64_t t0 = clock_ns();
+            const bool woken = wt->wait(IDLE_WAIT_MAX_MS);
+            wt->disarm();
+            armed = false;
+            const uint64_t t1 = clock_ns();
+            st.sleep_ns += t1 - t0;
+            st.waits++;
+            st.wait_woken += woken;
+            expire_missed(now, t1 / 1000000);
+            continue;
+        }
+        if (unlikely(armed)) {
+            wt->disarm();
+            armed = false;
+        }
+        const uint64_t t0 = clock_ns();
+        idle_sleep(nap);
+        st.sleep_ns += clock_ns() - t0;
     }
+    if (armed) wt->disarm();
     sh_.in_run[id].store(false);
     if (id == 0 && c.dyn) {  // give back what the provider gave, where that is asked for
         release(clock_ms());

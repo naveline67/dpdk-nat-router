@@ -80,6 +80,9 @@ static unsigned rss_bits(uint16_t port) {
 static const uint64_t V6_RSS = RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 | RTE_ETH_RSS_NONFRAG_IPV6_OTHER |
                                RTE_ETH_RSS_NONFRAG_IPV6_TCP | RTE_ETH_RSS_NONFRAG_IPV6_UDP;
 
+// Per port: it started with interrupts for received frames asked for (port_init).
+static bool g_port_intr[MAX_PORTS];
+
 // Sets up one port of Config::ports. Returns true when an extra RX queue had
 // to be created (see Shared::rx_extra).
 static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
@@ -111,6 +114,17 @@ static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
         stacked = stacked || (g_sh.cfg.net(side, i).port == pi && g_sh.cfg.net(side, i).tag.outer);
     bool qinq = stacked && rss && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_VLAN_EXTEND);
     if (qinq) conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_EXTEND;
+    // One tag: the NIC removes it from the received frames, where the
+    // configuration says that is a gain (Config::nic_strip), and leaves the
+    // VLAN beside the frame, where Worker::untag reads it. On the X710 this
+    // keeps the driver's vector receive function and changes nothing to the
+    // hash. The tag of a sent frame stays the router's work: asking the NIC
+    // for it (RTE_ETH_TX_OFFLOAD_VLAN_INSERT) takes the X710 driver off its
+    // vector transmit function, which costs what the insertion would save
+    // (SPEC section 3, "VLAN tags and the NIC").
+    const bool strip_asked = g_sh.cfg.nic_strip(pi);
+    const bool strip = strip_asked && (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
+    if (strip) conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
     // The NIC verifies the IPv4 header checksum and says so in each buffer
     // (Worker::ip4_in). No checksum is left to the NIC on transmission: the
     // router patches checksums incrementally, which costs less than preparing
@@ -133,39 +147,58 @@ static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
         }
         conf.rxmode.mtu = mtu;
     }
+    // An interrupt for a frame received on a queue, for the lcore that waits
+    // for one (idle.hpp): asked for here, turned on by that lcore when it is
+    // about to wait and off when it polls, so a loaded port raises none. A
+    // port that does not start with it (a driver that has one interrupt for
+    // everything, no MSI-X) is set up again without, unless the setting
+    // insists; a driver that knows nothing of it ignores the request, and
+    // waiters_open finds out.
+    bool intr = g_sh.cfg.want_intr();
     bool extra = false;
-    if (rte_eth_dev_configure(port, nrxq, ntxq, &conf) != 0) {
-        if (nrxq >= ntxq || rte_eth_dev_configure(port, ntxq, ntxq, &conf) != 0) die("rte_eth_dev_configure");
-        nrxq = ntxq;
-        extra = true;
-    }
-    if (qinq && rte_eth_dev_set_vlan_ether_type(port, RTE_ETH_VLAN_TYPE_OUTER, g_sh.cfg.outer_tpid) != 0)
-        die("the NIC refused the type of the outer VLAN tag");
-    // The MAC address an uplink asks its port to take (--wan-mac): before the
-    // port starts, so that its first frame already carries it.
-    for (unsigned u = 0; u < g_sh.cfg.nwan; u++) {
-        const Uplink& up = g_sh.cfg.wan[u];
-        if (side != WAN || up.port != pi || !up.mac_set) continue;
-        rte_ether_addr own{}, want = up.mac;
-        char a[RTE_ETHER_ADDR_FMT_SIZE], b[RTE_ETHER_ADDR_FMT_SIZE];
-        rte_eth_macaddr_get(port, &own);
-        rte_ether_format_addr(a, sizeof a, &want);
-        rte_ether_format_addr(b, sizeof b, &own);
-        if (rte_eth_dev_default_mac_addr_set(port, &want) != 0) {
-            std::fprintf(stderr, "%s port %u: the NIC did not take the MAC address %s\n", g_port_name[pi].c_str(), port, a);
-            die("the MAC address of the port could not be set");
+    for (bool again = false;; again = true) {
+        conf.intr_conf.rxq = intr;
+        if (rte_eth_dev_configure(port, nrxq, ntxq, &conf) != 0) {
+            if (nrxq >= ntxq || rte_eth_dev_configure(port, ntxq, ntxq, &conf) != 0) die("rte_eth_dev_configure");
+            nrxq = ntxq;
+            extra = true;
         }
-        std::printf("%s port %u: MAC address %s (set; the card's own is %s)\n", g_port_name[pi].c_str(), port, a, b);
-        break;
+        if (qinq && rte_eth_dev_set_vlan_ether_type(port, RTE_ETH_VLAN_TYPE_OUTER, g_sh.cfg.outer_tpid) != 0)
+            die("the NIC refused the type of the outer VLAN tag");
+        // The MAC address an uplink asks its port to take (--wan-mac): before the
+        // port starts, so that its first frame already carries it.
+        for (unsigned u = 0; u < g_sh.cfg.nwan; u++) {
+            const Uplink& up = g_sh.cfg.wan[u];
+            if (side != WAN || up.port != pi || !up.mac_set) continue;
+            rte_ether_addr own{}, want = up.mac;
+            char a[RTE_ETHER_ADDR_FMT_SIZE], b[RTE_ETHER_ADDR_FMT_SIZE];
+            rte_eth_macaddr_get(port, &own);
+            rte_ether_format_addr(a, sizeof a, &want);
+            rte_ether_format_addr(b, sizeof b, &own);
+            if (rte_eth_dev_default_mac_addr_set(port, &want) != 0) {
+                std::fprintf(stderr, "%s port %u: the NIC did not take the MAC address %s\n", g_port_name[pi].c_str(), port, a);
+                die("the MAC address of the port could not be set");
+            }
+            if (!again) std::printf("%s port %u: MAC address %s (set; the card's own is %s)\n", g_port_name[pi].c_str(), port, a, b);
+            break;
+        }
+        uint16_t nrxd = 1024, ntxd = 1024;
+        if (rte_eth_dev_adjust_nb_rx_tx_desc(port, &nrxd, &ntxd) != 0) die("adjust descriptors");
+        int socket = rte_eth_dev_socket_id(port);
+        for (uint16_t q = 0; q < nrxq; q++)
+            if (rte_eth_rx_queue_setup(port, q, nrxd, socket, nullptr, g_sh.pool) != 0) die("rx queue setup");
+        for (uint16_t q = 0; q < ntxq; q++)
+            if (rte_eth_tx_queue_setup(port, q, ntxd, socket, nullptr) != 0) die("tx queue setup");
+        if (rte_eth_dev_start(port) == 0) break;
+        if (!intr || g_sh.cfg.idle_intr == Config::INTR_ON) die("rte_eth_dev_start");
+        std::printf("%s port %u: does not start with interrupts for received frames, set up again without\n",
+                    g_port_name[pi].c_str(), port);
+        intr = false;
     }
-    uint16_t nrxd = 1024, ntxd = 1024;
-    if (rte_eth_dev_adjust_nb_rx_tx_desc(port, &nrxd, &ntxd) != 0) die("adjust descriptors");
-    int socket = rte_eth_dev_socket_id(port);
-    for (uint16_t q = 0; q < nrxq; q++)
-        if (rte_eth_rx_queue_setup(port, q, nrxd, socket, nullptr, g_sh.pool) != 0) die("rx queue setup");
-    for (uint16_t q = 0; q < ntxq; q++)
-        if (rte_eth_tx_queue_setup(port, q, ntxd, socket, nullptr) != 0) die("tx queue setup");
-    if (rte_eth_dev_start(port) != 0) die("rte_eth_dev_start");
+    g_port_intr[pi] = intr;
+    // A port that was started with them has them on, and they stay on, also
+    // where the lcores end up sleeping by the clock because another port has
+    // none: turned off, the X710 holds received frames back (idle.hpp).
     // The buffers were sized for the longest frame (main). A driver that
     // still spreads a frame over several of them breaks the packet path and
     // the bulk freeing, which both count on one frame in one buffer.
@@ -181,6 +214,15 @@ static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
     std::printf("%s port %u is %s (%s)\n", name, port, dev, info.driver_name);
     std::printf("%s port %u: IPv4 header checksum verified by %s, sent buffers freed %s\n", name, port,
                 rx_csum ? "the NIC" : "the router", fast_free ? "in bulk" : "one by one");
+    if (strip) {
+        // With the receive function the driver chose: removing the tags must not have taken it off its fast one.
+        rte_eth_burst_mode rxm{};
+        const bool known = rte_eth_rx_burst_mode_get(port, 0, &rxm) == 0;
+        std::printf("%s port %u: VLAN tag of received frames removed by the NIC%s%s%s\n", name, port,
+                    known ? ", receive path \"" : "", known ? rxm.info : "", known ? "\"" : "");
+    } else if (strip_asked) {
+        std::printf("%s port %u: this NIC does not remove VLAN tags, the router does\n", name, port);
+    }
     if (g_sh.cfg.lan_mtu > WAN_MTU) {
         // Which receive and transmit functions the driver chose: the larger
         // buffers must not have taken it off its fast ones.
@@ -234,6 +276,72 @@ static bool port_init(unsigned pi, uint16_t nrxq, uint16_t ntxq, bool rss) {
     const uint64_t need6 = RTE_ETH_RSS_NONFRAG_IPV6_TCP | RTE_ETH_RSS_NONFRAG_IPV6_UDP;
     g_sh.steer.v6_nic[pi] = (info.flow_type_rss_offloads & need6) == need6 && (side == LAN || g_sh.steer.v6_sym);
     return extra;
+}
+
+// What ends the wait of each lcore that may wait for an interrupt (idle.hpp):
+// for a worker, a frame on its receive queue of any port, and on the queue
+// worker 0 polls besides its own where there is one (Shared::rx_extra); for
+// every one of them and for the shaper, which has no receive queue, another
+// lcore that wakes it. All of them or none: a worker that waited with one of
+// its queues unable to wake it would leave that queue's frames lying. False,
+// and why, when a port has no such interrupt; nothing is left open then.
+// Where the lcores wait for an interrupt: the interrupt of each receive queue
+// goes to the processor of the lcore that waits for it (idle.hpp, irq_pin).
+// Vector 0 of a port is the device's own (link changes) and queue q has
+// vector q + 1: so the Intel drivers count. With a driver that counts
+// otherwise the wrong interrupts are moved, and a frame wakes its lcore
+// through another processor as it did before. Only devices that vfio-pci
+// holds have such interrupts: a TAP device has none to move.
+static void irqs_pin(unsigned nw, const std::vector<unsigned>& lcores) {
+    const Config& c = g_sh.cfg;
+    for (unsigned p = 0; p < c.nports; p++) {
+        char dev[RTE_ETH_NAME_MAX_LEN] = "";
+        if (rte_eth_dev_get_name_by_port(c.ports[p].id, dev) != 0) continue;
+        int err = 0;
+        unsigned moved = 0;
+        for (unsigned w = 0; w < nw && !err; w++) {
+            err = irq_pin(dev, w + 1, static_cast<unsigned>(rte_lcore_to_cpu_id(static_cast<int>(lcores[w]))));
+            moved += !err;
+        }
+        if (err == ENOENT && !moved) continue;
+        if (!err)
+            std::printf("%s port %u: the interrupt of each receive queue is handled on the processor of its lcore\n",
+                        g_port_name[p].c_str(), c.ports[p].id);
+        else
+            std::printf("%s port %u: the interrupts of its receive queues stay where the kernel put them (%s): a frame "
+                        "wakes its lcore through another processor, which takes longer\n",
+                        g_port_name[p].c_str(), c.ports[p].id, std::strerror(err));
+    }
+}
+
+static bool waiters_open(unsigned nw, bool shaping, std::string& why) {
+    const Config& c = g_sh.cfg;
+    auto fail = [&why](const std::string& w) {
+        for (Waiter& x : g_sh.wait) x.close();
+        why = w;
+        return false;
+    };
+    for (unsigned p = 0; p < c.nports; p++)
+        if (!g_port_intr[p]) return fail("the " + g_port_name[p] + " port does not start with them");
+    // A driver without them makes the library say so as an error, once per queue; here it is an answer.
+    const int level = rte_log_get_level(rte_eth_dev_logtype);
+    if (c.idle_intr == Config::INTR_AUTO) rte_log_set_level(rte_eth_dev_logtype, RTE_LOG_CRIT);
+    std::string bad;
+    for (unsigned w = 0; w < nw && bad.empty(); w++) {
+        Waiter& wt = g_sh.wait[w];
+        if (!wt.open()) {
+            bad = std::string("no epoll instance or eventfd (") + std::strerror(errno) + ")";
+            break;
+        }
+        for (unsigned p = 0; p < c.nports && bad.empty(); p++)
+            if (!wt.add_rxq(c.ports[p].id, static_cast<uint16_t>(w)) ||
+                (w == 0 && g_sh.rx_extra[p] && !wt.add_rxq(c.ports[p].id, static_cast<uint16_t>(nw))))
+                bad = "the driver of the " + g_port_name[p] + " port has none for its receive queues";
+    }
+    if (bad.empty() && shaping && !g_sh.wait[WAIT_SHAPER].open())
+        bad = std::string("no epoll instance or eventfd (") + std::strerror(errno) + ")";
+    rte_log_set_level(rte_eth_dev_logtype, static_cast<uint32_t>(level));
+    return bad.empty() ? true : fail(bad);
 }
 
 static rte_ring* make_ring(const char* kind, unsigned a, unsigned b, unsigned size) {
@@ -425,9 +533,21 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         std::fprintf(out, "  asleep, of the time since the last statistics: workers");
         for (const auto& w : samples) std::fprintf(out, " %u", share(w.id, w.st.sleep_ns));
         std::fprintf(out, " %%");
-        if (g_sh.shape[0][LAN] || g_sh.shape[0][WAN])
-            std::fprintf(out, ", shaper %u %%", share(MAX_WORKERS, g_sh.shaper_sleep_ns.load(std::memory_order_relaxed)));
+        const bool shaper = g_sh.shape[0][LAN] || g_sh.shape[0][WAN];
+        if (shaper) std::fprintf(out, ", shaper %u %%", share(MAX_WORKERS, g_sh.shaper_sleep_ns.load(std::memory_order_relaxed)));
         std::fprintf(out, "\n");
+        // Where the lcores wait for an interrupt: how often each has waited,
+        // and how many of the waits a frame or another lcore ended. The
+        // others ran out of time: the round an idle lcore makes for its timers.
+        if (g_sh.intr) {
+            std::fprintf(out, "  waits for an interrupt, ended by a frame or another lcore / all: workers");
+            for (const auto& w : samples) std::fprintf(out, " %lu/%lu", w.st.wait_woken, w.st.waits);
+            if (shaper) {
+                const uint64_t woken = g_sh.shaper_woken.load(std::memory_order_relaxed);
+                std::fprintf(out, ", shaper %lu/%lu", woken, RTE_MAX(woken, g_sh.shaper_waits.load(std::memory_order_relaxed)));
+            }
+            std::fprintf(out, "\n");
+        }
         prev_at = at;
     }
     std::fflush(out);
@@ -494,6 +614,9 @@ struct Exporter {
         in.mbufs_in_use = rte_mempool_in_use_count(g_sh.pool);
         in.mbufs_total = g_sh.pool->size;
         in.shaper_sleep_ns = g_sh.shaper_sleep_ns.load(std::memory_order_relaxed);
+        in.intr = g_sh.intr;
+        in.shaper_woken = g_sh.shaper_woken.load(std::memory_order_relaxed);
+        in.shaper_waits = RTE_MAX(in.shaper_woken, g_sh.shaper_waits.load(std::memory_order_relaxed));
         if (c.dhcpd) dhcpd_running(in.dhcp_leases);
         in.resource = resource;
         in.start_ns = start_ns;
@@ -684,6 +807,14 @@ int main(int argc, char** argv) {
     uint16_t ntxq = static_cast<uint16_t>(nw + (shaping ? 1 : 0));
     for (unsigned p = 0; p < cfg.nports; p++)
         g_sh.rx_extra[p] = port_init(p, static_cast<uint16_t>(nw), ntxq, port_bits[p] != 0);
+    // An lcore without packets waits for an interrupt where every port has
+    // one to give, and sleeps between two rounds where not (idle.hpp).
+    std::string no_intr;
+    if (cfg.want_intr() && !(g_sh.intr = waiters_open(nw, shaping, no_intr)) && cfg.idle_intr == Config::INTR_ON) {
+        std::fprintf(stderr, "--idle-interrupt on: no interrupts for received frames, %s\n", no_intr.c_str());
+        die("the ports cannot wake an lcore that waits");
+    }
+    if (g_sh.intr) irqs_pin(nw, lcores);
 
     // The networks of each port and how their frames are tagged.
     for (Side sd : {LAN, WAN})
@@ -940,6 +1071,7 @@ int main(int argc, char** argv) {
         const uint32_t before = g_sh.rules_done.load();
         g_sh.rules_new.store(&next);
         g_sh.ctl_ask.store(true);
+        g_sh.wake(0);
         for (const uint64_t t0 = clock_ms(); g_sh.rules_done.load() == before; rte_delay_us_sleep(100))
             if ((clock_ms() - t0 > 2000 || g_sh.stop.load()) && g_sh.rules_new.exchange(nullptr)) return false;
         return true;
@@ -973,7 +1105,12 @@ int main(int argc, char** argv) {
 
     std::printf("dpdk-nat-router: %u worker(s)%s, %u port(s), %u uplink(s), filtering %s\n", nw, shaping ? " + shaper" : "",
                 cfg.nports, cfg.nwan, cfg.eif ? "endpoint-independent" : "address-and-port-dependent");
-    if (cfg.idle_sleep_us) std::printf("idle sleep: an lcore without packets sleeps up to %u us between two rounds\n", cfg.idle_sleep_us);
+    if (g_sh.intr)
+        std::printf("idle: an lcore without packets for %u us waits until one comes, woken by an interrupt of its port "
+                    "(and every %u ms for its timers)\n", cfg.idle_sleep_us, IDLE_WAIT_MAX_MS);
+    else if (cfg.idle_sleep_us)
+        std::printf("idle sleep: an lcore without packets sleeps up to %u us between two rounds%s%s%s\n", cfg.idle_sleep_us,
+                    no_intr.empty() ? "" : " (no interrupts for received frames: ", no_intr.c_str(), no_intr.empty() ? "" : ")");
     else std::printf("idle sleep off: every lcore polls all the time\n");
     std::fflush(stdout);
     // Under a service manager (Type=notify): the ports are set up and the
@@ -1006,6 +1143,7 @@ int main(int argc, char** argv) {
                 time_state = ts;
                 g_sh.review_ask.store(true);
                 g_sh.ctl_ask.store(true);
+                g_sh.wake(0);
             }
         } else if (cfg.fw.timed()) {
             time_state = cfg.fw.time_state(tow);  // rules that came through the control socket: no review of their own
@@ -1085,7 +1223,9 @@ int main(int argc, char** argv) {
         }
     }
     sd_notify("STOPPING=1");
+    for (Waiter& w : g_sh.wait) w.wake();  // an lcore that waits reads Shared::stop when it comes back
     rte_eal_mp_wait_lcore();
+    for (Waiter& w : g_sh.wait) w.close();  // while the ports are there: their interrupts off
     // What worker 0 said and did on its way out: a lease given back is no longer in the file.
     for (char line[EventLog::LEN]; g_sh.events.take(line);) std::printf("%s\n", line);
     print_fw_log(workers);

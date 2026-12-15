@@ -352,6 +352,15 @@ std::string otlp_metrics_json(const MetricsInput& in) {
               "Time the worker's loop slept because no packet came (idle-sleep); its rate is the share of time the lcore is idle");
         for (size_t w = 0; w < nw; w++) m.point(in.workers[w].st.sleep_ns / 1000, {{"worker", wid[w]}});
     }
+    if (in.intr) {
+        m.sum("natrouter.worker.waits", "{wait}",
+              "Times the worker's loop waited for an interrupt, by what ended the wait: a frame or another lcore (woken), or its time (timeout)");
+        for (size_t w = 0; w < nw; w++) {
+            const WorkerStats& s = in.workers[w].st;
+            m.point(s.wait_woken, {{"worker", wid[w]}, {"end", "woken"}});
+            m.point(s.waits > s.wait_woken ? s.waits - s.wait_woken : 0, {{"worker", wid[w]}, {"end", "timeout"}});
+        }
+    }
 
     m.gauge("natrouter.nat.sessions", "{session}", "IPv4 NAT sessions in the worker's table");
     for (size_t w = 0; w < nw; w++) m.point(in.workers[w].sessions, {{"worker", wid[w]}});
@@ -476,6 +485,12 @@ std::string otlp_metrics_json(const MetricsInput& in) {
         if (in.cfg->idle_sleep_us) {
             m.sum("natrouter.shaper.sleep.time", "us", "Time the shaper's loop slept because it had nothing to send (idle-sleep)");
             m.point(in.shaper_sleep_ns / 1000);
+        }
+        if (in.intr) {
+            m.sum("natrouter.shaper.waits", "{wait}",
+                  "Times the shaper's loop waited to be woken, by what ended the wait: a worker that left it a packet (woken), or its time (timeout)");
+            m.point(in.shaper_woken, {{"end", "woken"}});
+            m.point(in.shaper_waits - in.shaper_woken, {{"end", "timeout"}});
         }
     }
 

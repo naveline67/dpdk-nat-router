@@ -173,7 +173,8 @@ void Worker::dhcpd_pass(rte_mbuf* m) {
     if (now_ - ds_window_ >= 1000) { ds_window_ = now_; ds_count_ = 0; }
     if (ds_count_++ >= PASS_PER_S) return drop(m, st.dhcpd_drop);
     if (id != 0) st.handoff++;
-    if (!sh_.ctl || rte_ring_mp_enqueue(sh_.ctl, m) != 0) drop(m, st.handoff_drop);
+    if (!sh_.ctl || rte_ring_mp_enqueue(sh_.ctl, m) != 0) return drop(m, st.handoff_drop);
+    if (id != 0) sh_.wake(0);
 }
 
 // The address of a lease.

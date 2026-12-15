@@ -1,7 +1,7 @@
 // Packet-path benchmark. Runs the real worker code on one core, on synthetic
 // traffic of established flows, with no NIC, no root and no hugepages:
 //
-//   build/bench [lcore] [nocsum] [instr] [huge]   (default lcore 3)
+//   build/bench [lcore] [nocsum] [instr] [huge] [tcp] [vlan] [lanvlan] [strip]   (default lcore 3)
 //
 // The frames carry what the X710 writes in a received buffer: "IPv4 header
 // checksum good" and the packet type. With "nocsum" they carry no verdict, as
@@ -22,6 +22,13 @@
 // packet in L2 or L3, about where a NIC leaves a received packet. Flows are
 // picked at random, so with many flows the NAT tables are out of the caches
 // as well.
+//
+// With "vlan" the uplink is on VLAN 832, with "lanvlan" the LAN network is on
+// VLAN 10 as well. The router then removes the tag of a received frame
+// itself, unless "strip" is given: the frames are then as a NIC leaves them
+// that removes the tag (the VLAN in the buffer's fields, no tag in the
+// frame; it implies "vlan"). The tag of a sent frame is always the router's
+// work. SPEC section 3, "VLAN tags and the NIC", has what these show.
 //
 // With "huge" the EAL takes its memory (the buffers and the hash tables) from
 // the machine's hugepages, as a router started without --no-huge does; they
@@ -54,6 +61,9 @@ constexpr unsigned ROUND = 8192, ROUNDS = 41, HOSTS = 250, FRAME = 60, FRAME6 = 
 rte_mempool* g_pool;
 bool g_nic_csum = true;
 bool g_tcp = false;     // "tcp": the flows are TCP connections in the middle of their life, instead of UDP
+uint16_t g_vlan = 0;    // "vlan": the VLAN of the uplink
+uint16_t g_lan_vlan = 0;  // "lanvlan": the VLAN of the LAN network
+bool g_strip = false;   // "strip": the tag of a received frame was removed by the NIC
 int g_instr_fd = -1;  // "instr": the counter of instructions of this thread, user space only
 uint64_t ticks() {
     if (g_instr_fd < 0) return rte_rdtsc();
@@ -90,6 +100,8 @@ struct Bench {
         c.lan[0].ip6 = In6{{0xfd, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}; c.lan[0].plen6 = 64;
         c.wan[0].ip6 = In6{{0x20, 0x01, 0x0d, 0xb8, 0x01, 0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}}; c.wan[0].plen6 = 64;
         c.wan[0].gw6 = GW6;
+        c.wan[0].tag.vid = g_vlan;
+        c.lan[0].tag.vid = g_lan_vlan;
         sh.pool = g_pool;
         sh.mac[LAN] = rte_ether_addr{{2, 0, 0, 0, 0, 1}}; sh.mac[WAN] = rte_ether_addr{{2, 0, 0, 0, 0, 2}};
         sh.ll6[LAN] = link_local_of(sh.mac[LAN]); sh.ll6[WAN] = link_local_of(sh.mac[WAN]);
@@ -102,6 +114,7 @@ struct Bench {
             if (b->learning)
                 for (uint16_t i = 0; i < n; i++) {
                     const uint8_t* d = rte_pktmbuf_mtod(p[i], const uint8_t*);
+                    if (ld16(d + 12) == RTE_BE16(RTE_ETHER_TYPE_VLAN)) d += 4;  // the tag the router wrote
                     if (ld16(d + 12) == RTE_BE16(RTE_ETHER_TYPE_IPV4))
                         b->pub[ld32(d + 42) / b->remotes] = rte_be_to_cpu_16(ld16(d + 34));
                 }
@@ -156,6 +169,20 @@ struct Bench {
         std::memcpy(d, sh.mac[side].addr_bytes, 6);
         d[6] = 2; d[10] = static_cast<uint8_t>(h >> 8); d[11] = static_cast<uint8_t>(h);
         uint8_t* l4;
+        if (const uint16_t vid = out ? g_lan_vlan : g_vlan) {  // its tag, in the frame or in the buffer's fields
+            if (g_strip) {
+                m->vlan_tci = vid;
+                m->ol_flags |= RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED;
+            } else {
+                len += 4;
+                m->data_len = static_cast<uint16_t>(len);
+                m->pkt_len = len;
+                put<uint16_t>(d + 12, RTE_BE16(RTE_ETHER_TYPE_VLAN));
+                put<uint16_t>(d + 14, rte_cpu_to_be_16(vid));
+                d += 4;
+                len -= 4;
+            }
+        }
         if (!v6) {
             put<uint16_t>(d + 12, RTE_BE16(RTE_ETHER_TYPE_IPV4));
             uint8_t* ip = d + 14;
@@ -256,7 +283,10 @@ int main(int argc, char** argv) {
         else if (std::string(argv[i]) == "tcp") g_tcp = true;
         else if (std::string(argv[i]) == "instr") instr = true;
         else if (std::string(argv[i]) == "huge") huge = true;
-        else die("usage: bench [lcore] [nocsum] [instr] [huge] [tcp]");
+        else if (std::string(argv[i]) == "vlan") g_vlan = 832;
+        else if (std::string(argv[i]) == "lanvlan") { g_vlan = 832; g_lan_vlan = 10; }
+        else if (std::string(argv[i]) == "strip") { g_vlan = 832; g_strip = true; }
+        else die("usage: bench [lcore] [nocsum] [instr] [huge] [tcp] [vlan] [lanvlan] [strip]");
     }
     std::vector<const char*> eal{"bench", "--no-pci", "--in-memory", "--no-telemetry", "-l", lcore.c_str(),
                                  "-m", "1024", "--log-level", "5"};
@@ -272,6 +302,9 @@ int main(int argc, char** argv) {
                 lcore.c_str(), ROUND, ROUNDS, BURST, g_nic_csum ? "the NIC" : "the worker",
                 huge ? "hugepages" : "ordinary pages (no hugepages)");
     if (g_tcp) std::printf("TCP segments (ACK alone) instead of UDP datagrams\n");
+    if (g_vlan)
+        std::printf("uplink on VLAN %u, LAN %s: tag of a received frame removed by %s\n", g_vlan,
+                    g_lan_vlan ? "on VLAN 10" : "untagged", g_strip ? "the NIC" : "the router");
     {   // The clock a worker reads once per loop.
         uint64_t sum = 0, t0 = rte_rdtsc();
         for (unsigned i = 0; i < 10000000; i++) sum += clock_ms();

@@ -59,9 +59,12 @@ meson configure build -Db_lto=true -Db_ndebug=true
 
 ```sh
 ./build/unit-tests              # no privileges, no hugepages, no NIC
-./build/bench [LCORE] [instr] [huge] [tcp]   # cost of the packet path per packet, no NIC; instr: in instructions;
+./build/bench [LCORE] [instr] [huge] [tcp] [vlan] [lanvlan] [strip]
+                                # cost of the packet path per packet, no NIC; instr: in instructions;
                                 # huge: with the EAL's memory in hugepages, as in a router (SPEC, section 3);
-                                # tcp: TCP segments in place of UDP datagrams
+                                # tcp: TCP segments in place of UDP datagrams;
+                                # vlan: the uplink on VLAN 832; lanvlan: the LAN on VLAN 10 as well;
+                                # strip: frames as a NIC leaves them that removes the tag (--vlan-strip)
 sudo tests/e2e-netns.sh         # real traffic through TAP devices and network namespaces
 sudo tests/e2e-dualwan.sh       # the same for two uplinks and two LAN ports: sharing, rules, failover, failback
 sudo tests/e2e-dhcp.sh          # an uplink by DHCP and DHCPv6 prefix delegation, against a made-up provider (3 minutes)
@@ -76,6 +79,14 @@ unshare -Urnm bash -c 'mount -t tmpfs tmpfs /run && tests/e2e-netns.sh'
 
 # read-only check that a NIC hashes the way the steering assumes (kernel driver)
 sudo ethtool -x eno3np0 | tests/nic-rss-check.py eno3np0 192.168.1.15
+
+# read-only, no root: how the lcores of a running router idle, over 5 seconds: processor time,
+# how often each came back from a wait or a sleep, the idle states of its processor
+tests/idle-report.py [PID [SECONDS]]
+
+# a probe, as root from the LAN host: pings in pairs a few hundred microseconds apart, so the second
+# answer reaches the router while an lcore still polls; says how many answers came late or not at all
+sudo tests/ping-pairs.py TARGET PAIRS GAP_US [GAP_US...]
 
 tests/systemd-test.sh           # the router as a service of the user's systemd: READY, status, watchdog, stop;
                                 # then under what the unit leaves of root (capabilities, system call filter)
@@ -96,6 +107,8 @@ sudo build/hw-steer-test -l 2 --no-huge -m 200 --iova-mode=va --in-memory \
     -a 0000:04:00.0 -a 0000:04:00.1 -- 4 500 832    # the same with every frame tagged, VLAN 832
 sudo build/hw-steer-test -l 2 --no-huge -m 200 --iova-mode=va --in-memory \
     -a 0000:04:00.0 -a 0000:04:00.1 -- 4 100 100.832 qinq   # two stacked tags, port in double-VLAN mode
+sudo build/hw-steer-test -l 2 --in-memory \
+    -a 0000:04:00.0 -- 4 100 832 strip cost         # one port alone; the NIC removes the tag; time per forwarded frame
 sudo dpdk-devbind.py -b i40e 0000:04:00.0 0000:04:00.1   # give the ports back to the kernel
 ```
 
@@ -114,6 +127,21 @@ It waits for the link and for the gateway to answer (a switch port can take
 several seconds after link-up), and fails if `rss_mismatch` is not 0. The
 download step uses speed.cloudflare.com, which answers HTTP 429 after a few
 gigabytes; the script then reports `skip`.
+
+It also shows how the lcores idle on the card (the start line, then
+`tests/idle-report.py` over five quiet seconds) and what a ping waits
+after a pause, and checks two things about it: a sparse ping is answered
+in under 3 ms on average (a frame that the card receives reaches its
+lcore at once), and under the downloads the card raises far fewer
+interrupts than it receives frames (the lcores poll then). On a card that
+has not run the router before, run it twice more:
+
+```sh
+sudo MIXED=1 tests/live-wan-test.sh 0000:04:00.1 192.168.1.250/24 192.168.1.1
+#   a third port without interrupts: the lcores sleep by the clock, the card still started for interrupts
+sudo IDLE_PING=192.168.1.19 tests/live-wan-test.sh 0000:04:00.1 192.168.1.250/24 192.168.1.1
+#   the pings after a pause go to this host in place of the gateway (one that answers evenly)
+```
 
 With both ports cabled to the same switch as another interface of the
 machine, `live-two-port-test.sh` runs the router on both and needs no second
@@ -167,7 +195,14 @@ in three namespaces and stacked tags on both ports.
 `hw-steer-test` sends IPv4 and IPv6 frames, untagged or with the tags given
 as third argument (`ID` or `OUTER.ID`); further words: `8100` for the type
 of the outer tag, `qinq` to put the ports in double-VLAN mode as the router
-does for stacked tags, `swap` to exchange the roles of the two ports. With
+does for stacked tags, `swap` to exchange the roles of the two ports,
+`strip` to have the NIC remove the tag of received frames as the router
+asks it to (`--vlan-strip`), `insert` to have it write the tag of sent
+ones (which the router does not do), `cost` to time a forwarded frame,
+driver included, with the tags done that way (VLAN `0`: frames without
+a tag). It prints the receive and transmit functions the driver chose.
+With one `-a` it tests that port alone, with the LAN key (the WAN key
+with `swap`): the other port can stay with the kernel. With
 tags it ends with a reception check without promiscuous mode. When frames
 are missing it names the flows and prints the driver's counters. What it
 showed on the X710, and two open points on port 1 (one of them: the port
@@ -296,18 +331,66 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   `--shape-down` is given: 5 lcores without shaping, 6 with it, as in the
   example above. With too few lcores the router refuses to start; lcores
   beyond what is needed stay idle.
-- A worker or the shaper that gets no packets sleeps between two looks at
-  its queues, up to `--idle-sleep` microseconds at a time (default 100,
-  at most 1000): its core is then at 2 % or so instead of 100 %. Under
-  traffic it polls without pause, as a DPDK program does. The first packet
-  after a quiet moment waits for the end of one sleep at most (65 us on
-  average with the default, measured on a TAP device), and a sleeping core
-  is clocked down by the processor until traffic has run for some
-  milliseconds. `--idle-sleep 0` turns it off: every lcore polls all the
-  time and shows 100 %. On a 10 Gbit/s link use 50 or less, or 0: the
-  receive ring (1024 frames per queue) must hold what comes during a
-  sleep. The statistics say how much of the time each lcore slept
-  (`asleep, ...: workers 99 99 99 99 %`); SPEC section 3, "Idle sleep".
+- A worker or the shaper that gets no packets stops polling. For
+  `--idle-sleep` microseconds after its last packet (default 100, at most
+  1000) it polls on, as a DPDK program does, and traffic with shorter gaps
+  never meets anything else. Then:
+  - where every port can raise an interrupt for a received frame (the X710
+    on `vfio-pci` and TAP devices can), it **waits for one**. Its core
+    sleeps for good; the thread comes back when a frame arrives, when
+    another lcore leaves it a packet, and 100 times a second for its
+    timers. At start: `idle: an lcore without packets for 100 us waits
+    until one comes, woken by an interrupt of its port (and every 10 ms
+    for its timers)`;
+  - where a port cannot, it **sleeps between two looks** at its queues, up
+    to `--idle-sleep` microseconds at a time, 9 500 times a second with the
+    default. At start: `idle sleep: an lcore without packets sleeps up to
+    100 us between two rounds (no interrupts for received frames: ...)`,
+    with the port and what it answered.
+
+  The router finds out at start which of the two the ports allow
+  (`--idle-interrupt auto`, the default). `--idle-interrupt off` asks for
+  the sleep whatever the ports can do, `--idle-interrupt on` refuses to
+  start without interrupts. `--idle-sleep 0` turns both off: every lcore
+  polls all the time and shows 100 %.
+
+  Measured on the X710, an idle router with 4 workers, and a ping every
+  200 ms from a LAN host through it to a host of the home network:
+
+  | The lcores | Each worker, of a core | Its core | The ping |
+  |---|---|---|---|
+  | wait for an interrupt | 0.35 % | in C6 for 97 to 99 % of the time | 1.31 ms |
+  | sleep (`--idle-interrupt off`) | 1.4 % | in C1E, never deeper | 1.06 ms |
+  | poll (`--idle-sleep 0`) | 100 % | never idle | 0.90 ms |
+
+  What idling costs is the first packet after a quiet moment: it waits for
+  a core to wake up, and a core that waited for an interrupt was in a
+  deeper sleep than one that slept 100 us. A packet that crosses several
+  lcores wakes one after the other (a ping does; so does every packet
+  with the shaper on). Packets that follow each other closely meet none
+  of it, and the throughput is what it was (890 to 900 Mbit/s over 8
+  downloads with the wait and with the sleep). A core that idles
+  is also clocked down by the processor until traffic has run for some
+  milliseconds. With the sleep, not with the wait, the receive ring (1024
+  frames per queue) must hold what comes during one sleep: on a 10 Gbit/s
+  link without interrupts use `--idle-sleep 50` or less, or 0.
+
+  Where the lcores wait, the router also has the interrupt of each receive
+  queue of a card handled on the processor of the lcore that waits for it
+  (`WAN port 0: the interrupt of each receive queue is handled on the
+  processor of its lcore`; it writes `/proc/irq/N/smp_affinity_list`,
+  which needs root). Without it a frame wakes two processors in a row,
+  0.1 ms more; the start line then says that it could not and why. A
+  service that balances interrupts (`irqbalance`) may move them again:
+  leave these out of it.
+
+  The statistics say how much of the time each lcore was idle (`asleep,
+  ...: workers 99 99 99 99 %`) and, where the lcores wait, how many of
+  their waits something ended (`waits for an interrupt, ended by a frame
+  or another lcore / all: workers 48/1835 ...`: the rest ran out of time,
+  100 a second on an lcore with nothing to do). `tests/idle-report.py`
+  shows from outside what the lcores of a running router cost. SPEC
+  section 3, "Idle sleep" and "Waiting for an interrupt".
 - Each port needs one RX queue per worker and one TX queue per worker, plus
   one TX queue for the shaper.
 - At start the router prints, for each port, whether its RSS key was
@@ -786,6 +869,17 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   accepts only frames that carry exactly them; without a VLAN it uses
   untagged frames. Other frames are counted as `wrong_vlan`.
 
+  Where it saves time the NIC removes the tag of the frames it receives,
+  in the router's place: on a port whose frames leave untagged on the
+  other side, as an uplink on a VLAN in front of an untagged LAN (3 % of
+  the time a packet from the uplink costs). The start then prints `WAN
+  port 0: VLAN tag of received frames removed by the NIC`, with the
+  driver's receive function. `--vlan-strip on` asks for it on every port
+  with a VLAN, which is slower when both sides have one; `--vlan-strip
+  off` never. Never asked: a port with stacked tags, a port two uplinks
+  share, a NIC that cannot. The tags of sent frames are always written by
+  the router (SPEC, section 3, "VLAN tags and the NIC", has the numbers).
+
   `dscp` in the place of the priority (`832:dscp`, `--lan-net
   20:dscp=192.168.20.1/24`) takes the priority of each frame from its
   packet: the three high bits of the DSCP field, so DSCP 46 (EF) goes
@@ -1036,7 +1130,8 @@ above).
 | `natrouter.port.link.up`, `.speed` | `natrouter_port_link_up`, `natrouter_port_link_speed_bit_per_second` | `port` |
 | `natrouter.shaper.packets`, `.io`, `.dropped`, `.backlog`, `.rate` | `natrouter_shaper_packets_total`, `..._io_bytes_total`, `..._dropped_total`, `..._backlog`, `..._rate_bit_per_second` | `direction` (`up`, `down`), `uplink` (`wan` when there is one), `reason` for the drops; with a shaper |
 | `natrouter.mbufs.in_use`, `.limit` | `natrouter_mbufs_in_use`, `natrouter_mbufs_limit` | |
-| `natrouter.worker.sleep.time`, `natrouter.shaper.sleep.time` | `natrouter_worker_sleep_time_microseconds_total`, `natrouter_shaper_sleep_time_microseconds_total` | `worker` (the shaper: none). Time the lcore slept for want of packets; `rate(...[1m]) / 1e6` is the share of time it is idle. Not sent with `idle-sleep 0` |
+| `natrouter.worker.sleep.time`, `natrouter.shaper.sleep.time` | `natrouter_worker_sleep_time_microseconds_total`, `natrouter_shaper_sleep_time_microseconds_total` | `worker` (the shaper: none). Time the lcore slept or waited for want of packets; `rate(...[1m]) / 1e6` is the share of time it is idle. Not sent with `idle-sleep 0` |
+| `natrouter.worker.waits`, `natrouter.shaper.waits` | `natrouter_worker_waits_total`, `natrouter_shaper_waits_total` | `worker` (the shaper: none), `end`: `woken` (a received frame or another lcore ended the wait) or `timeout` (its 10 ms ran out: the round an idle lcore makes for its timers, 100 a second on an lcore with nothing to do). Only where the lcores wait for an interrupt |
 
 `dist/grafana/natrouter-dashboard.json` is a Grafana dashboard over these
 series: RSS mismatches, links, throughput by port, packets by worker, drops
@@ -1201,6 +1296,7 @@ The NIC steering was verified on the Intel X710 only: on another card, run
 | `src/steer.hpp` | RSS key construction and which worker owns a packet or an IPv6 flow |
 | `src/neigh.hpp` | shared neighbour caches (ARP and IPv6) |
 | `src/shaper.cpp` | token bucket, FQ-CoDel, shaper lcore |
+| `src/idle.hpp`, `src/idle.cpp` | what an lcore without packets does: when it stops polling, the sleep between two rounds, the wait for an interrupt and the wake-up between lcores, the processor a queue's interrupt is handled on |
 | `src/config.cpp` | settings: configuration file and command line |
 | `src/telemetry.cpp` | OpenTelemetry metrics: the OTLP document and its HTTP export |
 | `src/sdnotify.hpp` | notifications to systemd: ready, status, watchdog |

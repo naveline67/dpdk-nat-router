@@ -47,6 +47,7 @@ wan-gw 203.0.113.1
 # name the file here (file:PATH, the first line of the file is the value,
 # written with str: and hex: pieces as it would be here).
 #wan-vlan 832
+#vlan-strip auto                # the NIC removes the tag of received frames where that saves time; on, off
 #wan-mac AA:BB:CC:DD:EE:FF
 #wan-dhcp-prio 6
 #wan-nd-prio 6                  # the same for ARP and neighbour discovery
@@ -181,9 +182,18 @@ fw in deny tcp to any port 22
 # Statistics printed every so many seconds; 0 = only on SIGUSR1 and at the end.
 #stats-interval 0
 
-# A worker or the shaper that gets no packets sleeps between two looks at
-# its queues, this many microseconds at most (0 to 1000), so an idle router
-# does not keep its cores at 100 %. The first packet after a quiet moment
-# waits for the end of one sleep at most. 0 = never sleep: every lcore
-# polls all the time. On a 10 Gbit/s link use 50 or less, or 0.
+# A worker or the shaper that has had no packet for this many microseconds
+# (0 to 1000) stops polling, so an idle router does not keep its cores at
+# 100 %. Where every port can raise an interrupt for a received frame it
+# then waits for one (see idle-interrupt); where not, it sleeps between two
+# looks at its queues, this long at most. The first packet after a quiet
+# moment waits for its core to wake up. 0 = never: every lcore polls all
+# the time. On a 10 Gbit/s link whose lcores sleep (no interrupts) use 50
+# or less, or 0.
 #idle-sleep 100
+
+# How an lcore without packets idles. auto: it waits for the interrupt of a
+# received frame when every port has one to give, and sleeps between two
+# looks when one has not; the router says at start which it does. on: the
+# router does not start without interrupts. off: always the sleep.
+#idle-interrupt auto

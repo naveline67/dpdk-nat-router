@@ -168,7 +168,8 @@ void Worker::ctl_pass(rte_mbuf* m) {
         st.handoff++;
         st.handoff_wan++;
     }
-    if (!sh_.ctl || rte_ring_mp_enqueue(sh_.ctl, m) != 0) drop(m, st.handoff_drop);
+    if (!sh_.ctl || rte_ring_mp_enqueue(sh_.ctl, m) != 0) return drop(m, st.handoff_drop);
+    if (id != 0) sh_.wake(0);
 }
 
 // An IPv4 frame that is not addressed to the router as it is now: one sent to

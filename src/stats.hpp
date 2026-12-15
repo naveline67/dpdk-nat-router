@@ -97,6 +97,10 @@ struct WorkerStats {
     uint64_t v6_fwd = 0, nd_rx = 0, ns_tx = 0, ra_tx = 0;  // IPv6: forwarded, neighbour discovery received, solicitations and advertisements sent
     // Not a packet count: the time run() slept because no packet came (idle.hpp), in nanoseconds.
     uint64_t sleep_ns = 0;
+    // Nor these: how often run() waited for an interrupt in place of that
+    // sleep (the time is in sleep_ns too), and how many of those waits
+    // something ended before their time: a frame, or work from another lcore.
+    uint64_t waits = 0, wait_woken = 0;
 };
 
 struct WorkerSample {

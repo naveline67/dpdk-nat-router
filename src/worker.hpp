@@ -13,6 +13,7 @@
 #include "dhcpd.hpp"
 #include "frag.hpp"
 #include "fw6.hpp"
+#include "idle.hpp"
 #include "nat.hpp"
 #include "neigh.hpp"
 #include "steer.hpp"
@@ -24,6 +25,8 @@ struct rte_mempool;
 namespace nr {
 
 constexpr unsigned MAX_WORKERS = 32, BURST = 32;
+// The shaper's place among the lcores that wait for an interrupt (Shared::wait), after the workers'.
+constexpr unsigned WAIT_SHAPER = MAX_WORKERS;
 // Packets a worker holds while their next hop is being resolved: in all, and
 // for one neighbour. How long one is held, and how often the worker looks
 // again when no answer has come.
@@ -155,6 +158,9 @@ struct Shared {
     uint32_t addr_gen[MAX_WAN] = {};              // moves when the public address of an uplink changes (written inside change)
     template <class F> void change(unsigned self, F&& write) {
         const uint32_t seq = pause_seq.fetch_add(1) + 1;
+        // A worker that waits for an interrupt reads pause_seq when it comes back: now.
+        for (unsigned w = 0; w < nworkers; w++)
+            if (w != self) wake(w);
         for (unsigned w = 0; w < nworkers; w++)
             while (w != self && in_run[w].load() && pause_ack[w].load() != seq) rte_pause();
         write();
@@ -210,6 +216,22 @@ struct Shared {
     std::atomic<uint64_t> shaper_alive_ms{0};
     // The time the shaper lcore slept because it had nothing to send (idle.hpp), in nanoseconds.
     std::atomic<uint64_t> shaper_sleep_ns{0};
+    // How often it waited for an interrupt, and how many of those waits something ended before their time.
+    std::atomic<uint64_t> shaper_waits{0}, shaper_woken{0};
+
+    // ---- lcores that wait for an interrupt (idle.hpp) ----------------------
+    //
+    // One Waiter per worker and one for the shaper (WAIT_SHAPER). intr is
+    // set at start, when every port can raise an interrupt for a received
+    // frame, and never changes; without it no Waiter is open, nobody waits
+    // and nobody is woken. With it, whoever leaves work for another lcore
+    // wakes that lcore afterwards: wake() comes after the ring is written, or
+    // after the word that lcore reads at the top of its round. This is the
+    // one thing lcores do to each other besides the rings; it is not on the
+    // path of a packet that stays on its worker.
+    bool intr = false;
+    Waiter wait[MAX_WORKERS + 1];
+    void wake(unsigned who) { if (intr) wait[who].wake(); }
 
     // Writes the tag (or the two tags) of its network on each finished frame:
     // the network of that side that m->vlan_tci names (see Worker::untag). A frame that cannot take its tag is freed. Returns how
@@ -239,6 +261,14 @@ public:
     bool reviewing() const { return nat.reviewing() || fw6.reviewing() || lan.reviewing(); }
     void review(uint64_t now_ms);
     unsigned poll(uint64_t now_ms);              // one iteration of the main loop; returns how many packets it took in
+    // Nothing this worker holds needs rounds of its own: no packet kept for a
+    // neighbour another worker may learn (that one wakes nobody), no look at
+    // the sessions in progress. Only then may its loop wait for an interrupt
+    // (idle.hpp); otherwise it sleeps between two rounds as it always did.
+    bool settled() const { return !nwait_ && !reviewing(); }
+    // The steps of the tables' expiry for the milliseconds after from_ms and
+    // before to_ms, which a wait jumped over (run).
+    void expire_missed(uint64_t from_ms, uint64_t to_ms);
     // Brings this worker in line with a change of the settings (Shared::change). One comparison when there was none.
     void sync() { if (unlikely(gen_ != sh_.gen.load(std::memory_order_acquire))) resync(); }
     const Dhcp4& dhcp4(unsigned up) const { return dyn_->v4[up]; }  // worker 0 of a router with Config::dyn
@@ -457,6 +487,7 @@ private:
     void lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic);
     void lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic);
     Session6* lan_flow(rte_mbuf* m, const Flow6Key& k, const uint8_t* l4);
+    bool lan_later(rte_mbuf* m);                 // kept until this round has read the rings; false: judge it now
     Verdict lan_verdict(const In6& from, uint16_t from_port, const In6& to, uint16_t to_port, Proto pr, FwCtx x, bool report);
     Verdict lan_quiet(const In6& from, uint16_t from_port, const In6& to, uint16_t to_port, Proto pr);
     void lan_touch(Session6& s, const uint8_t* l4);
