@@ -45,8 +45,8 @@ Nat::Nat(unsigned id, const Config& cfg, const Steering& steer, int socket) : cf
     }
     in_max_ = cfg.max_sessions / 2;
     if (cfg.host_share < 100) host_sess_max_ = RTE_MAX(static_cast<uint32_t>(uint64_t{cfg.max_sessions} * cfg.host_share / 100), 1u);
-    map_h_ = make_hash("map", id, static_cast<uint32_t>(ports) * P_COUNT, sizeof(MapKey), socket);
-    ses_h_ = make_hash("ses", id, cfg.max_sessions, sizeof(SesKey), socket);
+    map_t_.init(static_cast<uint32_t>(ports) * P_COUNT, socket);
+    ses_t_.init(cfg.max_sessions, socket);
     // A host is counted while it has a mapping: never more hosts than mappings.
     host_h_ = make_hash("host", id, static_cast<uint32_t>(ports) * P_COUNT, sizeof(rte_be32_t), socket);
     hosts_.assign(static_cast<size_t>(rte_hash_max_key_id(host_h_)) + 1, HostUse{});
@@ -124,8 +124,6 @@ void Nat::rehome(unsigned up) {
 }
 
 Nat::~Nat() {
-    rte_hash_free(map_h_);
-    rte_hash_free(ses_h_);
     rte_hash_free(host_h_);
 }
 
@@ -135,8 +133,13 @@ PubRef Nat::find_out(Proto p, rte_be32_t ip, rte_be16_t port, PubRef guess) cons
         if (m.used == M_LIVE && m.inside_ip == ip && m.inside_port == port) return guess;
     }
     MapKey k{ip, port, p, 0};
-    void* d;
-    return rte_hash_lookup_data(map_h_, &k, &d) >= 0 ? static_cast<PubRef>(reinterpret_cast<uintptr_t>(d)) : 0;
+    uint32_t v;
+    const bool found = map_t_.find(hash_of(k), v, [&](uint32_t val) {
+        if (val >> 24 != p) return false;
+        const Mapping& m = maps_[ref_up(val & 0xffffff)][p][ref_port(val)];
+        return m.used == M_LIVE && m.inside_ip == ip && m.inside_port == port;
+    });
+    return found ? v & 0xffffff : 0;
 }
 
 // The mapping of an inside endpoint on a public port taken out of the pool,
@@ -145,7 +148,7 @@ PubRef Nat::find_out(Proto p, rte_be32_t ip, rte_be16_t port, PubRef guess) cons
 bool Nat::add_mapping(Proto p, PubRef pub, rte_be32_t ip, rte_be16_t port) {
     HostUse* h = host_make(ip);
     MapKey k{ip, port, p, 0};
-    if (!h || rte_hash_add_key_data(map_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(pub))) < 0) {
+    if (!h || !map_t_.add(hash_of(k), map_val(p, pub))) {
         host_done(ip, h);
         st.port_exhausted++;
         return false;
@@ -177,7 +180,7 @@ void Nat::free_mapping(Proto p, PubRef pub) {
     Mapping& m = map(p, pub);
     if (m.used == M_LIVE) {
         MapKey k{m.inside_ip, m.inside_port, p, 0};
-        rte_hash_del_key(map_h_, &k);
+        map_t_.del(hash_of(k), map_val(p, pub));
     } else {
         orphans_--;  // its inside endpoint has another mapping by now, or none
     }
@@ -211,31 +214,33 @@ void Nat::orphan(Proto p, PubRef pub) {
     }
     if (m.sessions == 0) return free_mapping(p, pub);
     MapKey k{m.inside_ip, m.inside_port, p, 0};
-    rte_hash_del_key(map_h_, &k);
+    map_t_.del(hash_of(k), map_val(p, pub));
     m.used = M_ORPHAN;
     orphans_++;
 }
 
 void Nat::guess_out(const MapKey* keys, unsigned n, PubRef* pp) const {
-    const void* kp[RTE_HASH_LOOKUP_BULK_MAX];
-    void* d[RTE_HASH_LOOKUP_BULK_MAX];
-    uint64_t hits = 0;
-    for (unsigned i = 0; i < n; i++) kp[i] = &keys[i];
-    if (rte_hash_lookup_bulk_data(map_h_, kp, n, &hits, d) < 0) hits = 0;
+    uint32_t h[RTE_HASH_LOOKUP_BULK_MAX];
     for (unsigned i = 0; i < n; i++) {
-        pp[i] = hits >> i & 1 ? static_cast<PubRef>(reinterpret_cast<uintptr_t>(d[i])) : 0;
+        h[i] = hash_of(keys[i]);
+        map_t_.prefetch(h[i]);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t v;
+        pp[i] = map_t_.guess(h[i], v) && v >> 24 == keys[i].proto ? v & 0xffffff : 0;
         if (pp[i]) rte_prefetch0(&maps_[ref_up(pp[i])][keys[i].proto][ref_port(pp[i])]);  // find_out() checks the guess there
     }
 }
 
 void Nat::guess_sessions(const SesKey* keys, unsigned n, const Session** s) const {
-    const void* kp[RTE_HASH_LOOKUP_BULK_MAX];
-    void* d[RTE_HASH_LOOKUP_BULK_MAX];
-    uint64_t hits = 0;
-    for (unsigned i = 0; i < n; i++) kp[i] = &keys[i];
-    if (rte_hash_lookup_bulk_data(ses_h_, kp, n, &hits, d) < 0) hits = 0;
+    uint32_t h[RTE_HASH_LOOKUP_BULK_MAX];
     for (unsigned i = 0; i < n; i++) {
-        s[i] = hits >> i & 1 ? &ses_[reinterpret_cast<uintptr_t>(d[i])] : nullptr;
+        h[i] = hash_of(keys[i]);
+        ses_t_.prefetch(h[i]);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t v;
+        s[i] = ses_t_.guess(h[i], v) ? &ses_[v] : nullptr;
         if (s[i]) rte_prefetch0(s[i]);
     }
 }
@@ -245,8 +250,8 @@ Session* Nat::session_lookup(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rpo
     const uint16_t pp = ref_port(pub);
     const uint8_t up = static_cast<uint8_t>(ref_up(pub));
     SesKey k{rip, rport, pp, p, up, {0, 0}};
-    void* d;
-    if (rte_hash_lookup_data(ses_h_, &k, &d) >= 0) return &ses_[reinterpret_cast<uintptr_t>(d)];
+    const uint32_t kh = hash_of(k);
+    if (uint32_t v; ses_t_.find(kh, v, [&](uint32_t idx) { return ses_is(idx, k); })) return &ses_[v];
     if (!create) return nullptr;
     host_refused_ = false;
     if (from_outside && outside_full()) { st.in_full++; return nullptr; }
@@ -261,7 +266,7 @@ Session* Nat::session_lookup(Proto p, PubRef pub, rte_be32_t rip, rte_be16_t rpo
         return nullptr;
     }
     uint32_t idx = free_head_;
-    if (rte_hash_add_key_data(ses_h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(idx))) < 0) {
+    if (!ses_t_.add(kh, idx)) {
         st.sess_full++;
         return nullptr;
     }
@@ -352,7 +357,7 @@ uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags, rte_be
 void Nat::remove(uint32_t idx) {
     Session& s = ses_[idx];
     SesKey k{s.remote_ip, s.remote_port, s.public_port, s.proto, s.up, {0, 0}};
-    rte_hash_del_key(ses_h_, &k);
+    ses_t_.del(hash_of(k), idx);
     Proto p = static_cast<Proto>(s.proto);
     const PubRef pub = pub_ref(s.up, s.public_port);
     in_used_ -= s.used == U_OUTSIDE;

@@ -302,7 +302,7 @@ const Named DROPS[] = {
 };
 const Named HANDLED[] = {
     {&WorkerStats::hairpin, "hairpin"}, {&WorkerStats::arp_rx, "arp_rx"}, {&WorkerStats::arp_req_tx, "arp_req_tx"},
-    {&WorkerStats::neigh_wait, "neigh_wait"}, {&WorkerStats::local_echo, "local_echo"},
+    {&WorkerStats::neigh_wait, "neigh_wait"}, {&WorkerStats::neigh_claim, "neigh_claim"}, {&WorkerStats::local_echo, "local_echo"},
     {&WorkerStats::icmp_err, "icmp_err"}, {&WorkerStats::shaped, "shaped"}, {&WorkerStats::csum_sw, "csum_sw"},
     {&WorkerStats::frag_fwd, "frag_fwd"}, {&WorkerStats::frag_wait, "frag_wait"},
     {&WorkerStats::frag_out, "frag_out"}, {&WorkerStats::frag_note, "frag_note"}, {&WorkerStats::fwd, "forward"}, {&WorkerStats::dmz, "dmz"},

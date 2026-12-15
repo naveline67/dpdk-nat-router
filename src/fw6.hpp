@@ -15,6 +15,7 @@
 
 #include "config.hpp"
 #include "nat.hpp"
+#include "tagtable.hpp"
 
 struct rte_hash;
 
@@ -53,6 +54,11 @@ public:
     Fw6& operator=(const Fw6&) = delete;
 
     Session6* find(const Flow6Key& k, const Session6* guess = nullptr);
+    // The session a guess of guess() names, when it is the one of that flow;
+    // null otherwise, without a lookup. In the code of the caller, as Nat::session.
+    Session6* known(const Flow6Key& k, const Session6* guess) {
+        return guess && guess->used && std::memcmp(&guess->key, &k, sizeof k) == 0 ? &ses_[guess - ses_.data()] : nullptr;
+    }
     // The lookups of a whole burst at once, as Nat::guess_sessions: s[i] is a
     // guess for find(keys[i]), or null.
     void guess(const Flow6Key* keys, unsigned n, const Session6** s) const;
@@ -96,7 +102,8 @@ private:
     const Config& cfg_;
     const bool lan_;
     uint32_t review_left_ = 0, review_cur_ = 0;
-    rte_hash* h_ = nullptr;
+    TagTable t_;  // from the hash of a flow to the index of its session (tagtable.hpp)
+    bool is(uint32_t idx, const Flow6Key& k) const { return ses_[idx].used && std::memcmp(&ses_[idx].key, &k, sizeof k) == 0; }
     std::vector<Session6> ses_;
     uint32_t free_head_ = UINT32_MAX, used_ = 0, cursor_ = 0;
     uint32_t in_used_ = 0, in_max_ = 0;  // sessions created from outside: how many, and at most

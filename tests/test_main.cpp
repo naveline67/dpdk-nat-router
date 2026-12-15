@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <random>
 #include <vector>
 
 #include <rte_arp.h>
@@ -172,7 +173,7 @@ struct Harness {
         for (auto& x : w) {
             t.handoff += x->st.handoff; t.filtered += x->st.filtered; t.no_mapping += x->st.no_mapping;
             t.frag += x->st.frag; t.spoof += x->st.spoof; t.no_port += x->st.no_port; t.neigh_miss += x->st.neigh_miss;
-            t.neigh_wait += x->st.neigh_wait;
+            t.neigh_wait += x->st.neigh_wait; t.neigh_claim += x->st.neigh_claim;
             t.hairpin += x->st.hairpin; t.icmp_err += x->st.icmp_err; t.ttl += x->st.ttl;
             t.unsupported += x->st.unsupported; t.not_for_us += x->st.not_for_us; t.bad_ip += x->st.bad_ip;
             t.not_ip += x->st.not_ip; t.rss_mismatch += x->st.rss_mismatch; t.ns_tx += x->st.ns_tx;
@@ -1260,6 +1261,12 @@ static void test_fw6() {
     h.in(0, mk_err6(h, LAN, 0x25, A6, R6a, I6_UNREACH, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5000)));
     CHECK(h.out.size() == 1 && h.out[0].port == WANP && h.total().icmp_err == 2 && h.sessions6() == 1);
     h.clear();
+    // An error about a known flow goes to the host of that flow, not to whoever its sender names:
+    // another host of the LAN from outside, another remote from inside.
+    h.in(0, mk_err6(h, WAN, 0x99, HOP, B6, I6_UNREACH, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 53)));
+    h.in(0, mk_err6(h, LAN, 0x25, A6, HOP, I6_UNREACH, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5000)));
+    CHECK(h.out.empty() && h.total().filtered == 7 && h.total().icmp_err == 2);
+    h.w[0]->st.filtered -= 2;  // (the checks below count on)
 
     // Idle UDP flows close after the UDP timeout.
     h.advance(121000);
@@ -4971,6 +4978,7 @@ static rte_mbuf* probe_reply(Harness& h, unsigned u, uint16_t seq) {
     const Uplink& up = h.sh.cfg.wan[u];
     rte_mbuf* m = mk_echo(h, WAN, static_cast<uint8_t>(0x99 - u), up.probe, up.ip, 0, PROBE_ID);
     put<uint16_t>(l4h(m) + 6, rte_cpu_to_be_16(seq));
+    put<uint64_t>(l4h(m) + 16, h.sh.probe_want[u].load());  // what the request carried, as a true answer brings it back
     put<uint16_t>(l4h(m) + ICMP_CSUM, 0);
     put<uint16_t>(l4h(m) + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(l4h(m), 40)));
     return m;
@@ -4998,7 +5006,8 @@ static void test_dual_wan() {
         unsigned hosts[2] = {}, used[4] = {};
         for (unsigned x = 20; x < 80; x++) {
             const rte_be32_t ip = IP4(192, 168, 10, x);
-            const uint8_t mac = static_cast<uint8_t>(x);
+            // (A and B are neighbours of every harness, under their own hardware addresses.)
+            const uint8_t mac = ip == A ? 0x25 : ip == B ? 0x26 : static_cast<uint8_t>(x);
             h.sh.neigh.learn(LAN, ip, MAC(mac), h.now, true);
             const unsigned u = static_cast<unsigned>(c.pick(ip, 3));
             hosts[u]++;
@@ -5266,9 +5275,21 @@ static void test_dual_wan() {
         CHECK(h.out.size() == 1 && left_by(h, h.out[0], 1) && h.out[0].port == 2 && src(h.out[0].m) == IPB && same_mac(edst(h.out[0].m), MAC(0x98)));
         h.clear();
         // The box behind b is replaced: its ARP request teaches b, and b alone, the new MAC address.
+        // Not at once: the old box is asked first, by b, and the new one is believed when it
+        // asks again a second later and the old one has said nothing.
+        h.now += 10;  // (the old box last spoke before, not in this very millisecond)
         h.in(0, by(h, 1, mk_arp(G, IPB, 0x55)));
-        CHECK(h.out.size() == 1 && h.out[0].port == 2 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
-              arph(h.out[0].m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REPLY) && same_mac(arph(h.out[0].m)->arp_data.arp_sha, h.sh.mac[2]));
+        CHECK(h.out.size() == 2 && h.out[0].port == 2 && same_mac(edst(h.out[0].m), MAC(0x98)) &&
+              arph(h.out[0].m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REQUEST) && ld32(&arph(h.out[0].m)->arp_data.arp_tip) == G);
+        CHECK(h.out.size() == 2 && h.out[1].port == 2 && etype(h.out[1].m) == RTE_ETHER_TYPE_ARP &&
+              arph(h.out[1].m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REPLY) && same_mac(arph(h.out[1].m)->arp_data.arp_sha, h.sh.mac[2]));
+        h.clear();
+        h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
+        CHECK(h.out.size() == 1 && h.out[0].port == 2 && same_mac(edst(h.out[0].m), MAC(0x98)));
+        h.clear();
+        h.now += 1000;  // (not advance(): that would be the old box answering)
+        h.in(0, by(h, 1, mk_arp(G, IPB, 0x55)));
+        CHECK(h.out.size() == 1 && arph(h.out[0].m)->arp_opcode == RTE_BE16(RTE_ARP_OP_REPLY) && h.total().neigh_claim == 1);
         h.clear();
         h.in(0, mk_udp(h, LAN, last(Y), Y, 5000, R1, 53));
         CHECK(h.out.size() == 1 && h.out[0].port == 2 && same_mac(edst(h.out[0].m), MAC(0x55)));
@@ -5342,7 +5363,9 @@ static void test_dual_wan() {
             must(conf(c, dual_args({"--uplink", "fibre probe=9.9.9.9", "--uplink", "lte probe=9.9.9.10"})), "watch");
         });
         const Config& c = h.sh.cfg;
-        enum Echo { NONE, GOOD, STALE, OTHER };  // no answer; the answer; the answer to an older question; the answer by the other uplink
+        // no answer; the answer; the answer to an older question; the answer by the other uplink;
+        // the answer, and after it one that someone outside made up under the probe address
+        enum Echo { NONE, GOOD, STALE, OTHER, FORGED };
         struct Ans { bool arp; Echo echo; };
         const Ans YES{true, GOOD}, NO{false, NONE};
         uint16_t seq[2] = {};
@@ -5377,7 +5400,14 @@ static void test_dual_wan() {
             h.clear();
             for (unsigned u = 0; u < 2; u++) {
                 if (ans[u].arp) h.in(1, gw_arp(h, u));
-                if (ans[u].echo == GOOD) h.in(1, by(h, u, probe_reply(h, u, seq[u])));
+                if (ans[u].echo == GOOD || ans[u].echo == FORGED) h.in(1, by(h, u, probe_reply(h, u, seq[u])));
+                if (ans[u].echo == FORGED) {  // everything of a true answer but the number of the request, which never left the router's link
+                    rte_mbuf* f = probe_reply(h, u, static_cast<uint16_t>(seq[u] + 7));
+                    put<uint64_t>(l4h(f) + 16, 0x1122334455667788ull);
+                    put<uint16_t>(l4h(f) + ICMP_CSUM, 0);
+                    put<uint16_t>(l4h(f) + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(l4h(f), 40)));
+                    h.in(0, by(h, u, f));
+                }
                 if (ans[u].echo == STALE) h.in(0, by(h, u, probe_reply(h, u, static_cast<uint16_t>(seq[u] - 1))));
                 if (ans[u].echo == OTHER) h.in(0, by(h, 1 - u, probe_reply(h, u, seq[u])));
             }
@@ -5389,6 +5419,9 @@ static void test_dual_wan() {
 
         round(YES, YES);  // the first round only asks
         CHECK(asked_arp[0] && asked_arp[1] && asked_echo[0] && asked_echo[1] && alive() == 3 && h.total().probe_tx == 2);
+        // Made-up answers after the true ones, round after round: they change nothing.
+        for (int i = 0; i < 5; i++) round({true, FORGED}, {true, FORGED});
+        CHECK(alive() == 3);
         round(YES, NO);   // from here on lte says nothing
         CHECK(alive() == 3);
         round(YES, NO);
@@ -9895,6 +9928,123 @@ static void test_host_share() {
 
 // The tables hash under a key nobody outside has: which keys fall together
 // depends on it, and it is new at every start.
+// An address that has a neighbour entry does not change hands on one frame.
+static void test_neigh_claim() {
+    Harness h(1);
+    rte_ether_addr mac;
+    bool want;
+    auto at = [&](rte_be32_t ip, unsigned link = LAN) {
+        return h.sh.neigh.lookup(link, ip, mac, h.now, want) ? mac.addr_bytes[5] : 0;
+    };
+    auto is_arp = [](const Out& o, uint16_t op, uint8_t to) {
+        return etype(o.m) == RTE_ETHER_TYPE_ARP && arph(o.m)->arp_opcode == rte_cpu_to_be_16(op) && same_mac(edst(o.m), MAC(to));
+    };
+    // Someone says A is at another hardware address, in a request for the router. The router
+    // answers the request, keeps A where it was, and asks the station it knows, alone.
+    h.in(0, mk_arp(A, LAN_IP, 0x77));
+    CHECK(h.out.size() == 2 && is_arp(h.out[0], RTE_ARP_OP_REQUEST, 0x25) && ld32(&arph(h.out[0].m)->arp_data.arp_tip) == A &&
+          is_arp(h.out[1], RTE_ARP_OP_REPLY, 0x77));
+    CHECK(at(A) == 0x25 && h.total().neigh_claim == 1);
+    h.clear();
+    // Said again at once, and again after A answered: no.
+    h.in(0, mk_arp(A, LAN_IP, 0x77));
+    CHECK(at(A) == 0x25);
+    h.advance(1500);  // A confirms its address (the harness does)
+    h.in(0, mk_arp(A, LAN_IP, 0x77));
+    CHECK(at(A) == 0x25 && h.total().neigh_claim == 3);
+    // A second claimant does not profit from the time of the first.
+    h.now += 500;
+    h.in(0, mk_arp(A, LAN_IP, 0x78));
+    h.now += 700;
+    h.in(0, mk_arp(A, LAN_IP, 0x78));
+    CHECK(at(A) == 0x25);
+    h.clear();
+    // A is gone and a new station has its address: believed the second time, a second or more after the first.
+    h.now += 1000;
+    h.in(0, mk_arp(A, LAN_IP, 0x78));
+    CHECK(at(A) == 0x78 && h.out.size() == 1 && is_arp(h.out[0], RTE_ARP_OP_REPLY, 0x78));
+    h.clear();
+    // The same hardware address again is a confirmation, as before.
+    const uint64_t n = h.total().neigh_claim;
+    h.in(0, mk_arp(A, LAN_IP, 0x78));
+    CHECK(at(A) == 0x78 && h.total().neigh_claim == n && h.sh.neigh.confirmed(LAN, A) == h.now);
+    h.clear();
+    // The gateway, by an answer nobody asked for: kept, and not confirmed by it either.
+    const uint64_t was = h.sh.neigh.confirmed(WAN, GW);
+    h.now += 5;
+    h.in(0, mk_arp_reply(h, GW, 0x77));
+    CHECK(at(GW, WAN) == 0x99 && h.sh.neigh.confirmed(WAN, GW) == was);
+    CHECK(h.out.size() == 1 && is_arp(h.out[0], RTE_ARP_OP_REQUEST, 0x99) && h.out[0].port == h.sh.cfg.ports[WAN].id);
+    h.clear();
+    // An address of everyone is the hardware address of nobody.
+    const rte_be32_t C = IP4(192, 168, 10, 78);
+    rte_mbuf* m = mk_arp(C, LAN_IP, 0x30);
+    std::memset(&arph(m)->arp_data.arp_sha, 0xff, 6);
+    h.in(0, m);
+    CHECK(!h.sh.neigh.lookup(LAN, C, mac, h.now, want));
+    h.clear();
+    // IPv6: the same rule, for a solicitation and for an advertisement; the holder is asked alone.
+    bool want6;
+    auto at6 = [&](const In6& ip) { return h.sh.neigh6.lookup(LAN, ip, mac, h.now, want6) ? mac.addr_bytes[5] : 0; };
+    const uint64_t c6 = h.total().neigh_claim;
+    h.in(0, mk_na(h, LAN, 0x77, B6, LAN6, B6));
+    CHECK(at6(B6) == 0x26 && h.total().neigh_claim == c6 + 1);
+    CHECK(h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_IPV6 && same_mac(edst(h.out[0].m), MAC(0x26)) &&
+          dst6(h.out[0].m) == B6 && l6h(h.out[0].m)[0] == I6_NS);
+    h.clear();
+    h.in(0, mk_ns(h, LAN, 0x77, B6, LAN6));
+    CHECK(at6(B6) == 0x26 && h.total().neigh_claim == c6 + 2);
+    h.clear();
+    h.now += 1000;
+    h.in(0, mk_na(h, LAN, 0x77, B6, LAN6, B6));
+    CHECK(at6(B6) == 0x77);
+    h.clear();
+}
+
+// The table of the packet path (tagtable.hpp) against a map, with tables so
+// small and hashes so alike that second lines and refusals happen.
+static void test_tag_table() {
+    std::mt19937_64 rng(42);
+    unsigned long refused = 0, second = 0, bad = 0;
+    for (uint32_t entries : {16u, 64u, 4096u}) {
+        TagTable t;
+        t.init(entries, SOCKET_ID_ANY);
+        std::vector<uint32_t> hash(entries);
+        std::vector<uint64_t> key(entries);
+        std::vector<bool> in(entries, false);
+        for (int step = 0; step < 200000; step++) {
+            const uint32_t v = static_cast<uint32_t>(rng() % entries);
+            if (!in[v]) {
+                key[v] = rng();
+                hash[v] = static_cast<uint32_t>(key[v] * 0x9E3779B97F4A7C15ull >> 32);
+                if (entries <= 64 && (rng() & 1)) hash[v] &= 0xffff0003;  // few lines, so that they fill
+                if (t.add(hash[v], v)) in[v] = true;
+                else refused++;
+            } else if (rng() % 3 == 0) {
+                t.del(hash[v], v);
+                in[v] = false;
+                uint32_t got;
+                if (t.find(hash[v], got, [&](uint32_t x) { return x == v; })) bad++;
+            }
+            // What is in is found, itself; what is not is not; and a guess never fails for what is in.
+            const uint32_t q = static_cast<uint32_t>(rng() % entries);
+            uint32_t got = ~0u, g;
+            const bool f = t.find(hash[q], got, [&](uint32_t x) { return in[x] && key[x] == key[q]; });
+            if (in[q] ? !f || got != q : f && got != q) bad++;
+            if (in[q] && !t.guess(hash[q], g)) bad++;
+            if (in[q] && g != q) second++;
+        }
+        for (uint32_t v = 0; v < entries; v++)
+            if (in[v]) t.del(hash[v], v);
+        for (uint32_t v = 0; v < entries; v++) {
+            uint32_t g;
+            if (t.guess(hash[v], g)) bad++;  // empty again: no line holds anything
+        }
+    }
+    CHECK(bad == 0);
+    CHECK(refused > 0 && second > 0);  // the test did reach both
+}
+
 static void test_keyed_hash() {
     const HashKey of_tests = g_hash_key;
     const HashKey k1 = HashKey::fresh(), k2 = HashKey::fresh();
@@ -9996,6 +10146,15 @@ static void test_secret_options() {
         std::vector<std::string> up{"t", "--lan-ip", "192.168.10.1/24", "--uplink", "fibre port=1 ip=dhcp opt=90=file:" + path};
         Config u;
         CHECK(args(up, u) && u.wan[0].dhcp_opts.size() == 1 && u.wan[0].dhcp_opts[0].data == value);
+    }
+    {
+        // A text piece may hold blanks: the whole value is written over, not its first word.
+        std::vector<std::string> own = base;
+        for (const char* x : {"--wan-dhcp-option", "90=str:made up words,hex:aabbccdd"}) own.push_back(x);
+        Config c;
+        CHECK(args(own, c) && c.wan[0].dhcp_opts.size() == 1 && c.wan[0].dhcp_opts[0].data.size() == 13 + 4);
+        hide_secret_args();
+        CHECK(own[10] == "90=str:xxxxxxxxxxxxx,hex:xxxxxxxx");
     }
     {
         // Given as arguments all the same: written over once read, the other options left as they are.
@@ -12138,6 +12297,8 @@ int main() {
     test_dhcp_answers();
     test_host_share();
     test_keyed_hash();
+    test_neigh_claim();
+    test_tag_table();
     test_secret_options();
     test_fw_conditions();
     test_lan_routing();

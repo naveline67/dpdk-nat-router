@@ -134,6 +134,11 @@ struct Shared {
     std::atomic<uint8_t> up_why[MAX_WAN]{};              // why an uplink is not (UpWhy)
     std::atomic<bool> link_down[MAX_PORTS]{};            // per port, written by the main lcore
     std::atomic<uint32_t> probe_rx[MAX_WAN]{};           // sequence number of the last answer to a probe, plus one
+    // What the echo request of the round carries and its answer must bring
+    // back: a number nobody outside can guess, new for each request (worker
+    // 0 writes it before it sends). 0 = nothing is awaited. Without it one
+    // forged answer a second, under the probe address, ended an uplink.
+    std::atomic<uint64_t> probe_want[MAX_WAN]{};
     // Per port, written by the main lcore: 0 = not known yet, 1 = up, 2 = down.
     // The DHCP clients ask again when a link comes back (dhcp.cpp).
     std::atomic<uint8_t> link_state[MAX_PORTS]{};
@@ -355,6 +360,7 @@ private:
         bool probed = false;   // one was sent in the last round
         uint64_t sent = 0;     // when the last round of questions went out; 0 = none yet
     };
+    Rng probe_rng_;  // the numbers of Shared::probe_want
 
     void drop(rte_mbuf* m, uint64_t& counter) { counter++; rte_pktmbuf_free(m); }
     bool untag(rte_mbuf* m, Side side) const;
@@ -365,7 +371,7 @@ private:
     [[gnu::always_inline]] inline bool parse(rte_mbuf* m, Pkt& p) const;
     bool flow_of(const Pkt& p, Side side, unsigned net, Flow& f) const;
     void arp_in(rte_mbuf* m, Side side);
-    void send_arp_req(Side side, unsigned net, rte_be32_t target);
+    void send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_ether_addr* to = nullptr);
     void resync();
     void wait_out(uint32_t seq);  // a change is being written: wait at the top of the loop
     // Gives a frame the router sends for itself on an uplink the priority asked for (-1 = none of its own).
@@ -542,7 +548,7 @@ private:
     void icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type, uint32_t param);
     uint8_t* icmp6_new(rte_mbuf*& m, Side side, unsigned net, const In6& src, const In6& dst, const rte_ether_addr& dmac,
                        unsigned icmp_len);
-    void send_ns(Side side, unsigned net, const In6& target);
+    void send_ns(Side side, unsigned net, const In6& target, const rte_ether_addr* to = nullptr);
     void send_na(Side side, unsigned net, const In6& target, const In6& dst, const rte_ether_addr& dmac, bool solicited);
     void send_ra(unsigned net, uint16_t router_lifetime_s);
     void emit6(rte_mbuf* m, Side side, const In6& next_hop, bool local = false);

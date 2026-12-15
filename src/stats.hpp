@@ -38,6 +38,9 @@ struct WorkerStats {
     // neigh_wait: held until the next hop was resolved. neigh_miss: dropped for
     // want of a neighbour, at once (no room to hold it) or after WAIT_MS.
     uint64_t neigh_wait = 0, neigh_miss = 0;
+    // ARP or neighbour discovery frames that named another hardware address
+    // for an address that has one, and were not believed at once (neigh.hpp).
+    uint64_t neigh_claim = 0;
     uint64_t not_ip = 0, bad_ip = 0, not_for_us = 0, spoof = 0, unsupported = 0;
     // IPv4 fragments (frag.hpp). frag: dropped, because the first fragment of
     // their datagram was refused or never came, or there was no room to hold

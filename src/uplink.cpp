@@ -52,6 +52,7 @@ void Worker::send_probe(unsigned up, uint16_t seq) {
     const auto hop = u.next_hop(u.probe);
     const bool resolved = sh_.neigh.lookup(link_of(WAN, up), hop, mac, now_, want);
     if (want && hop != u.gw) send_arp_req(WAN, up, hop);
+    sh_.probe_want[up].store(0, std::memory_order_relaxed);  // the answers to the last request are late from now on
     if (!resolved) return;
     rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
     constexpr unsigned LEN = ETH + 20 + 8 + 24;
@@ -76,6 +77,9 @@ void Worker::send_probe(unsigned up, uint16_t seq) {
     put<uint16_t>(ic + ICMP_ID, RTE_BE16(PROBE_ID));
     put<uint16_t>(ic + 6, rte_cpu_to_be_16(seq));
     put<uint64_t>(ic + 8, now_);
+    const uint64_t token = probe_rng_.next() | 1;
+    sh_.probe_want[up].store(token, std::memory_order_relaxed);
+    put<uint64_t>(ic + 16, token);
     put<uint16_t>(ic + ICMP_CSUM, static_cast<uint16_t>(~rte_raw_cksum(ic, 8 + 24)));
     st.probe_tx++;
     tx(WAN, m);
@@ -89,7 +93,8 @@ void Worker::send_probe(unsigned up, uint16_t seq) {
 //   - when it has a probe address, that address answers the echo request.
 // The answers arrive on whichever worker the NIC gives them to: ARP updates
 // the neighbour table, as always, and the echo reply leaves its sequence
-// number in Shared::probe_rx (Worker::ip4_in). The verdict is one shared
+// number in Shared::probe_rx (Worker::ip4_in), when it brings back the
+// number of that request (Shared::probe_want). The verdict is one shared
 // word, Shared::up_mask, which the workers read when they choose an uplink.
 void Worker::watch_uplinks(uint64_t now) {
     const Config& c = sh_.cfg;

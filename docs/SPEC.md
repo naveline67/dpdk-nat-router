@@ -65,6 +65,7 @@ service, and the build for another machine.
 | 25 | The router gives the LAN hosts no addresses: a home network is expected to have a DHCP server of its own, and the DNS servers of the provider's lease are not used (amendments 19 and 24 both say "the router has no DHCP server"). | A DHCP server for the LAN networks, built into the router (`lan-dhcp`). It runs on worker 0, off the packet path, like the clients of amendment 19; the requests of the hosts reach it over the ring those clients use; its leases are worker 0's own, and the main lcore gets a copy for a file and for the control socket (section 3, "A DHCP server for the LAN networks"). | The router is to take the place of a provider's box, and that box is the DHCP server of the house. A server on another machine works, but it is a second thing to keep running, and only the router knows two of the things the hosts should be told: both gateways of a subnet on two ports (amendment 24), and the DNS servers its own DHCP client was given. The price is one more exception on the hand-off ring: a few frames per host and half lease, at most 200 a second from each worker, never the traffic. |
 | 26 | VLAN tags are the router's work at both edges: it takes them off a received frame and writes them on a sent one, and asks nothing of the NIC (section 3: "The router does not ask a NIC to do that", "Nothing is left to the NIC on transmission"). | The NIC removes the tag of the frames it receives on a port whose frames leave untagged, as those of an uplink on a VLAN do when the LAN has none (`vlan-strip`, `auto` by default; section 3, "VLAN tags and the NIC"). The tag of a sent frame stays the router's. | Measured on 2026-12-14. Removal by the NIC saves 39 instructions and 1.5 to 2 ns per packet from the uplink, 3 % of the worker's time for it, and on the X710 changes neither the driver's receive function nor the queue or the hash of a frame. It is a loss of 2.5 to 3.5 ns when the frame leaves with a tag, hence the condition. Insertion by the NIC saves the worker about 5 ns per packet and takes the X710 driver to its scalar transmit function, which costs 4.5 ns more per frame: nothing is left, so it is not built. |
 | 27 | An lcore without packets sleeps between two rounds of its loop, by the clock. Receive interrupts were refused in amendment 18: "a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers". | Where every port can raise an interrupt for a received frame, an lcore that has had nothing to do for `idle-sleep` microseconds waits until something comes: a frame on one of its queues, work another lcore left it (the lcores wake each other, each through an eventfd of its own), or 10 ms for its timers. The router finds out at start whether its ports can (`idle-interrupt auto`, the default) and sleeps by the clock as before where one cannot; under traffic an lcore polls as before (section 3, "Waiting for an interrupt"). | The user's wish, 2026-12-15: idling by interrupts, chosen by the router itself. The sleep by the clock wakes each lcore 9 500 times a second, which costs little processor time but keeps its core out of the deep idle states (C1E at best, measured); an lcore that waits comes back 100 times a second and its core is in C6 for 90 to 97 % of the time. The shared state amendment 18 would not have is one word per lcore, "about to wait": its owner writes it twice per wait, the others read it after they left it work, once per buffer of packets handed over and never per packet. Nothing of a NAT table is shared, the steering is not concerned, and the packet path costs what it did (`bench 3 instr`). The price is the wake-up of a core from a deeper sleep in front of the first packet after a quiet moment, and of one core after another where a packet crosses several lcores: measured, section 3. |
+| 28 | The NAT tables, the IPv6 firewall's and the one of the flows between LAN networks were DPDK's `rte_hash`, there since the first version and never compared with anything. An uplink's watch believed any echo reply under the probe address; an ICMPv6 error that quoted a known flow went wherever its sender said; a neighbour entry took the hardware address of the last frame that named it. | A table of the router's own for the packet path (`src/tagtable.hpp`): it keeps no keys, the entries do. One fold per checksum, IPv6 prefixes compared as two words, the owner of an IPv6 flow taken from its session (section 3, "The packet path of a burst"). The echo request of the watch carries a number of 64 bits that its answer must bring back; an ICMPv6 error passes only to the host of the flow it quotes; an address that has a neighbour entry changes hands only when its holder, asked alone, stays silent for a second (section 5). The service can no longer write the kernel's settings nor open a device other than VFIO's (section 9). | A review of 2026-12-15, for speed and for security. A quarter of the instructions of a packet were inside `rte_hash`, most of them for a store of keys the router has no use for: each session and mapping holds its own key and the packet path compares there anyway. The three faults let someone outside end a healthy uplink with one packet a second, write to any LAN address through the IPv6 firewall, and take the gateway's traffic with one ARP frame. |
 
 ## 3. Threads and ownership
 
@@ -780,7 +781,13 @@ there is more than one uplink:
   last question, and the probe address answered the last echo request. The request goes from the
   router's address on that uplink to the uplink's gateway whatever the
   address, with a fixed identifier (0x4e52, kept out of the ICMP pools
-  of NAT) and a sequence number per round. Only the answer to the last
+  of NAT), a sequence number per round and, since 2026-12-15, a number of
+  64 bits nobody outside can guess, new for each request
+  (`Shared::probe_want`): an answer counts only when it brings that
+  number back. Before, any echo reply under the probe address was
+  stored, the last one winning, and one made-up reply a second after the
+  true one ended a healthy uplink in three rounds (the probe address is
+  often a well-known one, the identifier is in the source). Only the answer to the last
   round counts, and only when it arrives on the uplink it was sent on.
 - Three rounds in a row without an answer and the uplink is dead; link
   down makes it dead at once. Three rounds in a row with an answer and
@@ -1801,6 +1808,82 @@ them. Not verified on the X710: that it marks the buffers as its driver's
 source says
 (`csum_sw` will tell), the bulk freeing, and any gain in packets per second
 (section 8, item 1).
+
+**The tables of the packet path, and three smaller things** (2026-12-15,
+amendment 28). A review measured where the instructions of a packet go
+(a sampler in a copy of the benchmark): a quarter of an IPv4 packet from
+the LAN was inside `rte_hash`, DPDK's cuckoo table, which had been there
+since the first version without ever being compared with anything.
+
+- **A table without keys** (`src/tagtable.hpp`, `TagTable`) in place of
+  `rte_hash` for the mappings, the sessions, the IPv6 firewall and the
+  flows between LAN networks. A line of 64 bytes holds eight tags of 16
+  bits and eight values of 32 bits; the value names the entry, and the
+  entry holds the key (a session has its addresses and ports), where the
+  packet path compares anyway since everything the look-ahead finds is a
+  guess. A lookup reads one line and then the entry; `rte_hash` read a
+  line of buckets, a line of its own copy of the keys, and then the
+  entry. The look-ahead is as before: the lines of a whole burst are
+  fetched, then read.
+  - The hash is the keyed one of `src/hash.hpp`, as amendment 23 wants:
+    its low bits choose the line, its high 16 the tag. A key has a
+    second line, chosen from the first and the tag, for when the first
+    is full; a line counts the keys it sent away, so the second is read
+    only then. The table has four places per entry. A key that finds
+    both lines full is refused like a key in a full table (sixteen keys
+    would have to fall together under a key nobody outside knows).
+  - A guess whose tag fits by chance (one in 65,536 per place taken in
+    the line) costs the plain lookup, as any stale guess.
+  - Memory as before: 32 MB for a table of a million sessions.
+  - The table of the hosts (`host-share`) stays `rte_hash`: it is asked
+    when a session is made, not per packet.
+  - `test_tag_table`: against a map, 600,000 steps, with tables so
+    small and hashes so alike that second lines and refusals happen.
+- **One fold per checksum** (`csum_delta16`, `csum_delta32`,
+  `csum_apply` in `src/net.hpp`; `rewrite` in `src/worker.cpp`, now
+  always inline and taking the TTL with it). The changes of address,
+  port and TTL are added up and folded once into the IPv4 checksum and
+  once into the TCP or UDP one, where there were six rounds of load,
+  fold and store. The same bits come out.
+- **IPv6 prefixes compared as two words** (`in6_match`): with a length
+  the compiler does not know, `memcmp` was a call into the C library for
+  every prefix a packet is compared with.
+- **The owner of an IPv6 flow from its session** (`Fw6::known`,
+  `Worker::ip6_in`). Only the owner of a flow opens a session, after the
+  owner check; so a guess that holds in this worker's table says the
+  flow is this worker's, and the 36 table reads of `owner6()` are for
+  the packets without a session. `rss_mismatch` still compares the
+  card's queue with that owner. The rule it rests on, to keep: nothing
+  may open an IPv6 session before the owner check.
+
+Instructions per packet (`build/bench 3 instr`), before → after:
+
+| | IPv4 LAN to WAN | IPv4 WAN to LAN | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| UDP | 1217.1 → 947.8 | 966.6 → 785.9 | 1251.7 → 956.3 | 1222.7 → 965.2 |
+| `tcp` | 1227.1 → 955.8 | 967.6 → 786.9 | 1267.7 → 975.3 | 1232.7 → 978.3 |
+| `vlan` | 1267.4 → 998.1 | 1004.6 → 823.9 | 1302.1 → 1006.6 | 1260.7 → 1003.2 |
+
+Nanoseconds per packet (`build/bench 3 huge`, the same hour, the
+unchanged tree three times and the new one five; the runs of one build
+are within 0.4 ns of each other), before → after:
+
+| Flows | IPv4 LAN to WAN | IPv4 WAN to LAN | IPv6 out | IPv6 in |
+|---|---|---|---|---|
+| 1,000 | 44.5 → 34.2 | 37.5 → 29.6 | 48.2 → 34.8 | 48.8 → 36.1 |
+| 960,000 | 56.9 → 42.2 | 47.7 → 35.9 | 65.9 → 40.7 | 64.6 → 41.1 |
+
+Measured by the same review and not taken: a fast path for frames
+without a tag (44 instructions, almost no time, and 7 to 8 instructions
+more on tagged frames from the uplink); the last next hop kept per
+worker (2 to 3 ns out, but the hardware address of an evicted entry
+could be used a millisecond longer); a build trained on the benchmark
+(about 10 % more, with a profile that knows only established flows on
+one worker); no stack protector (1 ns on IPv6). Tried without gain:
+bursts of 64, `route4`, `nat_out` and `nat_in` forced inline, the
+neighbour lookup rewritten, `-fno-plt`, a mapping padded to 16 bytes.
+Only on the benchmark and on TAP devices so far: nothing of this has run
+on the X710 (section 8, item 17).
 
 ### Idle sleep
 
@@ -3202,6 +3285,11 @@ changes only in its hop limit.
   plays the role of the inside port). ICMPv6 errors (types 1 to 4, which
   includes Packet Too Big) pass in both directions when the packet they
   quote belongs to a session; they never create or refresh one.
+  An error is for the sender of what it quotes: from outside its
+  destination must be the inside host of that session, from inside the
+  remote one (since 2026-12-15; before, whoever knew a flow, and every
+  host a LAN host talks to does, could send a packet of its choice to
+  any address of the LAN under the cover of an error about it).
 - With the firewall on, dropped on purpose: fragments, packets with
   extension headers, other protocols, and echo requests from the WAN to LAN
   hosts. With the firewall off everything routable is forwarded.
@@ -3236,6 +3324,37 @@ networks on any port").
 - No usable entry: a request is sent and the packet waits for the answer
   (below). Worker 0 resolves the gateway at start.
 - Requests are padded to 60 bytes.
+- An address that has a usable entry does not change hands on the word
+  of one frame (2026-12-15, amendment 28). Before, any ARP frame from
+  inside the subnet, and any neighbour advertisement, wrote its hardware
+  address over the entry: one broadcast frame took the traffic of the
+  gateway, or of a LAN host. Now a frame that names another hardware
+  address is a claim (`NeighTableT::learn`, `claim`): the entry stays,
+  and the router asks the station it knows, alone (an ARP request or a
+  neighbour solicitation to its hardware address, not to everyone, so
+  that the claimant cannot answer it by being faster). The holder
+  answers: its entry is confirmed and the claim is worth nothing, each
+  time it is made. The holder says nothing: the claim is taken when it
+  is made again a second or more after the first time. Sixteen claims
+  are remembered per table, each for a minute.
+  - What it costs an honest change (a card replaced, a virtual machine
+    moved): the new station is reached once it has spoken twice, a
+    second apart or more. A host asks for its gateway again by itself
+    within some tens of seconds, and answers the request the router
+    sends for an entry older than 30 s that is in use; until then its
+    packets go to the old address. Not built: the router asking the
+    claimant again by itself after the second, which would bring this
+    down to one second (section 8, item 17).
+  - What it does not stop: someone on the link who answers in the
+    holder's place when the holder is truly gone, or who sends frames
+    with the holder's own hardware address. ARP has no answer to that;
+    the switch has (port security, DHCP snooping).
+  - A claim does not confirm the entry: the watch of an uplink no
+    longer sees a gateway as alive because someone else spoke under its
+    address. A hardware address that is not one station's (multicast,
+    broadcast, zero) is never learnt.
+  - `neigh_claim` counts the frames refused that way. A few after a
+    device changed; many, someone is trying.
 
 Packets waiting for a neighbour (IPv4 and IPv6 alike):
 
@@ -3984,6 +4103,54 @@ Not built yet, in the order I would do them:
    - the power: read at the wall or from the processor's counters, for
      an idle router in each of the three ways.
 
+17. **The review of 2026-12-15, what remains** (amendment 28). Built
+    that day: the table of the packet path, the checksum fold, the IPv6
+    prefix test and owner (section 3, "The packet path of a burst"); the
+    number in the uplink's probe; the destination of an ICMPv6 error
+    (section 4); neighbour entries that do not change hands on one frame
+    (section 5); the option 90 value written over whole; the unit's
+    device and kernel-settings lines (section 9). Unit tests, each new
+    one seen to fail with its rule taken out, and the TAP tests
+    (`e2e-netns`, `-dualwan`, `-twin-lan`, `-lan-dhcp`, `-lan`, `-dhcp`,
+    `systemd-test`). First, what was not run:
+    - anything of it on the X710: the two live tests, and
+      `SERVICE=1 tests/live-two-port-test.sh` for the unit's new lines,
+      which no test here can try (they need the system's service
+      manager);
+    - the router asking a claimant again by itself one second after a
+      claim, so that a station that truly changed its card is reached
+      after a second and not at its next request;
+    - a router advertisement with lifetime 0 under the gateway's
+      link-local address still makes the router forget its IPv6 gateway
+      (`ra_in`, `src/dhcp.cpp`): the claim rule is not applied there.
+
+    Found by the review and not fixed, strongest first:
+    - a NAT-PMP request under another host's address opens that host's
+      port to the outside, and sixteen forged addresses take every pin
+      of a worker (`src/portmap.cpp`: the host is the IP source; compare
+      the frame's hardware address with the neighbour entry);
+    - an ICMP error from a LAN host is matched on the quoted destination
+      alone (`flow_of`, `icmp_err`): a host of one network can forge
+      errors on another network's flows;
+    - the packaged binary is static at fixed addresses and nearly
+      without stack protector, and `meson.build` sets no hardening flag:
+      `-static-pie`, `-Wl,-z,relro,-z,now`, and the stack protector and
+      `_FORTIFY_SOURCE` set explicitly, each measured with `bench`;
+    - `fragment_out`: the offset of a jumbo fragment cut again is not
+      kept to 13 bits;
+    - the DHCP server: one host can empty a range with DISCOVER and
+      DECLINE (the limit of 200 a second is per worker, not per host),
+      and a host that asks and releases in turn has the lease file
+      written once a second;
+    - the neighbour tables hash without the key of amendment 23, and
+      the 64 places for waiting packets of a worker can be held by
+      addresses that never answer;
+    - UDP from outside to port 68 of a DHCP uplink reaches worker 0
+      without a limit, over the ring of the LAN hosts' DHCP requests;
+    - the lease files' temporary copy is opened without `O_NOFOLLOW`;
+      `natrouter-hugepages` takes any amount under 10^7 MB; the build
+      container is named by tag, not by digest.
+
 ## 9. Operation
 
 ### Telemetry
@@ -4142,9 +4309,25 @@ accepts their queries empty).
   a less clear message. `--no-huge` or an amount of 0 turn the step off.
 - **Restrictions.** Root, because of VFIO, with the file system read-only
   apart from `/run/dpdk`, `/run/natrouter` and `/var/lib/natrouter`
-  (`StateDirectory=`, for the lease file of section 3). Nothing that
-  installs a device policy (`PrivateDevices`, `ProtectClock`), which
-  would hide `/dev/vfio` and `/dev/hugepages`.
+  (`StateDirectory=`, for the lease file of section 3). No
+  `PrivateDevices`, which would hide `/dev/vfio` and `/dev/hugepages`.
+- **What root's files still gave** (2026-12-15, amendment 28). A root
+  process without capabilities opens what root owns: `ProtectSystem`
+  does not cover `/proc`, `/sys` or `/dev`. Someone who got into the
+  router could write `/proc/sys/kernel/core_pattern` (a program there
+  runs as full root, outside the unit, at the next crash), the SysRq
+  trigger, and the disks by their device files. Now
+  `ReadOnlyPaths=/proc/sys /proc/sysrq-trigger`, `UMask=0077` (the lease
+  files held every LAN host's name and address for all to read) and
+  `DevicePolicy=closed` with `/dev/vfio/vfio` and the `vfio` character
+  devices allowed. That last one is a rule on opening, not a private
+  `/dev`. `ProtectKernelTunables` was not taken: it makes `/proc/irq`
+  read-only, where the router pins its interrupts. TAP devices want
+  `DeviceAllow=/dev/net/tun rw` in the drop-in.
+  **Not run**: these lines need the system's service manager, and the
+  card. `systemd-analyze verify` accepts them, nothing more is known.
+  The check is `SERVICE=1 tests/live-two-port-test.sh` (section 8, item
+  17); a router that cannot open `/dev/vfio` says so at start.
 - **What is left of root** (2026-12-13, amendment 23). The router reads
   packets anyone can send, and ran with everything root can do. Now:
   - `CapabilityBoundingSet=CAP_IPC_LOCK`. The router opens its devices

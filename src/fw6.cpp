@@ -18,16 +18,8 @@ std::atomic<unsigned> g_instance{0};
 
 Fw6::Fw6(unsigned id, const Config& cfg, int socket, bool lan) : cfg_(cfg), lan_(lan) {
     if (lan ? !cfg.lan_routing : (!cfg.v6 || !cfg.fw6)) return;
-    char name[RTE_HASH_NAMESIZE];
-    std::snprintf(name, sizeof name, "nr_%s_%u_%u", lan ? "lan" : "fw6", id, g_instance.fetch_add(1));
-    rte_hash_parameters p{};
-    p.name = name;
-    p.entries = cfg.max_sessions;
-    p.key_len = sizeof(Flow6Key);
-    p.hash_func = keyed_hash_40;
-    p.socket_id = socket;
-    h_ = rte_hash_create(&p);
-    if (!h_) throw std::runtime_error(std::string("rte_hash_create failed for ") + name);
+    (void)id;
+    t_.init(cfg.max_sessions, socket);
     ses_.assign(cfg.max_sessions, Session6{});
     for (uint32_t i = 0; i < cfg.max_sessions; i++) {
         ses_[i].next_free = free_head_;
@@ -36,24 +28,30 @@ Fw6::Fw6(unsigned id, const Config& cfg, int socket, bool lan) : cfg_(cfg), lan_
     in_max_ = lan ? cfg.max_sessions : cfg.max_sessions / 2;
 }
 
-Fw6::~Fw6() { rte_hash_free(h_); }
+Fw6::~Fw6() = default;
 
 void Fw6::guess(const Flow6Key* keys, unsigned n, const Session6** s) const {
-    const void* kp[RTE_HASH_LOOKUP_BULK_MAX];
-    void* d[RTE_HASH_LOOKUP_BULK_MAX];
-    uint64_t hits = 0;
-    for (unsigned i = 0; i < n; i++) kp[i] = &keys[i];
-    if (!h_ || rte_hash_lookup_bulk_data(h_, kp, n, &hits, d) < 0) hits = 0;
+    if (!t_) {
+        for (unsigned i = 0; i < n; i++) s[i] = nullptr;
+        return;
+    }
+    uint32_t h[RTE_HASH_LOOKUP_BULK_MAX];
     for (unsigned i = 0; i < n; i++) {
-        s[i] = hits >> i & 1 ? &ses_[reinterpret_cast<uintptr_t>(d[i])] : nullptr;
+        h[i] = keyed_hash40(&keys[i]);
+        t_.prefetch(h[i]);
+    }
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t v;
+        s[i] = t_.guess(h[i], v) ? &ses_[v] : nullptr;
         if (s[i]) rte_prefetch0(s[i]);
     }
 }
 
 Session6* Fw6::find(const Flow6Key& k, const Session6* guess) {
     if (guess && guess->used && std::memcmp(&guess->key, &k, sizeof k) == 0) return &ses_[guess - ses_.data()];
-    void* d;
-    return rte_hash_lookup_data(h_, &k, &d) >= 0 ? &ses_[reinterpret_cast<uintptr_t>(d)] : nullptr;
+    if (!t_) return nullptr;
+    uint32_t v;
+    return t_.find(keyed_hash40(&k), v, [&](uint32_t idx) { return is(idx, k); }) ? &ses_[v] : nullptr;
 }
 
 Session6* Fw6::open(const Flow6Key& k, uint64_t now, bool from_outside) {
@@ -61,7 +59,7 @@ Session6* Fw6::open(const Flow6Key& k, uint64_t now, bool from_outside) {
     if (from_outside && outside_full()) { in_full++; return nullptr; }
     if (free_head_ == UINT32_MAX) { table_full++; return nullptr; }
     uint32_t idx = free_head_;
-    if (rte_hash_add_key_data(h_, &k, reinterpret_cast<void*>(static_cast<uintptr_t>(idx))) < 0) {
+    if (!t_.add(keyed_hash40(&k), idx)) {
         table_full++;
         return nullptr;
     }
@@ -94,7 +92,7 @@ void Fw6::expire(uint64_t now, bool full) {
 
 void Fw6::remove(uint32_t idx) {
     Session6& s = ses_[idx];
-    rte_hash_del_key(h_, &s.key);
+    t_.del(keyed_hash40(&s.key), idx);
     in_used_ -= s.used == U_OUTSIDE;
     s = Session6{};
     s.next_free = free_head_;

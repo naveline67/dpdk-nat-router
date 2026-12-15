@@ -22,10 +22,18 @@ constexpr rte_be16_t BE_FRAG_NOTE = RTE_BE16(FRAG_NOTE_TYPE);
 // Rewrites the source (dst == false) or destination address and port of a
 // packet and patches the checksums. avail is how many L4 bytes are present:
 // a packet quoted inside an ICMP error may stop before its checksum field.
-void rewrite(uint8_t* ip, uint8_t* l4, unsigned avail, Proto pr, bool dst, rte_be32_t nip, rte_be16_t nport) {
+// ttl: the packet is forwarded, and its TTL goes down by one in the same step.
+[[gnu::always_inline]] inline void rewrite(uint8_t* ip, uint8_t* l4, unsigned avail, Proto pr, bool dst, rte_be32_t nip, rte_be16_t nport, bool ttl = false) {
     uint8_t* addr = ip + (dst ? IPH_DST : IPH_SRC);
     rte_be32_t oip = ld32(addr);
-    csum_replace32(ip + IPH_CSUM, oip, nip);
+    const uint32_t dip = csum_delta32(oip, nip);
+    uint32_t dhdr = dip;
+    if (ttl) {
+        const uint16_t o = ld16(ip + IPH_TTL);
+        ip[IPH_TTL]--;
+        dhdr += csum_delta16(o, ld16(ip + IPH_TTL));
+    }
+    csum_apply(ip + IPH_CSUM, dhdr);
     put(addr, nip);
     if (pr == P_ICMP) {  // echo: the identifier plays the role of the port
         csum_replace16(l4 + ICMP_CSUM, ld16(l4 + ICMP_ID), nport);
@@ -38,8 +46,7 @@ void rewrite(uint8_t* ip, uint8_t* l4, unsigned avail, Proto pr, bool dst, rte_b
     unsigned co = pr == P_TCP ? TCP_CSUM : UDP_CSUM;
     if (avail < co + 2) return;
     if (pr == P_UDP && ld16(l4 + co) == 0) return;  // sender did not use a checksum
-    csum_replace32(l4 + co, oip, nip);
-    csum_replace16(l4 + co, oport, nport);
+    csum_apply(l4 + co, dip + csum_delta16(oport, nport));
     if (pr == P_UDP && ld16(l4 + co) == 0) put<uint16_t>(l4 + co, 0xffff);
 }
 
@@ -477,10 +484,17 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
     // may name one outside the subnet it gives. Never an address of the
     // router: with a subnet on two ports of one link, each port hears what
     // the other asks.
+    // An address that has an entry under another hardware address keeps it:
+    // its holder is asked, and the frame is a claim (neigh.hpp).
     if (sip && sip != net.ip && (net.has(sip) || (side == WAN && sip == c.wan[m->vlan_tci].gw)) &&
-        !(side == LAN && c.lan_ip(sip)))
-        sh_.neigh.learn(link_of(side, m->vlan_tci), sip, arp->arp_data.arp_sha, now_, ours,
-                        side == LAN ? static_cast<uint8_t>(m->vlan_tci) : NO_NET);
+        !(side == LAN && c.lan_ip(sip))) {
+        rte_ether_addr holder;
+        if (!sh_.neigh.learn(link_of(side, m->vlan_tci), sip, arp->arp_data.arp_sha, now_, ours,
+                             side == LAN ? static_cast<uint8_t>(m->vlan_tci) : NO_NET, &holder)) {
+            st.neigh_claim++;
+            send_arp_req(side, m->vlan_tci, sip, &holder);
+        }
+    }
     if (arp->arp_opcode != RTE_BE16(RTE_ARP_OP_REQUEST) || !ours) return rte_pktmbuf_free(m);
 
     arp->arp_opcode = RTE_BE16(RTE_ARP_OP_REPLY);
@@ -494,8 +508,9 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
     tx(side, m);
 }
 
-// Asks for `target` on one network of that side.
-void Worker::send_arp_req(Side side, unsigned net, rte_be32_t target) {
+// Asks for `target` on one network of that side: everyone, or the one
+// station `to` (the holder of an address someone else claims, neigh.hpp).
+void Worker::send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_ether_addr* to) {
     rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
     if (!m) return;
     m->vlan_tci = static_cast<uint16_t>(net);
@@ -504,7 +519,8 @@ void Worker::send_arp_req(Side side, unsigned net, rte_be32_t target) {
     std::memset(data, 0, 60);
     auto* eth = reinterpret_cast<rte_ether_hdr*>(data);
     auto* arp = reinterpret_cast<rte_arp_hdr*>(eth + 1);
-    std::memset(&eth->dst_addr, 0xff, RTE_ETHER_ADDR_LEN);
+    if (to) eth->dst_addr = *to;
+    else std::memset(&eth->dst_addr, 0xff, RTE_ETHER_ADDR_LEN);
     eth->src_addr = mac_of(m, side);
     eth->ether_type = BE_ARP;
     arp->arp_hardware = RTE_BE16(RTE_ARP_HRD_ETHER);
@@ -580,9 +596,13 @@ void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {
                 return local_echo(m, p, side);
             }
             // The answer to an echo request that watches this uplink (uplink.cpp).
+            // Believed only with the number the request of this round carried:
+            // an answer to an older one, or one made up, changes nothing.
             if (unlikely(c.nwan > 1) && p.l4[ICMP_TYPE] == 0 && ld16(p.l4 + ICMP_ID) == RTE_BE16(PROBE_ID) &&
                 src == up.probe) {
-                sh_.probe_rx[m->vlan_tci].store(rte_be_to_cpu_16(ld16(p.l4 + 6)) + 1u, std::memory_order_relaxed);
+                const uint64_t want = sh_.probe_want[m->vlan_tci].load(std::memory_order_relaxed);
+                if (want && p.l4_len >= 24 && ld<uint64_t>(p.l4 + 16) == want)
+                    sh_.probe_rx[m->vlan_tci].store(rte_be_to_cpu_16(ld16(p.l4 + 6)) + 1u, std::memory_order_relaxed);
                 return rte_pktmbuf_free(m);
             }
         }
@@ -686,8 +706,7 @@ void Worker::nat_out(rte_mbuf* m, const Pkt& p, const Flow& f) {
     }
     const Uplink& ul = c.wan[up];
     if (unlikely(first_frag_)) frag_translated(ul.nat_ip, up);
-    rewrite(p.ip, p.l4, p.l4_len, f.proto, false, ul.nat_ip, rte_cpu_to_be_16(pp));
-    ip_dec_ttl(p.ip);
+    rewrite(p.ip, p.l4, p.l4_len, f.proto, false, ul.nat_ip, rte_cpu_to_be_16(pp), true);
     if (hair >= 0) {  // hairpin: continue as if it had arrived from outside, by the uplink of that address
         st.hairpin++;
         m->port = c.wan[hair].dev;
@@ -941,8 +960,7 @@ void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
             nat.touch(*s, false, p.l4, now_);
             rte_be32_t inside_ip = map->inside_ip;
             if (unlikely(first_frag_)) frag_translated(inside_ip, up, s->lan_net);
-            rewrite(p.ip, p.l4, p.l4_len, f.proto, true, inside_ip, map->inside_port);
-            ip_dec_ttl(p.ip);
+            rewrite(p.ip, p.l4, p.l4_len, f.proto, true, inside_ip, map->inside_port, true);
             return emit_in(m, up, inside_ip, s->lan_net);
         }
     }
@@ -956,8 +974,7 @@ void Worker::nat_in(rte_mbuf* m, const Pkt& p, const Flow& f) {
     if (!fw_pass(FW_IN, f.proto, rip, rport, host, rte_cpu_to_be_16(port), up)) return rte_pktmbuf_free(m);
     count_static(fixed);
     if (unlikely(first_frag_)) frag_translated(host, up);
-    rewrite(p.ip, p.l4, p.l4_len, f.proto, true, host, rte_cpu_to_be_16(port));
-    ip_dec_ttl(p.ip);
+    rewrite(p.ip, p.l4, p.l4_len, f.proto, true, host, rte_cpu_to_be_16(port), true);
     emit(m, LAN, up, host, host);
 }
 

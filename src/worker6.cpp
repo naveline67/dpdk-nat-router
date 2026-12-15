@@ -159,17 +159,25 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         // ICMPv6 has no ports for the NIC to hash, so its owner comes from the
         // addresses alone, on both ports: echo needs no hand-off either way.
         bool ports = f.k.proto != P_ICMP;
-        unsigned owner = sh_.steer.owner6(f.k.inside, f.k.remote, ports ? f.k.inside_port : 0, ports ? f.k.remote_port : 0);
+        // A flow that has a session in this worker's table is this worker's:
+        // only the owner of a flow opens one (below, after this very check).
+        // The 36 table reads of owner6() are then for the packets without one.
+        Session6* s = f.err ? nullptr : fw6.known(f.k, hint_->s6);
+        unsigned owner = s ? id : sh_.steer.owner6(f.k.inside, f.k.remote, ports ? f.k.inside_port : 0, ports ? f.k.remote_port : 0);
         if (from_nic && !f.err && ports && sh_.steer.v6_nic[port_of(m, side)] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
             sh_.steer.queue_of(side, m->hash.rss) != owner)
             st.rss_mismatch++;
         if (owner != id) return pass(owner, m, side, from_nic);
         if (p.ip[V6_HLIM] <= 1) return forward6(m, p, side);  // answered with Time Exceeded; creates no state
         if (f.err) {  // errors never create or refresh state
+            // An error goes to the sender of what it quotes, and to nobody
+            // else: without this, whoever knows a flow could write to any
+            // address of the LAN under the cover of an error about it.
+            if (!(ld6(p.ip + V6_DST) == (side == WAN ? f.k.inside : f.k.remote))) return drop(m, st.filtered);
             if (!fw6.find(f.k)) return drop(m, st.filtered);
             st.icmp_err++;
         } else {
-            Session6* s = fw6.find(f.k, hint_->s6);
+            if (!s) s = fw6.find(f.k);
             if (!s) {
                 // A new flow: the rules decide. Without a matching rule a LAN
                 // host may open it and the outside may not. An allow rule lets
@@ -240,12 +248,20 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
         return !a.multicast() && !a.zero() && !mine6(net, a) &&
                (a.link_local() || net.has6(a) || (side == WAN && a == c.wan[ni].gw6));
     };
+    // As with ARP: an address that has an entry under another hardware
+    // address keeps it, its holder is asked, and the message is a claim.
+    auto learn6 = [&](const In6& a, const rte_ether_addr& mac, bool create) {
+        rte_ether_addr holder;
+        if (sh_.neigh6.learn(link, a, mac, now_, create, NO_NET, &holder)) return;
+        st.neigh_claim++;
+        send_ns(side, ni, a, &holder);
+    };
     if (type == I6_NS && p.l4_len >= 24) {
         In6 target = ld6(p.l4 + 8);
         bool ours = mine6(net, target);
         // As with ARP, a new entry is created only for someone who is asking for us.
         const uint8_t* ll = lladdr(24, 1);
-        if (ll && !src.zero() && neighbour(src)) sh_.neigh6.learn(link, src, mac_at(ll), now_, ours);
+        if (ll && !src.zero() && neighbour(src)) learn6(src, mac_at(ll), ours);
         if (ours) {
             // An unspecified source is a host checking that the address is free: defend it, to everyone.
             if (src.zero()) send_na(side, ni, target, ALL_NODES, ALL_NODES_MAC, false);
@@ -255,7 +271,7 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
         In6 target = ld6(p.l4 + 8);
         const uint8_t* ll = lladdr(24, 2);
         rte_ether_addr mac = ll ? mac_at(ll) : rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr;
-        if (neighbour(target)) sh_.neigh6.learn(link, target, mac, now_, false);  // only what we asked about
+        if (neighbour(target)) learn6(target, mac, false);  // only what we asked about
     } else if (type == I6_RS && side == LAN && c.ra && net.plen6) {
         // At most one solicited advertisement per second and per network, whichever worker receives the solicitations.
         uint64_t last = sh_.last_ra_ms[ni].load(std::memory_order_relaxed);
@@ -336,10 +352,12 @@ void Worker::icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type,
 }
 
 // Neighbour solicitation to the solicited-node multicast address of target,
-// on one network of that side.
-void Worker::send_ns(Side side, unsigned net, const In6& target) {
+// on one network of that side; or to the target itself at the one station
+// `to` (the holder of an address someone else claims, neigh.hpp).
+void Worker::send_ns(Side side, unsigned net, const In6& target, const rte_ether_addr* to) {
     In6 dst{{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target.b[13], target.b[14], target.b[15]}};
     rte_ether_addr dmac{{0x33, 0x33, 0xff, target.b[13], target.b[14], target.b[15]}};
+    if (to) { dst = target; dmac = *to; }
     const unsigned port = sh_.cfg.net(side, net).port;
     rte_mbuf* m;
     uint8_t* ic = icmp6_new(m, side, net, sh_.ll6[port], dst, dmac, 32);

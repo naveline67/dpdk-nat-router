@@ -467,6 +467,14 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   neighbour, for 3 s at most. `neigh_wait` counts the packets that waited,
   `neigh_miss` those dropped because no answer came or there was no room
   (SPEC, section 5).
+- `neigh_claim` (in the `arp` line of the statistics) counts ARP and
+  neighbour discovery frames that named another hardware address for an
+  address the router already knows. They are not believed at once: the
+  router asks the station it knows, and takes the new address only when
+  that one stays silent for a second and the claim is made again. After
+  a device was replaced a few are normal, and its address is reached
+  again within some tens of seconds; many mean someone on the link is
+  trying to take an address.
 - `--lan-port` and `--wan-port` take a port number or a device name
   (`0000:04:00.1`, `net_tap0`): any two ports of a card with more. Ports
   the router is not given are left alone. The router prints each link change
@@ -1113,7 +1121,7 @@ above).
 |---|---|---|
 | `natrouter.packets.received`, `.sent` | `natrouter_packets_received_total`, `..._sent_total` | `worker` |
 | `natrouter.packets.dropped` | `natrouter_packets_dropped_total` | `worker`, `reason` (`filtered`, `no_mapping`, `spoof`, `in_limit`, `host_limit`, `tx_drop`, `fw_in`, `fw_lan`, `no_uplink`, `no_addr`, `dhcp_stray`, `dhcpd_drop`, `dhcpd_full`, ...) |
-| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `frag_fwd`, `frag_note`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, `dhcpd_rx`, `dhcpd_tx`, `dhcpd_nak`, `dhcpd_conflict`, ...) |
+| `natrouter.packets.handled` | `natrouter_packets_handled_total` | `worker`, `kind` (`hairpin`, `neigh_wait`, `neigh_claim`, `frag_fwd`, `frag_note`, `forward`, `v6_fwd`, `csum_sw`, `portmap`, `failover`, `probe_tx`, `dhcp_tx`, `dhcp_rx`, `lan_fwd`, `lan_note`, `fw_log_lost`, `dhcpd_rx`, `dhcpd_tx`, `dhcpd_nak`, `dhcpd_conflict`, ...) |
 | `natrouter.rss.mismatches` | `natrouter_rss_mismatches_total` | `worker`. Must stay 0 |
 | `natrouter.handoff.packets` | `natrouter_handoff_packets_total` | `worker`, `port` (where it was received) |
 | `natrouter.nat.sessions`, `.mappings`, `.mappings.pinned`, `.sessions.limit` | `natrouter_nat_sessions`, `..._mappings`, `..._mappings_pinned`, `..._sessions_limit` | `worker` (the limit: none). Pinned: kept because their host asked (`--portmap`) |
@@ -1216,6 +1224,22 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
   among the ports (`CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_ADMIN`),
   and a machine without an IOMMU, where vfio runs in its no-IOMMU mode
   (`CapabilityBoundingSet=CAP_IPC_LOCK CAP_SYS_RAWIO CAP_SYS_ADMIN`).
+- Since 2026-12-15 the service also cannot write the kernel's settings
+  (`/proc/sys`, the SysRq trigger), makes its files for root alone
+  (`UMask=0077`), and can open no device but VFIO's and the usual few
+  (`DevicePolicy=closed`, `DeviceAllow=/dev/vfio/vfio rw`,
+  `DeviceAllow=char-vfio rw`): no disk, no terminal. **These lines have
+  not run on a card yet.** A router they stop says at start which device
+  it could not open; a drop-in with
+
+  ```ini
+  [Service]
+  DevicePolicy=auto
+  ReadOnlyPaths=
+  ```
+
+  gives back what it had, and I would like to know. With TAP devices
+  among the ports, add `DeviceAllow=/dev/net/tun rw` to the drop-in.
 - The one directory it may write to is `/var/lib/natrouter`, which
   systemd makes for it (`StateDirectory=`): the place for the leases of
   uplinks by DHCP (`lease-file /var/lib/natrouter/leases`, section

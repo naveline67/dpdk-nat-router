@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <fstream>
 #include <cmath>
 #include <string>
@@ -367,14 +368,17 @@ static bool opt_pieces(const std::string& rest, bool in_file, std::vector<uint8_
 
 // The text of a setting with the values of the authentication options
 // written over (the kind of piece and its length stay): `s` is CODE=VALUE,
-// up to the first blank. What comes from a file is not in the text.
-static void hide_opt(char* s, bool v6) {
+// up to the first blank among the keys of an uplink, and to the end of the
+// text when the setting is the option alone (`whole`: a `str:` piece may
+// hold blanks there). What comes from a file is not in the text.
+static void hide_opt(char* s, bool v6, bool whole) {
     char* end;
     const unsigned long code = std::strtoul(s, &end, 10);
     if (end == s || *end != '=' || !secret_opt(code, v6)) return;
-    for (char* p = end + 1; *p && *p != ' ' && *p != '\t';) {
+    auto stop = [whole](char ch) { return !ch || (!whole && (ch == ' ' || ch == '\t')); };
+    for (char* p = end + 1; !stop(*p);) {
         char* e = p;
-        while (*e && *e != ',' && *e != ' ' && *e != '\t') e++;
+        while (!stop(*e) && *e != ',') e++;
         if (std::strncmp(p, "file:", 5) != 0)
             for (char* q = p + RTE_MIN(e - p, 4); q < e; q++) *q = 'x';
         p = *e == ',' ? e + 1 : e;
@@ -524,7 +528,7 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
             ok = parse_dhcp_opt(x, k == "opt6", k == "opt6" ? u->dhcp6_opts : u->dhcp_opts, oerr);
             if (!ok) {
                 std::string shown = t[i];
-                hide_opt(shown.data() + k.size() + 1, k == "opt6");
+                hide_opt(shown.data() + k.size() + 1, k == "opt6", false);
                 err = "bad value: " + shown + ": " + oerr;
                 return false;
             }
@@ -545,7 +549,7 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
         else if (k == "down") ok = parse_mbit(x, u->shape_bps[LAN]);
         else if (k == "ip6") ok = parse_cidr6(x, u->ip6, u->plen6);
         else if (k == "gw6") { ok = parse_ip6(x, u->gw6) && !u->gw6.multicast(); u->gw6_auto = false; }
-        else { err = "unknown key: " + t[i]; return false; }
+        else { err = "unknown key: " + k; return false; }  // the key alone: its value may be a credential under a mistyped name
         if (!ok) { err = "bad value: " + t[i]; return false; }
     }
     return true;
@@ -732,12 +736,13 @@ struct Origin {
 // authentication options of the DHCP clients, given by themselves or among
 // the keys of an uplink.
 static void hide_secrets(int id, char* v) {
-    if (id == DHCPOPT || id == DHCP6OPT) return hide_opt(v, id == DHCP6OPT);
+    if (id == DHCPOPT || id == DHCP6OPT) return hide_opt(v, id == DHCP6OPT, true);
     if (id != UPLINK) return;
+    // In any case of letters: a key typed "Opt=" is refused, and the refusal prints the line.
     for (char* p = v; *p;) {
         while (*p == ' ' || *p == '\t') p++;
-        if (std::strncmp(p, "opt=", 4) == 0) hide_opt(p + 4, false);
-        else if (std::strncmp(p, "opt6=", 5) == 0) hide_opt(p + 5, true);
+        if (strncasecmp(p, "opt=", 4) == 0) hide_opt(p + 4, false, false);
+        else if (strncasecmp(p, "opt6=", 5) == 0) hide_opt(p + 5, true, false);
         while (*p && *p != ' ' && *p != '\t') p++;
     }
 }

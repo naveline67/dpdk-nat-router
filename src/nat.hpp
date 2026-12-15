@@ -21,6 +21,7 @@
 #include "hash.hpp"
 #include "rand.hpp"
 #include "steer.hpp"
+#include "tagtable.hpp"
 
 struct rte_hash;
 
@@ -356,8 +357,17 @@ private:
     Pin pins_[PIN_SLOTS];
     uint32_t npins_ = 0;
     uint64_t pins_next_ = 0;  // when to look for pins whose time is over
-    rte_hash* map_h_ = nullptr;
-    rte_hash* ses_h_ = nullptr;
+    // The two tables of the packet path (tagtable.hpp). A mapping is named
+    // by its public endpoint and, above it, its protocol; a session by its index.
+    TagTable map_t_, ses_t_;
+    static uint32_t hash_of(const MapKey& k) { return keyed_hash_8(&k, 0, 0); }
+    static uint32_t hash_of(const SesKey& k) { return keyed_hash_12(&k, 0, 0); }
+    static uint32_t map_val(Proto p, PubRef pub) { return static_cast<uint32_t>(p) << 24 | pub; }
+    bool ses_is(uint32_t idx, const SesKey& k) const {
+        const Session& s = ses_[idx];
+        return s.used && s.remote_ip == k.rip && s.remote_port == k.rport && s.public_port == k.pport && s.proto == k.proto &&
+               s.up == k.up;
+    }
     rte_hash* host_h_ = nullptr;
     mutable std::vector<HostUse> hosts_;  // indexed by the place of the host in host_h_
     uint32_t hosts_used_ = 0;

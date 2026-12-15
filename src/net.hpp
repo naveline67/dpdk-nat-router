@@ -50,9 +50,18 @@ struct In6 {
 static inline In6 ld6(const void* p) { return ld<In6>(p); }
 // True when the first len bits of a and b are equal.
 static inline bool in6_match(const In6& a, const In6& b, unsigned len) {
-    unsigned full = len / 8, rest = len % 8;
-    if (std::memcmp(a.b, b.b, full) != 0) return false;
-    return !rest || ((a.b[full] ^ b.b[full]) & (0xff00 >> rest) & 0xff) == 0;
+    // Two 64-bit words and a mask, not memcmp: with a length the compiler
+    // does not know that is a call into the C library for every prefix a
+    // packet is compared with.
+    uint64_t a0, a1, b0, b1;
+    std::memcpy(&a0, a.b, 8); std::memcpy(&a1, a.b + 8, 8);
+    std::memcpy(&b0, b.b, 8); std::memcpy(&b1, b.b + 8, 8);
+    if (len >= 64) {
+        if (a0 != b0) return false;
+        if (len == 64) return true;
+        return len >= 128 ? a1 == b1 : ((a1 ^ b1) & rte_cpu_to_be_64(~0ull << (128 - len))) == 0;
+    }
+    return len == 0 || ((a0 ^ b0) & rte_cpu_to_be_64(~0ull << (64 - len))) == 0;
 }
 // The link-local address an interface forms from its MAC (modified EUI-64).
 static inline In6 link_local_of(const rte_ether_addr& mac) {
@@ -73,6 +82,21 @@ static inline void csum_replace16(void* csum, uint16_t o, uint16_t n) {
 static inline void csum_replace32(void* csum, uint32_t o, uint32_t n) {
     csum_replace16(csum, o & 0xffff, n & 0xffff);
     csum_replace16(csum, o >> 16, n >> 16);
+}
+
+// The same for several fields at once: the changes are added up first
+// (csum_delta16, csum_delta32) and folded into the checksum in one step.
+// The result is the one the steps one after the other give: the sum is the
+// same, and so is its 16-bit form (0 only when every term is 0).
+static inline uint32_t csum_delta16(uint16_t o, uint16_t n) { return static_cast<uint32_t>(static_cast<uint16_t>(~o)) + n; }
+static inline uint32_t csum_delta32(uint32_t o, uint32_t n) {
+    return static_cast<uint32_t>(static_cast<uint16_t>(~o)) + static_cast<uint16_t>(~(o >> 16)) + (n & 0xffff) + (n >> 16);
+}
+static inline void csum_apply(void* csum, uint32_t delta) {  // delta: at most a few of the above (no overflow)
+    uint32_t s = static_cast<uint16_t>(~ld16(csum)) + delta;
+    s = (s & 0xffff) + (s >> 16);
+    s = (s & 0xffff) + (s >> 16);
+    put<uint16_t>(csum, static_cast<uint16_t>(~s));
 }
 
 // Checksum of an IPv6 upper-layer message (ICMPv6, TCP, UDP) of len bytes,

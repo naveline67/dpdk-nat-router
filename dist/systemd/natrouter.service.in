@@ -53,8 +53,8 @@ StateDirectory=natrouter
 # The router runs as root, for the VFIO devices, with the file system
 # read-only (/run/dpdk, /run/natrouter, /var/lib/natrouter, /dev and /sys
 # apart) and little of what root can do (further down).
-# Left out on purpose: PrivateDevices and anything that sets a device
-# policy (ProtectClock), which would hide /dev/vfio and /dev/hugepages.
+# Left out on purpose: PrivateDevices, which would hide /dev/vfio and
+# /dev/hugepages.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -69,6 +69,21 @@ LockPersonality=yes
 SystemCallArchitectures=native
 RestrictRealtime=yes
 MemoryDenyWriteExecute=yes
+# Root without capabilities still opens what root owns. So that a router
+# someone got into cannot do it: the kernel's settings (core_pattern there
+# runs a program as full root) and the SysRq trigger are read-only, the
+# files the router makes are its own alone, and of the devices only the
+# VFIO ones and the usual few (null, zero, random) can be opened: no disk,
+# no keyboard, no terminal. This is a rule on opening, not a private /dev
+# as PrivateDevices: /dev/vfio and /dev/hugepages stay where they are.
+# /proc/irq stays writable (the router puts the interrupt of each queue on
+# the processor of its lcore), which ProtectKernelTunables would not leave.
+# TAP devices want, in the drop-in:  DeviceAllow=/dev/net/tun rw
+ReadOnlyPaths=/proc/sys /proc/sysrq-trigger
+UMask=0077
+DevicePolicy=closed
+DeviceAllow=/dev/vfio/vfio rw
+DeviceAllow=char-vfio rw
 
 # What is left of root. The router opens its devices and its files as their
 # owner, which takes no capability; of the forty-odd that root has it keeps

@@ -31,6 +31,9 @@ public:
     static constexpr int64_t REFRESH_MS = 30000;    // re-ask while still using the entry
     static constexpr int64_t MAX_AGE_MS = 1200000;  // unusable after 20 min without confirmation
     static constexpr int64_t REQ_GAP_MS = 1000;     // at most one request per second per target
+    static constexpr int64_t CLAIM_MS = 1000;       // how long the holder of an address has to answer for it (learn)
+    static constexpr int64_t CLAIM_KEPT_MS = 60000; // a claim nobody made again is forgotten
+    static constexpr unsigned CLAIMS = 16;
 
     NeighTableT() { rte_seqlock_init(&lock_); }
 
@@ -74,16 +77,35 @@ public:
     // net: the LAN network the frame came in on. It is kept only of a frame
     // that was addressed to the router (create): a broadcast is heard on
     // every port of its link and says nothing of the one its sender uses.
-    void learn(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, bool create, uint8_t net = NO_NET) {
+    //
+    // An address that has a usable entry does not change hands on the word
+    // of one frame: anyone on the link can send it, and the gateway's entry
+    // is the one worth taking. The other hardware address is kept aside as
+    // a claim, and the answer is false with the address of the entry in
+    // `ask`: the caller asks that one, alone, whether it is still there. It
+    // answers, the entry is confirmed, and the claim is worth nothing. It
+    // stays silent, and the claim is taken when it is made again CLAIM_MS
+    // or more after the first time (a host that changed its card asks for
+    // the router again, or answers the router's next request).
+    // An address that is not one of a single station is never learnt.
+    bool learn(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, bool create, uint8_t net = NO_NET,
+               rte_ether_addr* ask = nullptr) {
+        if (!rte_is_valid_assigned_ether_addr(&mac)) return true;
+        bool taken = true;
         rte_seqlock_write_lock(&lock_);
         Entry* w = find(s, ip);
         if (!w && create) { bool fresh; w = &slot(s, ip, fresh); }
-        if (w) {
+        if (w && w->state == VALID && !rte_is_same_ether_addr(&w->mac, &mac) &&
+            static_cast<int64_t>(now - w->confirmed) < MAX_AGE_MS && !claim(s, ip, mac, now, w->confirmed)) {
+            if (ask) *ask = w->mac;
+            taken = false;
+        } else if (w) {
             w->mac = mac; w->state = VALID; w->confirmed = now;
             if (create && net != NO_NET) w->net = net;
             version_.fetch_add(1, std::memory_order_release);  // before the unlock: whoever reads the entry reads this too
         }
         rte_seqlock_write_unlock(&lock_);
+        return taken;
     }
 
     // When the neighbour last confirmed its address (the `now` of that
@@ -160,6 +182,32 @@ private:
         fresh = true;
         return *victim;
     }
+
+    // Another hardware address said for an address that has one (learn).
+    struct Claim {
+        Addr ip;
+        rte_ether_addr mac;
+        uint8_t link;
+        bool used;
+        uint64_t at;  // when it was first made, or made again after the holder answered
+    };
+    // True when the claim is to be taken: made before, CLAIM_MS ago or more,
+    // and the holder has not confirmed its address since (`held`: when it
+    // last did). Otherwise it is noted, from now. Write lock held.
+    bool claim(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, uint64_t held) {
+        Claim* c = nullptr;
+        for (Claim& k : claims_)
+            if (k.used && k.link == s && k.ip == ip && rte_is_same_ether_addr(&k.mac, &mac)) { c = &k; break; }
+        if (c && static_cast<int64_t>(now - c->at) < CLAIM_KEPT_MS) {
+            if (static_cast<int64_t>(now - c->at) < CLAIM_MS) return false;  // the holder still has its time
+            if (held < c->at) { c->used = false; return true; }
+        }
+        if (!c) c = &claims_[claim_next_++ % CLAIMS];
+        c->ip = ip; c->mac = mac; c->link = static_cast<uint8_t>(s); c->used = true; c->at = now;
+        return false;
+    }
+    Claim claims_[CLAIMS]{};
+    unsigned claim_next_ = 0;
 
     Entry tab_[1 + MAX_WAN][SLOTS]{};
     rte_seqlock_t lock_;

@@ -389,7 +389,7 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
         t.rx += s.rx; t.tx += s.tx; t.tx_drop += s.tx_drop; t.handoff += s.handoff;
         t.rss_mismatch += s.rss_mismatch; t.handoff_wan += s.handoff_wan; t.handoff_drop += s.handoff_drop; t.shaped += s.shaped; t.shape_drop += s.shape_drop;
         t.hairpin += s.hairpin; t.arp_rx += s.arp_rx; t.arp_req_tx += s.arp_req_tx;
-        t.neigh_miss += s.neigh_miss; t.neigh_wait += s.neigh_wait; t.not_ip += s.not_ip; t.bad_ip += s.bad_ip; t.frag += s.frag;
+        t.neigh_miss += s.neigh_miss; t.neigh_wait += s.neigh_wait; t.neigh_claim += s.neigh_claim; t.not_ip += s.not_ip; t.bad_ip += s.bad_ip; t.frag += s.frag;
         t.bad_csum += s.bad_csum; t.csum_sw += s.csum_sw;
         t.wrong_vlan += s.wrong_vlan;
         t.not_for_us += s.not_for_us; t.spoof += s.spoof; t.unsupported += s.unsupported;
@@ -418,8 +418,8 @@ static void print_stats(const std::vector<std::unique_ptr<Worker>>& ws, Shaper* 
                 "filtered %lu no_port %lu no_session %lu in_limit %lu host_limit %lu ttl %lu neigh_miss %lu wrong_vlan %lu too_big %lu\n",
                 t.not_ip, t.bad_ip, t.bad_csum, t.frag, t.not_for_us, t.spoof, t.unsupported, t.no_mapping, t.filtered,
                 t.no_port, t.no_session, t.in_limit, t.host_limit, t.ttl, t.neigh_miss, t.wrong_vlan, t.too_big);
-    std::fprintf(out, "  arp rx %lu req_tx %lu neigh_wait %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
-                t.arp_rx, t.arp_req_tx, t.neigh_wait, t.local_echo, t.icmp_err, t.shaped, t.shape_drop, t.csum_sw);
+    std::fprintf(out, "  arp rx %lu req_tx %lu neigh_wait %lu neigh_claim %lu | local_echo %lu icmp_err %lu | shaped %lu (ring drop %lu) | csum_sw %lu\n",
+                t.arp_rx, t.arp_req_tx, t.neigh_wait, t.neigh_claim, t.local_echo, t.icmp_err, t.shaped, t.shape_drop, t.csum_sw);
     // A worker's pool of public ports runs dry on its own, whatever the others
     // have left: for each protocol, the pool with the smallest share still free.
     std::fprintf(out, "  public ports free, in the fullest pool:");
