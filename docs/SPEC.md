@@ -4112,11 +4112,18 @@ Not built yet, in the order I would do them:
     device and kernel-settings lines (section 9). Unit tests, each new
     one seen to fail with its rule taken out, and the TAP tests
     (`e2e-netns`, `-dualwan`, `-twin-lan`, `-lan-dhcp`, `-lan`, `-dhcp`,
-    `systemd-test`). First, what was not run:
-    - anything of it on the X710: the two live tests, and
-      `SERVICE=1 tests/live-two-port-test.sh` for the unit's new lines,
-      which no test here can try (they need the system's service
-      manager);
+    `systemd-test`). On the X710 the same evening: `hw-steer-test` on
+    port 0 alone (all OK), the one-cable live test on port 0 (903
+    Mbit/s, `rss_mismatch` 0, lcores waiting for interrupts), and the
+    two-port live test as a service under the unit's lines, hugepages
+    (TCP 895 to 926 Mbit/s, `rss_mismatch` 0, `rx missed` 0, the 3
+    forged resets not believed, nothing refused). In the one-cable test
+    `neigh_claim` was 2 and 0 in the two-port one: not looked into; the
+    workstation had three interfaces in the uplink's subnet then, and a
+    Linux host answers ARP for an address by any of them, which is one
+    address under several hardware addresses. First, what was not done:
+    - the speed on the card: the link of 1 Gbit/s is the limit, so the
+      gain is known from the benchmark alone;
     - the router asking a claimant again by itself one second after a
       claim, so that a station that truly changed its card is reached
       after a second and not at its next request;
@@ -4324,10 +4331,11 @@ accepts their queries empty).
   `/dev`. `ProtectKernelTunables` was not taken: it makes `/proc/irq`
   read-only, where the router pins its interrupts. TAP devices want
   `DeviceAllow=/dev/net/tun rw` in the drop-in.
-  **Not run**: these lines need the system's service manager, and the
-  card. `systemd-analyze verify` accepts them, nothing more is known.
-  The check is `SERVICE=1 tests/live-two-port-test.sh` (section 8, item
-  17); a router that cannot open `/dev/vfio` says so at start.
+  Run on the X710 the same evening, as a transient service with every
+  line of the unit (`SERVICE=1 HUGE=1 tests/live-two-port-test.sh`): the
+  whole test passed, nothing refused. A service with those lines was
+  refused a disk and `core_pattern`, and opened `/dev/vfio/vfio`. The
+  installed unit itself has still never been started on the card.
 - **What is left of root** (2026-12-13, amendment 23). The router reads
   packets anyone can send, and ran with everything root can do. Now:
   - `CapabilityBoundingSet=CAP_IPC_LOCK`. The router opens its devices

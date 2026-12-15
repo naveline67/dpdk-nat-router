@@ -1228,9 +1228,10 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
   (`/proc/sys`, the SysRq trigger), makes its files for root alone
   (`UMask=0077`), and can open no device but VFIO's and the usual few
   (`DevicePolicy=closed`, `DeviceAllow=/dev/vfio/vfio rw`,
-  `DeviceAllow=char-vfio rw`): no disk, no terminal. **These lines have
-  not run on a card yet.** A router they stop says at start which device
-  it could not open; a drop-in with
+  `DeviceAllow=char-vfio rw`): no disk, no terminal. They have run on an
+  Intel X710 on vfio-pci the same way as the others (`SERVICE=1`). On
+  another machine, a router they stop says at start which device it
+  could not open; a drop-in with
 
   ```ini
   [Service]
