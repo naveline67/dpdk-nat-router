@@ -59,6 +59,8 @@ meson configure build -Db_lto=true -Db_ndebug=true
 
 ```sh
 ./build/unit-tests              # no privileges, no hugepages, no NIC
+tests/fuzz-sanitizers.sh       # the same, then 600,000 damaged packets, under the address and
+                               # undefined-behaviour sanitizers (a second build, in build-san/; 3 minutes)
 ./build/bench [LCORE] [instr] [huge] [tcp] [vlan] [lanvlan] [strip]
                                 # cost of the packet path per packet, no NIC; instr: in instructions;
                                 # huge: with the EAL's memory in hugepages, as in a router (SPEC, section 3);
@@ -168,6 +170,11 @@ used. The three switch ports must be in the same VLAN; the test stops at
 once, saying so, when the LAN host cannot reach the LAN port. Nothing is
 configured on the host interface itself, and the machine's firewall is not
 in the path. Results on the X710: SPEC, section 8, item 1.
+
+With `USERSVC=1` beside `SERVICE=1`, that service runs as the user who
+called `sudo` instead of root (the VFIO devices given to that user, one
+ambient capability, `--in-memory`): what the drop-in of "Run as a service"
+does, without installing it.
 
 With `SERVICE=1` in its environment (`sudo SERVICE=1 HUGE=1
 tests/live-two-port-test.sh ...`) the same test runs the router as a
@@ -461,7 +468,9 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   8,000 ports per protocol and uplink on each worker for one host. A LAN of one
   machine, or of one machine that does nearly all the traffic (a server
   behind the router, a crawler), wants `--host-share 100`. `host_limit`
-  growing names no host: look for the one with the most flows.
+  growing names no host: look for the one with the most flows. The IPv6
+  firewall and the flows between LAN networks have the same share, per
+  hardware address (an IPv6 host has as many addresses as it likes).
 - The first packets to a neighbour whose address is not resolved yet wait
   for the ARP or neighbour discovery answer, up to 8 per worker and
   neighbour, for 3 s at most. `neigh_wait` counts the packets that waited,
@@ -704,6 +713,7 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   | `--lan-ip6 pd[:N]`, `--lan-net 20=192.168.20.1/24,pd:N` | this LAN network takes the /64 number N (hexadecimal, default 0) of the delegated prefix, the router at `::1`. Each network its own number |
   | `--wan-pd-hint LEN` (`pd-hint=`) | the length asked for, 48 to 64, or 0 to name none (default 56) |
   | `--wan-gw6 auto` (`gw6=auto`) | the IPv6 gateway is the router of the uplink that advertises itself. The default with `--wan-dhcp6`; a `--wan-gw6 ADDR` is used as given |
+  | `--wan-ip6 auto` (`ip6=auto`) | an IPv6 address for the uplink itself, made from the /64 prefix its gateway advertises and the port's MAC address (autoconfiguration; no check that the address is free). The router forwards without one; it is for pings of the uplink from outside. With `--wan-gw6 ADDR` the gateway must be given by its link-local address. Seen on an X710 behind a home router; never in the place of a provider's box |
   | `--wan-mac AA:BB:CC:DD:EE:FF` (`mac=`) | the MAC address of the uplink's port, instead of the card's own |
   | `--wan-dhcp-option CODE=VALUE` (`opt=`) | an option the DHCP client sends as given; several times for several options. VALUE is `str:TEXT`, `hex:BYTES` or `file:PATH` (the value is the first line of that file, written the same way), or several of them joined by commas |
   | `--wan-dhcp6-option CODE=VALUE` (`opt6=`) | the same for DHCPv6 |
@@ -963,6 +973,27 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   the router advertisements. `--ip6-firewall off` forwards inbound packets
   without requiring a flow opened from the LAN; `--ra off` stops the
   advertisements.
+- What the IPv6 firewall lets through (since 2026-12-16; SPEC, section 4,
+  "IPv6: forwarding and firewall"): TCP, UDP and pings of the LAN hosts
+  as before; also ESP and any other protocol, each as a flow between two
+  addresses that a LAN host opens; packets with extension headers, read
+  past to the protocol they carry (a routing header of type 0, hop-by-hop
+  options out of their place and a chain that does not fit in the packet
+  are refused); and fragments, the first of which must hold the ports.
+  From outside nothing begins without a rule:
+
+  ```sh
+      --fw "in allow icmp to 2001:db8:1::5"     # this host answers pings from outside
+      --fw "in allow esp to 2001:db8:1::7"      # a VPN gateway behind the router
+      --fw "in allow all to 2001:db8:1::9"      # everything: TCP, UDP, pings, any protocol
+  ```
+
+  **If you have `in allow all` or `in allow icmp` rules from before that
+  day, read them again:** they opened TCP and UDP only, and now also let
+  the outside ping the hosts they name (and `all`, send them any
+  protocol).
+- A LAN station (a hardware address) holds at most `--host-share` of a
+  worker's IPv6 flows, as an IPv4 host does of its sessions.
 - In the statistics, the `ipv6:` line counts forwarded packets, open
   sessions, and neighbour discovery traffic.
 - Port forwards, a DMZ host and firewall rules, each option as often as
@@ -1010,7 +1041,7 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   even with `--failback keep`. A fixed forward on another uplink can
   be reported by PCP, which returns both values in one answer.
 
-  A rule is `out|in|lan allow|deny [tcp|udp|icmp|all] [from WHO [port
+  A rule is `out|in|lan allow|deny [tcp|udp|icmp|esp|all] [from WHO [port
   N[-M]]] [to WHO [port N[-M]]]`, then any of the conditions below. `WHO`
   is `ADDR[/LEN]`, `any` or `net NAME`. `out` judges what the LAN sends,
   `in` what arrives from the WAN, `lan` what goes from one LAN network to
@@ -1020,7 +1051,9 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   matching rule IPv4 is accepted (from the WAN only a forward, the DMZ
   host or `--filtering eif` lets anything in to begin with), and IPv6 is
   accepted from the LAN and refused from the WAN, so an `in allow` rule is
-  how a port of an IPv6 host is opened. Forwards and the DMZ host keep no
+  how a port of an IPv6 host is opened (`esp` is IPv6 only, without
+  `port`, and not for `lan` rules; `icmp` in an `in` rule lets the outside
+  ping IPv6 hosts). Forwards and the DMZ host keep no
   session: every one of their packets is judged, in both directions. The
   statistics get a `rules:` line with packet and drop counts. The details,
   and one limit of the DMZ host, are in the SPEC, section 4.
@@ -1241,6 +1274,22 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
 
   gives back what it had, and I would like to know. With TAP devices
   among the ports, add `DeviceAllow=/dev/net/tun rw` to the drop-in.
+- **As a user of its own instead of root** (since 2026-12-16; its lines
+  ran on an Intel X710 as a transient service, `SERVICE=1 USERSVC=1`
+  below, the installed drop-in has not). `PREFIX/share/natrouter/natrouter-user.conf` is a drop-in
+  for that, with its three steps written at its head: make the user
+  `natrouter`, give its group the configuration to read (`chgrp -R
+  natrouter /etc/natrouter`, the option file of a DHCP client with it),
+  put `eal --in-memory` in the configuration, then copy the file to
+  `/etc/systemd/system/natrouter.service.d/user.conf` and `systemctl
+  daemon-reload`. Root then does three things before each start, and
+  the router none: the hugepages, the ports to vfio-pci, and
+  `natrouter-bind own natrouter`, which gives the user the VFIO device
+  of each port (`/dev/vfio/N`; it needs an IOMMU). What the router loses
+  is the processor of each queue's interrupt, which only root may set:
+  about 0.1 ms more on the first packet after a quiet moment, and a line
+  at start that says so. `/var/lib/natrouter` and `/run/natrouter` become
+  the user's by themselves; `sudo natrouter ctl ...` works as before.
 - The one directory it may write to is `/var/lib/natrouter`, which
   systemd makes for it (`StateDirectory=`): the place for the leases of
   uplinks by DHCP (`lease-file /var/lib/natrouter/leases`, section

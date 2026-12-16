@@ -564,7 +564,7 @@ static uint32_t minute_of_week() {
 // What the rules with `log` decided, as the workers left it (Worker::fw_log).
 static bool print_fw_log(const std::vector<std::unique_ptr<Worker>>& ws) {
     static const char* dir[FW_DIRS] = {"out", "in", "lan"};
-    static const char* proto[P_COUNT] = {"tcp", "udp", "icmp"};
+    static const char* proto[] = {"tcp", "udp", "icmp", "?", "esp", "another protocol"};
     bool any = false;
     FwLogRec r;
     for (auto& w : ws)
@@ -574,11 +574,12 @@ static bool print_fw_log(const std::vector<std::unique_ptr<Worker>>& ws) {
             inet_ntop(r.v6 ? AF_INET6 : AF_INET, r.dst.b, b, sizeof b);
             const char* l = r.v6 ? "[" : "";
             const char* e = r.v6 ? "]" : "";
-            if (r.proto == P_ICMP)
-                std::printf("fw: %s %s icmp %s -> %s (rule %u)\n", dir[r.dir % FW_DIRS], r.allow ? "allow" : "deny", a, b, r.rule);
+            if (r.proto > P_UDP)
+                std::printf("fw: %s %s %s %s -> %s (rule %u)\n", dir[r.dir % FW_DIRS], r.allow ? "allow" : "deny",
+                            proto[r.proto <= P_OTHER ? r.proto : P_COUNT], a, b, r.rule);
             else
                 std::printf("fw: %s %s %s %s%s%s:%u -> %s%s%s:%u (rule %u)\n", dir[r.dir % FW_DIRS], r.allow ? "allow" : "deny",
-                            proto[r.proto % P_COUNT], l, a, e, r.sport, l, b, e, r.dport, r.rule);
+                            proto[r.proto], l, a, e, r.sport, l, b, e, r.dport, r.rule);
             any = true;
         }
     return any;
@@ -860,6 +861,9 @@ int main(int argc, char** argv) {
                             up.name.c_str(), up.pd_hint ? (", a /" + std::to_string(up.pd_hint) + " wished for").c_str() : "",
                             up.dhcp6_opts.size());
             if (up.gw6_auto) std::printf("uplink %s: IPv6 gateway learnt from the router advertisements\n", up.name.c_str());
+            if (up.ip6_auto)
+                std::printf("uplink %s: IPv6 address made from the prefix its router advertises (no check that it is free)\n",
+                            up.name.c_str());
             if (up.dhcp_release)
                 std::printf("uplink %s: what the provider gave is given back when the router stops\n", up.name.c_str());
         }

@@ -216,8 +216,9 @@ Session6* Worker::lan_flow(rte_mbuf* m, const Flow6Key& k, const uint8_t* l4) {
         drop(m, st.fw_lan);
         return nullptr;
     }
-    Session6* s = lan.open(k, now_);
-    if (!s) drop(m, st.no_session);
+    // It counts in the share of the station that sent the packet (Fw6::hosts_).
+    Session6* s = lan.open(k, now_, false, &rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr);
+    if (!s) drop(m, lan.host_refused() ? st.host_limit : st.no_session);
     return s;
 }
 

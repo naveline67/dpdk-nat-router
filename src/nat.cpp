@@ -341,7 +341,7 @@ void track_rare(uint8_t& flags, TcpSeen& seen, bool outbound, const uint8_t* tcp
 
 uint64_t idle_timeout_ms(const Config& cfg, uint8_t proto, uint8_t flags, rte_be16_t remote_port) {
     uint32_t sec;
-    if (proto == P_UDP) {
+    if (proto == P_UDP || proto > P_ICMP) {  // (ESP and the other protocols of the IPv6 firewall: as UDP, without a port)
         sec = cfg.udp_timeout_s;
         if ((flags & (S_OUT | S_IN)) != (S_OUT | S_IN)) sec = RTE_MIN(sec, cfg.udp_unanswered_timeout_s);
         if (remote_port == DNS_PORT) sec = RTE_MIN(sec, cfg.udp_dns_timeout_s);

@@ -118,6 +118,7 @@ struct Dyn {
     uint64_t rs_next = 0;
     unsigned rs_sent = 0;
     uint64_t gw6_until = 0;       // the gateway learnt is good until then: the lifetime its advertisement gave
+    uint64_t ip6_until = 0;       // the address made from the advertised prefix (Uplink::ip6_auto) is valid until then; 0 = none
     uint64_t next = 0;            // when the timers are looked at again
     uint32_t rng = 0;             // for the waits (Worker::rnd), which nobody needs to be unable to guess
     // For the transaction identifiers. An answer is believed for its

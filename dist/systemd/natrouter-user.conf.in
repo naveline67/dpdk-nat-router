@@ -1,0 +1,39 @@
+# The router as a user of its own instead of root. A drop-in for
+# natrouter.service: copy it to
+#   /etc/systemd/system/natrouter.service.d/user.conf
+# after these three steps, then "systemctl daemon-reload".
+#
+#   1. The user:
+#        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin natrouter
+#   2. The configuration, and the files it names (an option file of a DHCP
+#      client), readable by that user's group and by nobody else:
+#        chgrp -R natrouter @confdir@ && chmod 750 @confdir@ && chmod 640 @confdir@/*
+#   3. In the configuration, the EAL's memory without files:
+#        eal --in-memory
+#      (An ordinary user cannot make the files of /dev/hugepages; the
+#      hugepages themselves it gets all the same.)
+#
+# What root still does is in the steps marked "+": the hugepages, the ports
+# given to vfio-pci, and the one below. The router itself then holds one
+# capability and no more, as before, and none of what root has by owning
+# nearly every file: it cannot open a file of root's that the others may
+# not, whatever the unit's other lines leave reachable.
+#
+# What it loses: the interrupt of each receive queue is no longer put on the
+# processor of its lcore (the files of /proc/irq are root's), so the first
+# packet after a quiet moment wakes two processors in a row: about 0.1 ms
+# more on that packet. The router says so at start.
+#
+# It needs an IOMMU (the VFIO device of the card's group is what the user is
+# given). These lines have run on an Intel X710 as a transient service
+# (tests/live-two-port-test.sh with SERVICE=1 USERSVC=1); this drop-in on an
+# installed unit has only been read by systemd-analyze.
+[Service]
+User=natrouter
+Group=natrouter
+# A user has no capability unless it is given here; the bounding set of the
+# unit already lets this one through and nothing else.
+AmbientCapabilities=CAP_IPC_LOCK
+# After the two steps of the unit: the VFIO device of each port to the user.
+ExecStartPre=+@pkglibdir@/natrouter-bind own natrouter @confdir@/natrouter.conf
+# TAP devices want here too:  AmbientCapabilities=CAP_IPC_LOCK CAP_NET_ADMIN

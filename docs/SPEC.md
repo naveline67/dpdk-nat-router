@@ -66,6 +66,7 @@ service, and the build for another machine.
 | 26 | VLAN tags are the router's work at both edges: it takes them off a received frame and writes them on a sent one, and asks nothing of the NIC (section 3: "The router does not ask a NIC to do that", "Nothing is left to the NIC on transmission"). | The NIC removes the tag of the frames it receives on a port whose frames leave untagged, as those of an uplink on a VLAN do when the LAN has none (`vlan-strip`, `auto` by default; section 3, "VLAN tags and the NIC"). The tag of a sent frame stays the router's. | Measured on 2026-12-14. Removal by the NIC saves 39 instructions and 1.5 to 2 ns per packet from the uplink, 3 % of the worker's time for it, and on the X710 changes neither the driver's receive function nor the queue or the hash of a frame. It is a loss of 2.5 to 3.5 ns when the frame leaves with a tag, hence the condition. Insertion by the NIC saves the worker about 5 ns per packet and takes the X710 driver to its scalar transmit function, which costs 4.5 ns more per frame: nothing is left, so it is not built. |
 | 27 | An lcore without packets sleeps between two rounds of its loop, by the clock. Receive interrupts were refused in amendment 18: "a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers". | Where every port can raise an interrupt for a received frame, an lcore that has had nothing to do for `idle-sleep` microseconds waits until something comes: a frame on one of its queues, work another lcore left it (the lcores wake each other, each through an eventfd of its own), or 10 ms for its timers. The router finds out at start whether its ports can (`idle-interrupt auto`, the default) and sleeps by the clock as before where one cannot; under traffic an lcore polls as before (section 3, "Waiting for an interrupt"). | The user's wish, 2026-12-15: idling by interrupts, chosen by the router itself. The sleep by the clock wakes each lcore 9 500 times a second, which costs little processor time but keeps its core out of the deep idle states (C1E at best, measured); an lcore that waits comes back 100 times a second and its core is in C6 for 90 to 97 % of the time. The shared state amendment 18 would not have is one word per lcore, "about to wait": its owner writes it twice per wait, the others read it after they left it work, once per buffer of packets handed over and never per packet. Nothing of a NAT table is shared, the steering is not concerned, and the packet path costs what it did (`bench 3 instr`). The price is the wake-up of a core from a deeper sleep in front of the first packet after a quiet moment, and of one core after another where a packet crosses several lcores: measured, section 3. |
 | 28 | The NAT tables, the IPv6 firewall's and the one of the flows between LAN networks were DPDK's `rte_hash`, there since the first version and never compared with anything. An uplink's watch believed any echo reply under the probe address; an ICMPv6 error that quoted a known flow went wherever its sender said; a neighbour entry took the hardware address of the last frame that named it. | A table of the router's own for the packet path (`src/tagtable.hpp`): it keeps no keys, the entries do. One fold per checksum, IPv6 prefixes compared as two words, the owner of an IPv6 flow taken from its session (section 3, "The packet path of a burst"). The echo request of the watch carries a number of 64 bits that its answer must bring back; an ICMPv6 error passes only to the host of the flow it quotes; an address that has a neighbour entry changes hands only when its holder, asked alone, stays silent for a second (section 5). The service can no longer write the kernel's settings nor open a device other than VFIO's (section 9). | A review of 2026-12-15, for speed and for security. A quarter of the instructions of a packet were inside `rte_hash`, most of them for a store of keys the router has no use for: each session and mapping holds its own key and the packet path compares there anyway. The three faults let someone outside end a healthy uplink with one packet a second, write to any LAN address through the IPv6 firewall, and take the gateway's traffic with one ARP frame. |
+| 29 | The IPv6 firewall knows TCP, UDP and the echo of a LAN host, and drops the rest on purpose: packets with extension headers, fragments, other protocols, echo requests from outside. The uplink has an IPv6 address only when one is written in the configuration. A host's share (amendment 23) is for the NAT tables alone. A fragment that comes when the 128 places are full is the one dropped. | The firewall reads past extension headers to the protocol behind them, follows fragments as the IPv4 path does (the first one judged, the others behind it, nothing reassembled), keeps ESP and any other protocol as a flow of two addresses, and lets a rule open echo requests from outside (section 4, "IPv6: forwarding and firewall"). With `wan-ip6 auto` the uplink makes its address from the prefix its router advertises (section 3, "Addresses from the provider"). A LAN station has a share of the IPv6 table and of the table of flows between LAN networks; the oldest held fragment makes room for a new one. | What was left of items 3 and 11 of section 8 (2026-12-16). A router in the place of a provider's box meets all four: DNS answers in fragments, a VPN in ESP, hosts that are to answer a ping, and an uplink whose address is not known in advance. None of it is on the path of a packet without extension headers: such a packet is sorted out by one test of its next header, which was there already. |
 
 ## 3. Threads and ownership
 
@@ -1040,6 +1041,7 @@ the settings (`src/dhcp.cpp`, amendment 19):
 | IPv4 address, subnet, gateway | DHCP (RFC 2131) | `wan-ip dhcp`, `ip=dhcp` |
 | the IPv6 prefix of the LAN networks | DHCPv6 prefix delegation (RFC 8415, IA_PD only) | `wan-dhcp6 on`, and `lan-ip6 pd[:N]` on each network that takes a /64 of it |
 | the IPv6 gateway | the first router of the uplink that advertises itself as a default router | `wan-gw6 auto` (the default with `wan-dhcp6`) |
+| an IPv6 address for the uplink itself | autoconfiguration from the prefix that router advertises (RFC 4862) | `wan-ip6 auto`, `ip6=auto` |
 
 and can be made to look like the provider's own box:
 
@@ -1193,10 +1195,52 @@ and takes the first one whose advertisement has a router lifetime above
 0 and a link-local source, with the link-layer address it gives. It is
 forgotten when it advertises a lifetime of 0, or has not advertised
 itself for the lifetime it gave; another router is not taken while one
-is in use. Nothing else of the advertisement is used: no address is
-configured from its prefixes. While the router has no IPv6 gateway, or a
+is in use. While the router has no IPv6 gateway, or a
 network has no prefix, it advertises itself to the LAN with a router
 lifetime of 0, so the hosts do not send it what it would drop.
+
+**An IPv6 address for the uplink itself** (2026-12-16, `Worker::ra_prefix`).
+The router needs none to forward: its link-local address is enough for
+the provider to route the delegated prefix to, and that is how it ran
+until now. An address is for what the router itself sends and answers
+with a global source, which today is a ping of the uplink from
+outside. With `wan-ip6
+auto` it makes one from the first prefix its gateway advertises with the
+"autonomous" flag and a length of 64: the prefix, then the 64 bits of
+the port's link-local address (made from its MAC address, the cloned one
+when `wan-mac` is set).
+
+- Only the gateway's advertisements count: the one named by `wan-gw6
+  ADDR` (which must then be a link-local address), or with `wan-gw6
+  auto` the router in use. Another router of the link cannot give the
+  uplink an address.
+- The prefix is on the link (`/64`) when its "on-link" flag says so, and
+  the address alone (`/128`) when not: everything then goes through the
+  gateway.
+- A prefix that is one of the LAN's is not taken, nor a second prefix
+  while the address of the first is valid.
+- The address lasts the valid lifetime of the prefix, counted again at
+  each advertisement, and is taken away when it runs out. An
+  advertisement cannot shorten what is left to less than two hours
+  unless what is left is less already (RFC 4862, 5.5.3: one forged
+  advertisement with a lifetime of 0 does not take the address away).
+  The preferred lifetime is read and not used: the router has one
+  address and nothing to prefer.
+- It is written the way the DHCP address is, by worker 0 through
+  `Shared::change`, and is not kept in the lease file: the next
+  advertisement gives it again.
+
+Not done: the question to the link whether the address is free
+(duplicate address detection). The address comes from the port's own MAC
+address, and a second machine with it on the uplink would be a larger
+trouble than this. Not built either: an address by DHCPv6 (IA_NA), and
+an address cut from the delegated prefix, which is what a box does when
+its provider advertises no prefix on the link. Which of the three Orange
+wants is not known here; the public guides suggest the link-local
+address alone is enough, which is the case that already worked.
+`test_wan_ip6_auto` has each rule above. On the X710 it took an
+address from the advertisement of the home's Livebox and answered a
+ping of it (2026-12-16, section 8); it has not met a provider's router.
 
 **From one run to the next.** With `lease-file PATH` the leases outlive
 the router (`src/lease.cpp`, 2026-12-13). Without it every start asks
@@ -2648,6 +2692,18 @@ answered as out of resources.
 - A host is an address. A machine that sends from addresses of the LAN
   that are not its own gets a share for each; keeping a machine to its
   address is for the switch.
+- The IPv6 firewall's table and the table of the flows between LAN
+  networks have the same share since 2026-12-16 (`Fw6::open`,
+  `host_limit` again). There a host is a **hardware address**: an IPv6
+  host has as many addresses as it likes (a /64 of them, and a new one
+  every day with the privacy extensions), so a share per address would
+  limit nothing. A worker counts 4,096 stations, in 1,024 groups of four
+  found by the keyed hash; when the four places of a group are taken,
+  further stations of that group share a last count between them (never
+  seen in a house; said so that the rule has no hole). The flows someone
+  outside opened by a rule are not the station's, as for IPv4. What this
+  does not stop is a station that also makes up hardware addresses: the
+  switch again.
 - Not covered: the IPv6 firewall's table and the flows between LAN
   networks, which have no pools and whose tables one host can still
   fill (section 8, item 11).
@@ -2751,6 +2807,8 @@ being reassembled (`src/frag.hpp`, `Worker::frag_in`).
 - Fragments may come in any order. One that comes before the first
   fragment is held, up to 128 per worker and for 1 second, and leaves
   right behind the first one when it comes; otherwise it is dropped.
+  When the 128 places are taken, the fragment held longest is dropped
+  for the new one (since 2026-12-16; before, the new one was).
 - The table is private to the worker, like the NAT tables. It has two
   parts of 4096 entries each, in 1024 groups of four: the datagrams whose
   first fragment was *seen*, and those whose first fragment was
@@ -2829,9 +2887,14 @@ Limits:
   datagram to the worker that received it).
 - What is left to someone who sends fragments: the 128 places for
   fragments that came before their first one are still one queue per
-  worker, and later fragments of datagrams that do not exist fill it for
-  a second at a time; real fragments that arrive out of order meanwhile
-  are dropped (those in order are not held and do not care). And first
+  worker. Later fragments of datagrams that do not exist used to keep it
+  full for a second at a time, and every real fragment that came early
+  meanwhile was dropped. Now the oldest goes: a real early fragment
+  waits for a first fragment that is on the wire right behind it, so it
+  is lost only when 128 others come in between, which takes someone who
+  sends about as fast as the link carries (`test_fragments`: an early
+  fragment, a hundred of nothing, then its first one, and it leaves).
+  Fragments in order are not held and do not care. And first
   fragments that *are* accepted (to a forward, to the DMZ host, on a
   mapping open to the sender) compete with each other in the second
   part, as they should.
@@ -3021,7 +3084,7 @@ listening port.
 ### Firewall rules
 
 ```
---fw "out|in|lan allow|deny [tcp|udp|icmp|all] [from WHO [port N[-M]]] [to WHO [port N[-M]]]
+--fw "out|in|lan allow|deny [tcp|udp|icmp|esp|all] [from WHO [port N[-M]]] [to WHO [port N[-M]]]
       [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]"
 WHO = ADDR[/LEN] | any | net NAME
 ```
@@ -3038,7 +3101,10 @@ As many as needed, 1024 at most. `ADDR` is an IPv4 or IPv6 address.
   `to HOST port 80`.
 - A rule with an IPv4 address applies to IPv4 only, one with an IPv6
   address to IPv6 only, one with no address to both. `port` matches TCP and
-  UDP only; `icmp` means echo, of either family.
+  UDP only; `icmp` means echo, of either family. `esp` is IPv6 only (the
+  IPv4 path knows TCP, UDP and echo), takes no `port`, and is not a
+  word for `lan` rules. The other protocols of the IPv6 firewall have no
+  word of their own: `all` is what matches them.
 - Rules judge what would start a flow. Packets of an existing session pass
   without being judged, in both directions: this is what keeps the cost of
   a long rule list off established flows.
@@ -3290,9 +3356,61 @@ changes only in its hop limit.
   remote one (since 2026-12-15; before, whoever knew a flow, and every
   host a LAN host talks to does, could send a packet of its choice to
   any address of the LAN under the cover of an error about it).
-- With the firewall on, dropped on purpose: fragments, packets with
-  extension headers, other protocols, and echo requests from the WAN to LAN
-  hosts. With the firewall off everything routable is forwarded.
+- **ESP and every other protocol** (since 2026-12-16) are a flow of two
+  addresses and the protocol number, without ports. A LAN host opens
+  one as it opens anything; the outside opens one only where an `in
+  allow` rule says so (`esp`, or `all`). The two directions of ESP have
+  nothing in common but the addresses (each has its own SPI), so
+  nothing more can be asked of an answer than to come from where the
+  host sent to. They last as UDP flows do: 30 s unanswered, 120 s once
+  both sides have sent. Their owner comes from the addresses alone, as
+  the card hashes them: no hand-off.
+- **Echo requests from outside** (since 2026-12-16) are a flow of their
+  own, apart from the echo of a LAN host under the same identifier, and
+  only a rule opens it: `in allow icmp [to ...]`. Without one they are
+  dropped as before. An echo reply opens nothing in either direction,
+  whatever the rules say: a reply from a LAN host to a request nobody
+  sent is dropped (`filtered`).
+  **What changed for existing rules:** `in allow all` and `in allow
+  icmp` used to open TCP and UDP only, the rest being dropped before
+  the rules. They now also let the outside ping the hosts they name,
+  and `in allow all` lets any protocol in. A configuration that has one
+  of them without a `to` should be read again.
+- **Extension headers** (since 2026-12-16, `Worker::ext6_in`). The
+  firewall reads past hop-by-hop options, a routing header, destination
+  options and a fragment header to the protocol behind them, and then
+  judges the packet as it would without them. It forwards them as they
+  are and acts on none: an option that asks a router for something is
+  not obeyed. Refused (`unsupported`): more than eight of them; a chain
+  that does not end within the packet (every first fragment must hold
+  the whole chain, RFC 7112); hop-by-hop options anywhere but first; two
+  fragment headers; a routing header of type 0 or 1 (RFC 5095: the
+  source-routed detour). An authentication header and the newer ones
+  are not walked: the packet is then a flow of that protocol number, as
+  above, which is the honest reading of something the router cannot see
+  into. An ICMPv6 error that quotes a packet with extension headers is
+  dropped: the flow of the quoted packet is not looked for behind them.
+  A packet without any takes none of this: one test of its next header
+  (`is_ext6`), and the function behind it is out of line and cold.
+- **Fragments** (since 2026-12-16) go as the IPv4 ones do ("Fragments",
+  above), without the translation and with a table of their own
+  (`Frag6Table`, the same two parts). The first fragment is a packet:
+  the worker that owns its flow judges it. The worker the card gave it
+  to remembers who that is and passes the later ones there; the owner
+  forwards them when it accepted the first and drops them when it did
+  not. Those that come before their first one wait in the same 128
+  places as the IPv4 ones. Nothing is reassembled, so a datagram whose
+  first fragment does not hold the ports is refused with it. A packet
+  with a fragment header that is the whole of its datagram (offset 0,
+  nothing to follow: what a host sends after a Packet Too Big below
+  1280) is not a fragment and is judged as a packet. The card hashes a
+  fragment by its addresses alone, so about three in four change worker
+  once, as for IPv4; `handoff` grows with them and with nothing else of
+  this.
+- With the firewall on, still dropped on purpose: all of the above
+  between two LAN networks (extension headers, fragments and other
+  protocols are followed between the LAN and the uplink only; section
+  8, item 12). With the firewall off everything routable is forwarded.
 - Dropped always: packets from the LAN whose source is outside the LAN
   prefix (which includes link-local sources), packets from the WAN whose
   source is inside it or whose destination is outside it, multicast other
@@ -3849,6 +3967,82 @@ end-to-end test through kernel network namespaces and TAP devices):
   than the one that gave the lease, which is now taken at T2 and not at
   T1.
 
+- **What was left of IPv6 and of the review of 2026-12-13** (2026-12-16,
+  amendment 29; items 3 and 11 below for what still is). In the IPv6
+  firewall: extension headers read past, fragments followed, ESP and
+  any other protocol as a flow of two addresses, echo requests from
+  outside under a rule (section 4, "IPv6: forwarding and firewall"). An
+  address for the uplink from its router's advertisement (`wan-ip6
+  auto`, section 3). A station's share of the IPv6 table and of the
+  flows between LAN networks, and the oldest held fragment dropped for
+  a new one (section 4). A drop-in for the service as a user of its own
+  (section 9).
+  **Tests.** Unit tests `test_fw6_ext`, `test_lan_share`,
+  `test_wan_ip6_auto` and more in `test_fw6`, `test_firewall6` and
+  `test_fragments`: 47,771 checks in all. Twenty-five rules of the new
+  code were each taken out once (the walk's five refusals, the fragment
+  that is a whole datagram, the three echo rules, the error's
+  destination, an extension header never read as a protocol, the share,
+  the oldest fragment, the seven rules of the advertised prefix, the
+  two of `esp` rules, the idle time), and each time a check failed.
+  `tests/e2e-netns.sh` (157 checks) got, through the kernel's own
+  stack: an IPv6 ping of 3,000 bytes, datagrams of 5,000 and 60,000
+  bytes each way (224 fragments forwarded, none dropped), a ping from
+  outside refused, then answered under `in allow icmp to ...`. The
+  other namespace tests pass unchanged.
+  **Under the sanitizers** (`tests/fuzz-sanitizers.sh`, new: the
+  scratch build of the review, now in the tree). A second build with
+  the address and undefined-behaviour sanitizers runs the unit tests,
+  then `unit-tests fuzz`: 600,000 frames, each a good one of the tests
+  (88 to 95 of them: every protocol above, the provider's answers, the
+  hosts' DHCP requests, NAT-PMP and PCP) with bytes changed, cut short
+  or made longer, through one to four workers of four configurations.
+  Each is in a buffer that ends where the frame ends, or a little
+  after, with what follows poisoned. No report. To know that silence
+  means something, the two length checks of the header walk were taken
+  out: the fuzz reported the read past the end at once. (Its first
+  version poisoned everything behind the frame and reported the
+  NAT-PMP answer, which grows the request's frame after asking the
+  buffer for the room: right, and the reason some buffers now have
+  room left.)
+  **Cost.** Nothing of it is on the path of a packet without extension
+  headers. `bench 3 instr`: 945.8 / 783.9 / 938.2 / 945.2; with `tcp`:
+  953.8 / 786.9 / 959.2 / 959.2; with `vlan`: 996.1 / 821.9 / 988.6 /
+  983.2; with `strip`: 996.1 / 782.9 / 988.6 / 944.2 (before: 947.8 /
+  785.9 / 956.3 / 965.2 without a word). `bench 3 huge` at 1,000
+  flows: 34.1 / 29.8 / 34.2 / 35.9 ns. The IPv6 columns are 18 to 20
+  instructions lower for a reason that has nothing to do with IPv6:
+  `Worker::drop` is marked cold. On the way there the columns had gone
+  up by 20 (`Fw6::touch` no longer inlined once `open` had grown: it is
+  forced now) and then by 11 with the code for the advertised prefix,
+  which no packet of the benchmark reaches: the same calls, another
+  use of the registers in `ip6_in`. Taking the new pieces out one at a
+  time named no single one; telling the compiler that a drop is the
+  rare end of a packet did more than undo it.
+  **On the X710** (the same day, both ports on the home switch, with
+  hugepages, the router as a service under the unit's restrictions):
+  `tests/live-two-port-test.sh` passed three times: as it was (44
+  checks), then twice with eight more (52). The eight: an IPv6 ping of 3,000 bytes, 128 datagrams of 4,000 bytes
+  and 32 of 60,000 in IPv6 fragments each way, all whole at the first
+  try; a ping from outside dropped, and answered under `in allow icmp
+  to ...`; ESP (raw sockets) from the LAN host and back, dropped from
+  outside, and passed under `in allow esp to ...`. TCP at 925 to 927
+  Mbit/s for IPv4 and 911 to 912 for IPv6 as before, `rss_mismatch` 0,
+  `rx missed` 0, 6,902 fragments forwarded (2 had waited for a first
+  fragment the card received damaged). The third run was the service
+  **as an ordinary user** (`USERSVC=1`, new: `natrouter-bind own`, the
+  ambient capability, `--in-memory`): everything passed, and the only
+  thing refused was the one expected, the processor of the interrupts.
+  Then the router by hand with `--wan-gw6 auto --wan-ip6 auto`, port 1
+  on the home network, advertisements off: it learnt the Livebox as its
+  gateway, made `2a01:cb00:...:62cf:84ff:fe85:8405` from the prefix the
+  box advertises (valid 86,400 s), and answered a ping of that address
+  from the workstation. That is the box's LAN side, not Orange's
+  network: what Orange advertises to a router in the box's place is
+  still not known. **Not on the card**: a station at its share, the
+  128 places full, the installed unit with the drop-in in its place
+  (the transient service has the same lines).
+
 On the X710, IPv6 has been through the loopback test of the steering
 (section 3) and through the router with live traffic between two private
 prefixes (two-port live test, item 1 below; no IPv6 from the Internet, see
@@ -3926,10 +4120,26 @@ Not built yet, in the order I would do them:
 3. **IPv6, what remains.** A live IPv6 test needs a prefix routed to
    the router, which the home network does not provide without prefix
    delegation. The prefix by DHCPv6 prefix delegation is built (section
-   3, "Addresses from the provider"), on TAP devices only. Then: an
-   address for the uplink itself, by DHCPv6 or autoconfiguration;
-   extension headers, fragments and other protocols (ESP) through the
-   firewall; echo requests from outside.
+   3, "Addresses from the provider"), on TAP devices only. Built on
+   2026-12-16 (amendment 29): extension
+   headers, fragments, ESP and the other protocols through the firewall,
+   echo requests from outside under a rule (section 4, "IPv6: forwarding
+   and firewall"), and an address for the uplink by autoconfiguration
+   (`wan-ip6 auto`, section 3). What is left of it, in the order I would
+   take it: IPv6 from the Internet (the two-port live test has IPv6 between
+   two private prefixes, and since that day fragments each way, a ping
+   and ESP from outside under a rule: passed, the entry of that day
+   above; the Internet side stays untested); the uplink's address by
+   DHCPv6 (IA_NA), or cut from the delegated prefix, once a provider is
+   seen to want one of them; the question whether the made address is
+   free (duplicate address detection); the same extension headers,
+   fragments and protocols between two LAN networks, where they are
+   still dropped; an ICMPv6 error about a packet that had extension
+   headers, dropped today because the quoted flow is not looked for
+   behind them (the price: path MTU discovery fails for such a packet,
+   which a host answers by sending smaller ones after a while); ESP
+   through the IPv4 NAT, which nobody asked for (IPsec over IPv4 goes in
+   UDP port 4500 behind a NAT, and that works).
 4. **Several public addresses**, port parity. (A limit of sessions and
    ports per LAN host is built: `host-share`, section 4.)
 5. **WAN address by PPPoE** (by DHCP it is built: section 3, "Addresses
@@ -3986,34 +4196,33 @@ Not built yet, in the order I would do them:
    built (section 4, "What the outside may not do", and amendment 23),
    and the live tests passed with it on the X710, also as a service
    under the unit's restrictions (the entry of that day above says what
-   the card saw and what it did not). First, there: the unit installed
-   for good (`systemctl start natrouter`, with its two helpers and a
+   the card saw and what it did not). Built since, on 2026-12-16
+   (amendment 29; the entry of that day): a station's share in the IPv6
+   firewall's table and in the flows between LAN networks; the oldest
+   held fragment dropped for a new one; the drop-in for a service under
+   a user of its own (section 9); and the damaged packets under the
+   sanitizers as a script of the tree (`tests/fuzz-sanitizers.sh`).
+   What remains, first on the card: the unit installed for good
+   (`systemctl start natrouter`, with its two helpers and a
    configuration file), which only the day the router takes the place of
-   the box will show. Then, in the order I would take them:
-   a host's share in the IPv6 firewall's table and in the flows between
-   LAN networks, which one host can still fill (they have no pools, so
-   it is the table alone);
-   the 128 places for fragments that come before their first one, which
-   later fragments of datagrams that do not exist can keep full on a
-   worker (a share per source would not help against made-up sources; a
-   smaller hold per datagram, or dropping the oldest instead of the
-   newest, would);
+   the box will show, and with it the drop-in for the user in its place
+   (its lines ran on the card as a transient service, the entry of that
+   day). Then three things that
+   wait for something this machine does not have:
    a look at real resets: how often the end of a real connection falls
    outside the megabyte and leaves a session to its idle timeout (the
    counter of ends not believed, `natrouter.tcp.ends.doubted`, says how
    many; what it cannot say is which were true, and that needs a
-   capture beside it);
+   capture beside it, on a router in service);
    the authentication of DHCP answers (RFC 3118, and RFC 8415's), which
-   needs to know what a provider's server really sends;
-   the service under a user of its own instead of root, which DPDK's
-   guide describes for vfio-pci and which the capability set now
-   prepares; and whether the time a packet takes can tell anyone
-   enough about a table to choose keys that collide in spite of the
-   key (not studied). The review also ran 542,333 damaged packets
-   through the worker code under the address and undefined-behaviour
-   sanitizers, with the end of every buffer poisoned, without a report;
-   that build was a scratch one and is not in the tree, and it has not
-   been run again on the code of amendment 23.
+   needs to know what a provider's server really sends: a capture of
+   one exchange with the provider, which nobody has made here. Written
+   from the RFCs alone it would be code that has met no server, in the
+   one place where a mistake means no address at all;
+   and whether the time a packet takes can tell anyone enough about a
+   table to choose keys that collide in spite of the key (not studied:
+   it wants a second machine that sends and times, item 1, since on one
+   machine the sender shares the caches it would be measuring).
 12. **The control socket, the rules and the LAN networks, what
    remains** (built 2026-12-13, on TAP devices only). First a run on the
    X710: `natrouter ctl` in `tests/live-two-port-test.sh` (a forward
@@ -4336,6 +4545,39 @@ accepts their queries empty).
   whole test passed, nothing refused. A service with those lines was
   refused a disk and `core_pattern`, and opened `/dev/vfio/vfio`. The
   installed unit itself has still never been started on the card.
+- **A user of its own** (2026-12-16; `dist/systemd/natrouter-user.conf.in`,
+  a drop-in, not the unit's default). What the lines below leave of
+  root is its files: a process of root's without capabilities still
+  opens whatever root owns and the unit leaves in sight. With
+  `User=natrouter` the router has neither. Three things had to move:
+  - the VFIO device of each port's IOMMU group (`/dev/vfio/N`) is
+    root's: a third step before the start, `natrouter-bind own
+    natrouter`, gives it to the user (mode 600). Who opens it has every
+    device of the group; on this machine the two ports of the X710 are a
+    group each;
+  - a user has no capability unless given: `AmbientCapabilities=
+    CAP_IPC_LOCK`, the one the bounding set lets through;
+  - `/dev/hugepages` is root's, and the EAL makes a file there for each
+    page unless told `--in-memory`, which the configuration must then
+    have (`eal --in-memory`). Seen here: without it, as an ordinary
+    user, "rtemap_0_0: Permission denied"; with it the router starts as
+    an ordinary user, on hugepages, on null devices.
+
+  What it costs: `irq_pin` cannot write `/proc/irq`, so the interrupt
+  of a queue is not put on the processor of its lcore (section 3,
+  "Waiting for an interrupt": 0.1 ms on the first packet after a quiet
+  moment; the router says so at start). The configuration and an option
+  file must be readable by the group. It is a drop-in and not the unit
+  because it is one day old and takes three steps by hand.
+  `tests/bind-helper-test.sh` has the new step against a made-up `/sys`
+  and `/dev` (six checks). **On the X710** (2026-12-16): the two-port
+  live test with `SERVICE=1 USERSVC=1`, the router a transient service
+  of the user who called sudo, under every line of the unit: 52 checks
+  passed, 926 Mbit/s, `rss_mismatch` 0, the lcores waiting for
+  interrupts, and one refusal, the expected one (`/proc/irq`). VFIO
+  lets a user without `CAP_SYS_RAWIO` map the card, as DPDK's guide
+  says. The drop-in file itself, on an installed unit with a user
+  `natrouter`, has only been read by `systemd-analyze verify`.
 - **What is left of root** (2026-12-13, amendment 23). The router reads
   packets anyone can send, and ran with everything root can do. Now:
   - `CapabilityBoundingSet=CAP_IPC_LOCK`. The router opens its devices

@@ -43,6 +43,10 @@ bool Worker::parse6(rte_mbuf* m, Pkt6& p) const {
 // Extracts the flow a packet belongs to, always written from the inside
 // host's point of view. For an ICMPv6 error the flow is the one of the quoted
 // packet, which travelled in the opposite direction.
+//
+// p is what the packet carries behind its extension headers, when it has
+// some (ext6_in); a quoted packet is read without them, and one that has
+// some belongs to no flow.
 bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) const {
     std::memset(&f, 0, sizeof f);
     const uint8_t* ip = p.ip;
@@ -60,11 +64,15 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) con
             nh = ip[V6_NH];
             from_inside = !from_inside;
             f.err = true;
-            if (nh == IPPROTO_ICMPV6 && l4[ICMP_TYPE] != (from_inside ? I6_ECHO_REQ : I6_ECHO_REP) &&
-                !(between_lans && (l4[ICMP_TYPE] == I6_ECHO_REQ || l4[ICMP_TYPE] == I6_ECHO_REP)))
-                return false;
-        } else if (type != (from_inside ? I6_ECHO_REQ : I6_ECHO_REP) && !(between_lans && type == I6_ECHO_REP)) {
-            return false;
+            type = l4[ICMP_TYPE];  // read as one only when the quoted packet is ICMPv6 too
+        }
+        if (nh == IPPROTO_ICMPV6) {
+            if (type != I6_ECHO_REQ && type != I6_ECHO_REP) return false;
+            // A request from inside and its answer are the echo of a LAN host;
+            // a request from outside and its answer are another flow (ECHO_IN),
+            // which only a rule lets the outside begin. Between two LAN
+            // networks either host may ask and answer under the one flow.
+            if (!between_lans && type == (from_inside ? I6_ECHO_REP : I6_ECHO_REQ)) f.k.remote_port = ECHO_IN;
         }
     }
     f.k.inside = ld6(ip + (from_inside ? V6_SRC : V6_DST));
@@ -83,7 +91,14 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) con
         f.k.inside_port = ld16(l4 + ICMP_ID);
         return true;
     default:
-        return false;
+        // Anything else is followed by its two addresses and its number: ESP
+        // above all, whose two directions have nothing else in common. Not
+        // between LAN networks, and never an extension header taken for a
+        // protocol (one the walk stopped at, or one in a quoted packet).
+        if (between_lans || is_ext6(nh) || nh == IPPROTO_NONE) return false;
+        f.k.proto = nh == X6_ESP ? P_ESP : P_OTHER;
+        if (nh != X6_ESP) f.k.zero[0] = nh;
+        return true;
     }
 }
 
@@ -95,6 +110,180 @@ void Worker::own6_other(rte_mbuf* m, const Pkt6& p, Side side) {
         ld16(p.l4 + 2) == RTE_BE16(DHCP6_CLIENT_PORT))
         return ctl_pass(m);
     drop(m, st.not_for_us);
+}
+
+// A packet between the LAN and the uplink at the firewall: the flow it
+// belongs to, the worker that owns that flow, the session. plain: the packet
+// has no extension header, which is the case of all but a few; the other
+// ones come here from ext6_in, with p moved to what they carry.
+inline void Worker::fw6_flow(rte_mbuf* m, const Pkt6& p, Side side, bool from_nic, const bool plain) {
+    Flow6 f;
+    if (!flow6_of(p, side, f)) return drop(m, st.unsupported);
+    // Only TCP and UDP have ports for the NIC to hash. The owner of anything
+    // else comes from the addresses alone, on both ports: echo and ESP need
+    // no hand-off either way.
+    bool ports = f.k.proto <= P_UDP;
+    // A flow that has a session in this worker's table is this worker's:
+    // only the owner of a flow opens one (below, after this very check).
+    // The 36 table reads of owner6() are then for the packets without one.
+    Session6* s = f.err ? nullptr : fw6.known(f.k, plain ? hint_->s6 : nullptr);
+    unsigned owner = s ? id : sh_.steer.owner6(f.k.inside, f.k.remote, ports ? f.k.inside_port : 0, ports ? f.k.remote_port : 0);
+    // (What the card makes of a packet with extension headers is not in the
+    // model: such a packet is passed on when it must be, and not counted.)
+    if (plain && from_nic && !f.err && ports && sh_.steer.v6_nic[port_of(m, side)] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
+        sh_.steer.queue_of(side, m->hash.rss) != owner)
+        st.rss_mismatch++;
+    // The first fragment of a datagram: the NIC hashed it as a fragment, by
+    // its addresses, and this worker now knows where the ones that follow
+    // have to go, whatever becomes of this one.
+    if (!plain && first6_) frags6_.first(*first6_, now_).owner = static_cast<uint8_t>(owner);
+    if (owner != id) return pass(owner, m, side, from_nic);
+    if (p.ip[V6_HLIM] <= 1) return forward6(m, p, side);  // answered with Time Exceeded; creates no state
+    if (f.err) {  // errors never create or refresh state
+        // An error goes to the sender of what it quotes, and to nobody
+        // else: without this, whoever knows a flow could write to any
+        // address of the LAN under the cover of an error about it.
+        if (!(ld6(p.ip + V6_DST) == (side == WAN ? f.k.inside : f.k.remote))) return drop(m, st.filtered);
+        if (!fw6.find(f.k)) return drop(m, st.filtered);
+        st.icmp_err++;
+    } else {
+        if (!s) s = fw6.find(f.k);
+        if (!s) {
+            // A new flow: the rules decide. Without a matching rule a LAN
+            // host may open it and the outside may not. An allow rule lets
+            // the outside open it: TCP, UDP, an echo, ESP or another
+            // protocol; both directions of a flow reach this worker
+            // whoever started it.
+            const In6 src = ld6(p.ip + V6_SRC), dst = ld6(p.ip + V6_DST);
+            uint16_t ip = rte_be_to_cpu_16(f.k.inside_port), rp = rte_be_to_cpu_16(f.k.remote_port);
+            Proto pr = static_cast<Proto>(f.k.proto);
+            const bool echo_in = pr == P_ICMP && f.k.remote_port == ECHO_IN;
+            if (side == LAN) {
+                if (echo_in) return drop(m, st.filtered);  // an answer to a request nobody sent
+                if (fw6_judge(FW_OUT, pr, src, ip, dst, rp, m->vlan_tci) == V_DENY) return drop(m, st.fw_out);
+            } else {
+                // (An echo reply from outside opens nothing, whatever the rules say.)
+                Verdict v = pr == P_ICMP && !echo_in ? V_NONE : fw6_judge(FW_IN, pr, src, rp, dst, ip);
+                if (v != V_ALLOW) return drop(m, v == V_DENY ? st.fw_in : st.filtered);
+            }
+            // From the LAN it counts in the share of the station that sent it.
+            if (!(s = fw6.open(f.k, now_, side == WAN, side == LAN ? &rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr : nullptr)))
+                return drop(m, side == WAN && fw6.outside_full() ? st.in_limit : fw6.host_refused() ? st.host_limit : st.no_session);
+        }
+        fw6.touch(*s, side == LAN, p.l4, now_);
+    }
+    if (!plain && first6_) frag6_accepted();
+    forward6(m, p, side);
+}
+
+// ---- extension headers and fragments -----------------------------------------
+//
+// A packet whose fixed header is followed by something else than what it
+// carries, at the firewall. The router reads past hop-by-hop options, a
+// routing header, destination options and a fragment header, eight of them
+// at most and all in the first buffer, to the protocol behind them, and
+// then treats the packet as it would without them. It forwards them as they
+// are and acts on none of them. Refused: a chain that does not end within
+// what the packet holds (RFC 7112 asks every first fragment to hold the whole
+// chain), hop-by-hop options anywhere but first, two fragment headers, and a
+// routing header of type 0 or 1 (RFC 5095).
+//
+// Fragments go as IPv4 ones do (frag.hpp, Worker::frag_in), without the
+// translation. The first one is judged as a packet, by the worker that owns
+// its flow; the worker the NIC gives the fragments to remembers who that is
+// and passes the later ones on, and the owner forwards those when it
+// accepted the first. Nothing is reassembled. A packet with a fragment
+// header that is the whole of its datagram (offset 0, nothing to follow) is
+// not a fragment.
+void Worker::ext6_in(rte_mbuf* m, Pkt6& p, Side side, bool from_nic) {
+    const uint8_t* const end = p.l4 + p.l4_len;
+    uint8_t* at = p.l4;
+    uint8_t nh = p.nh;
+    bool frag = false;
+    uint16_t off = 0;  // of the fragment header: the offset in units of 8, then the "more" bit
+    Frag6Key k{};
+    for (unsigned n = 0; is_ext6(nh); n++) {
+        if (n == 8 || at + 8 > end) return drop(m, st.unsupported);
+        if (nh == X6_FRAGMENT) {
+            if (frag) return drop(m, st.unsupported);
+            frag = true;
+            off = rte_be_to_cpu_16(ld16(at + 2));
+            k.id = ld32(at + 4);
+            nh = at[0];
+            at += 8;
+            if (off & 0xfff8) break;  // not the first: what follows is the middle of something
+            continue;
+        }
+        if ((nh == X6_HOP && n) || (nh == X6_ROUTING && at[2] <= 1)) return drop(m, st.unsupported);
+        const unsigned len = (at[1] + 1u) * 8;
+        if (at + len > end) return drop(m, st.unsupported);
+        nh = at[0];
+        at += len;
+    }
+    p.nh = nh;
+    p.l4 = at;
+    p.l4_len = static_cast<unsigned>(end - at);
+    if (!frag || !(off & 0xfff9)) return fw6_flow(m, p, side, from_nic, false);
+    k.src = ld6(p.ip + V6_SRC);
+    k.dst = ld6(p.ip + V6_DST);
+    k.side = static_cast<uint8_t>(link_of(side, m->vlan_tci));
+    if (off & 0xfff8) return frag6_later(m, p, k, side, from_nic);
+    first6_ = &k;
+    frag_from_ = ring_from_;  // who handed it over, when another worker did: the one to tell when it is accepted
+    fw6_flow(m, p, side, from_nic, false);
+    first6_ = nullptr;
+    if (unlikely(nfheld_)) frag6_release(k);  // the fragments that came before it go right behind it
+}
+
+// The first fragment being processed was accepted by its owner, this worker:
+// the datagram is kept (frag.hpp), and the worker that handed the fragment
+// over is told, as for IPv4 (frag_accepted).
+void Worker::frag6_accepted() {
+    const Frag6Key& k = *first6_;
+    Frag6Entry& e = frags6_.keep(k, now_);
+    e.owner = static_cast<uint8_t>(id);
+    e.translated = true;  // here: accepted, and the later ones are forwarded by this worker
+    st.frag_fwd++;
+    if (frag_from_ != id) frag_note(&k, sizeof k, frag_from_);
+}
+
+// A fragment other than the first: forwarded by the worker that accepted the
+// first one, handed to it by any other, held where the NIC delivered it
+// before the first one, dropped when the first one was refused or is too old.
+void Worker::frag6_later(rte_mbuf* m, const Pkt6& p, const Frag6Key& k, Side side, bool from_nic) {
+    Frag6Entry* e = frags6_.find(k, now_);
+    if (e && e->translated) {
+        st.frag_fwd++;
+        return forward6(m, p, side);
+    }
+    if (e && e->owner != id) return pass(e->owner, m, side, from_nic);
+    if (e || !from_nic) return drop(m, st.frag);
+    HeldFrag& h = frag_hold(m);
+    h.v6 = true;
+    h.k6 = k;
+}
+
+void Worker::frag6_release(const Frag6Key& k) {
+    rte_mbuf* go[FRAG_HOLD];
+    unsigned n = 0, keep = 0;
+    for (unsigned i = 0; i < nfheld_; i++) {
+        HeldFrag& h = fheld_at(i);
+        if (h.v6 && h.k6 == k) go[n++] = h.m;
+        else fheld_at(keep++) = h;
+    }
+    nfheld_ = keep;
+    for (unsigned i = 0; i < n; i++) {
+        Pkt6 p;
+        if (!parse6(go[i], p)) drop(go[i], st.bad_ip);
+        else frag6_later(go[i], p, k, k.side ? WAN : LAN, false);  // (it reads nothing of p but the fixed header)
+    }
+}
+
+void Worker::frag6_note_in(const Frag6Key& k, unsigned from) {
+    const Frag6Entry* seen = frags6_.seen(k, now_);
+    if (seen && seen->owner != from) return;
+    frags6_.keep(k, now_).owner = static_cast<uint8_t>(from);
+    if (unlikely(nfheld_)) frag6_release(k);
 }
 
 void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
@@ -153,49 +342,8 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
     }
 
     if (c.fw6) {
-        if (p.nh == IPPROTO_FRAGMENT) return drop(m, st.frag);
-        Flow6 f;
-        if (!flow6_of(p, side, f)) return drop(m, st.unsupported);
-        // ICMPv6 has no ports for the NIC to hash, so its owner comes from the
-        // addresses alone, on both ports: echo needs no hand-off either way.
-        bool ports = f.k.proto != P_ICMP;
-        // A flow that has a session in this worker's table is this worker's:
-        // only the owner of a flow opens one (below, after this very check).
-        // The 36 table reads of owner6() are then for the packets without one.
-        Session6* s = f.err ? nullptr : fw6.known(f.k, hint_->s6);
-        unsigned owner = s ? id : sh_.steer.owner6(f.k.inside, f.k.remote, ports ? f.k.inside_port : 0, ports ? f.k.remote_port : 0);
-        if (from_nic && !f.err && ports && sh_.steer.v6_nic[port_of(m, side)] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
-            sh_.steer.queue_of(side, m->hash.rss) != owner)
-            st.rss_mismatch++;
-        if (owner != id) return pass(owner, m, side, from_nic);
-        if (p.ip[V6_HLIM] <= 1) return forward6(m, p, side);  // answered with Time Exceeded; creates no state
-        if (f.err) {  // errors never create or refresh state
-            // An error goes to the sender of what it quotes, and to nobody
-            // else: without this, whoever knows a flow could write to any
-            // address of the LAN under the cover of an error about it.
-            if (!(ld6(p.ip + V6_DST) == (side == WAN ? f.k.inside : f.k.remote))) return drop(m, st.filtered);
-            if (!fw6.find(f.k)) return drop(m, st.filtered);
-            st.icmp_err++;
-        } else {
-            if (!s) s = fw6.find(f.k);
-            if (!s) {
-                // A new flow: the rules decide. Without a matching rule a LAN
-                // host may open it and the outside may not. An allow rule lets
-                // the outside open TCP and UDP flows; both directions of a
-                // flow reach this worker whoever started it.
-                uint16_t ip = rte_be_to_cpu_16(f.k.inside_port), rp = rte_be_to_cpu_16(f.k.remote_port);
-                Proto pr = static_cast<Proto>(f.k.proto);
-                if (side == LAN) {
-                    if (fw6_judge(FW_OUT, pr, src, ip, dst, rp, m->vlan_tci) == V_DENY) return drop(m, st.fw_out);
-                } else {
-                    Verdict v = pr == P_ICMP ? V_NONE : fw6_judge(FW_IN, pr, src, rp, dst, ip);
-                    if (v != V_ALLOW) return drop(m, v == V_DENY ? st.fw_in : st.filtered);
-                }
-                if (!(s = fw6.open(f.k, now_, side == WAN)))
-                    return drop(m, side == WAN && fw6.outside_full() ? st.in_limit : st.no_session);
-            }
-            fw6.touch(*s, side == LAN, p.l4, now_);
-        }
+        if (unlikely(is_ext6(p.nh))) return ext6_in(m, p, side, from_nic);
+        return fw6_flow(m, p, side, from_nic, true);
     }
     forward6(m, p, side);
 }
@@ -276,8 +424,9 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
         // At most one solicited advertisement per second and per network, whichever worker receives the solicitations.
         uint64_t last = sh_.last_ra_ms[ni].load(std::memory_order_relaxed);
         if (now_ - last >= 1000 && sh_.last_ra_ms[ni].compare_exchange_strong(last, now_)) send_ra(ni, RA_LIFETIME_S);
-    } else if (type == I6_RA && side == WAN && c.wan[ni].gw6_auto && p.l4_len >= 16) {
-        // The provider's router says it is there: the gateway, when it is to be learnt (dhcp.cpp).
+    } else if (type == I6_RA && side == WAN && (c.wan[ni].gw6_auto || c.wan[ni].ip6_auto) && p.l4_len >= 16) {
+        // The provider's router says it is there: the gateway, when it is to
+        // be learnt, and the prefix the uplink makes its address from (dhcp.cpp).
         return ctl_pass(m);
     }
     // Any other advertisement of another router is ignored: the routes are static.
@@ -338,7 +487,8 @@ static void icmp6_seal(uint8_t* icmp, unsigned len) {
 // limit of 100 per second.
 void Worker::icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type, uint32_t param) {
     if (!icmp_allowed()) return;
-    unsigned quote = RTE_MIN(V6_HDR + p.l4_len, IPV6_MIN_MTU - V6_HDR - 8);
+    // (All of the packet that is at hand: p.l4 is behind the extension headers when it has some.)
+    unsigned quote = RTE_MIN(static_cast<unsigned>(p.l4 - p.ip) + p.l4_len, IPV6_MIN_MTU - V6_HDR - 8);
     rte_mbuf* m;
     uint8_t* ic = icmp6_new(m, side, orig->vlan_tci, net_of(orig, side).ip6, ld6(p.ip + V6_SRC),
                             rte_pktmbuf_mtod(orig, rte_ether_hdr*)->src_addr, 8 + quote);

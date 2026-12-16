@@ -114,7 +114,7 @@ struct FwRule {
     bool ports = false;        // has a port condition: matches TCP and UDP only
     bool log = false;          // each packet this rule decides is reported (Worker::fw_log)
     bool extra = false;        // has one of net, via, time, limit: looked at after the addresses (match_extra)
-    uint8_t proto = P_COUNT;   // a Proto value, or P_COUNT for all
+    uint8_t proto = P_COUNT;   // a Proto value, P_ESP (IPv6 only: nothing of IPv4 is judged as ESP), or P_COUNT for all
     uint8_t family = 0;        // 4 or 6 when an address fixes it, 0 for both
     uint8_t len[2] = {0, 0};   // prefix lengths, [0] = from, [1] = to; 0 = any
     int8_t net[2] = {-1, -1};  // the LAN network (index in Config::lan) that end must be on; -1 = any
@@ -180,7 +180,7 @@ public:
         std::string text;
     };
     // Parses
-    //   out|in|lan allow|deny [tcp|udp|icmp|all]
+    //   out|in|lan allow|deny [tcp|udp|icmp|esp|all]
     //     [from [ADDR[/LEN] | any | net NAME] [port N[-M]]] [to [ADDR[/LEN] | any | net NAME] [port N[-M]]]
     //     [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]
     // and puts the rule at the end of the list, or before the rule number
@@ -244,7 +244,7 @@ private:
     static bool match_l4(const FwRule& r, Proto p, uint16_t sport, uint16_t dport) {
         if (r.proto != P_COUNT && r.proto != p) return false;
         if (!r.ports) return true;
-        return p != P_ICMP && sport >= r.port_lo[0] && sport <= r.port_hi[0] && dport >= r.port_lo[1] &&
+        return p <= P_UDP && sport >= r.port_lo[0] && sport <= r.port_hi[0] && dport >= r.port_lo[1] &&
                dport <= r.port_hi[1];
     }
     static bool match_extra(const FwRule& r, FwCtx& x);

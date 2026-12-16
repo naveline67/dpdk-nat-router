@@ -339,8 +339,10 @@ private:
     // A fragment that came before the first fragment of its datagram.
     struct HeldFrag {
         rte_mbuf* m;
-        FragKey k;
         uint64_t since;
+        bool v6;
+        FragKey k;     // of its datagram: this one, or
+        Frag6Key k6;   // that one (v6)
     };
     // A forwarded packet, complete but for its Ethernet addresses, whose next
     // hop has no usable neighbour entry yet.
@@ -362,7 +364,7 @@ private:
     };
     Rng probe_rng_;  // the numbers of Shared::probe_want
 
-    void drop(rte_mbuf* m, uint64_t& counter) { counter++; rte_pktmbuf_free(m); }
+    [[gnu::cold]] void drop(rte_mbuf* m, uint64_t& counter) { counter++; rte_pktmbuf_free(m); }
     bool untag(rte_mbuf* m, Side side) const;
     // Defined below, in this header, and always inlined: it is the first
     // thing done with every IPv4 packet, and the compiler stopped inlining it
@@ -433,7 +435,11 @@ private:
     void frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, bool from_nic);
     void frag_translated(rte_be32_t addr, unsigned up, unsigned via = NO_NET);  // the first fragment being processed was translated: remember how
     FragEntry& frag_accepted();                          // the first fragment being processed was accepted
-    void frag_note(const FragKey& k, unsigned to);       // tells the worker that handed it over
+    void frag_note(const void* key, unsigned len, unsigned to);  // tells the worker that handed it over
+    // One more fragment that came before the first of its datagram; the
+    // oldest of those held makes room when there is none. The caller writes the key.
+    HeldFrag& frag_hold(rte_mbuf* m);
+    HeldFrag& fheld_at(unsigned i) { return fheld_[(fheld_head_ + i) % FRAG_HOLD]; }  // the i-th oldest
     void frag_note_in(rte_mbuf* m, unsigned from);
     void frag_release(const FragKey& k);
     // The network a received frame came in on (valid once untag() accepted
@@ -541,8 +547,17 @@ private:
     // between_lans: the packet goes from one LAN host to another, which may answer an echo as well as send one.
     bool flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans = false) const;
     void ip6_in(rte_mbuf* m, Side side, bool from_nic = false);
+    [[gnu::always_inline]] inline void fw6_flow(rte_mbuf* m, const Pkt6& p, Side side, bool from_nic, const bool plain);
+    // Extension headers and fragments at the firewall: rare, and out of ip6_in.
+    [[gnu::cold, gnu::noinline]] void ext6_in(rte_mbuf* m, Pkt6& p, Side side, bool from_nic);
+    void frag6_accepted();
+    void frag6_later(rte_mbuf* m, const Pkt6& p, const Frag6Key& k, Side side, bool from_nic);
+    void frag6_release(const Frag6Key& k);
+    void frag6_note_in(const Frag6Key& k, unsigned from);
     [[gnu::cold, gnu::noinline]] void own6_other(rte_mbuf* m, const Pkt6& p, Side side);
     void forward6(rte_mbuf* m, const Pkt6& p, Side from);
+    void ra_prefix(const Pkt6& p);                                 // dhcp.cpp: the uplink's address from an advertised prefix
+    void wan6_set(const In6& ip, uint8_t plen, uint64_t until);
     void nd_in(rte_mbuf* m, const Pkt6& p, Side side);
     void echo6(rte_mbuf* m, const Pkt6& p, Side side);
     void icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type, uint32_t param);
@@ -569,12 +584,14 @@ private:
     uint32_t wait_seen_ = 0;  // Shared::neigh_version() when the held packets were last looked at
     uint64_t wait_next_ = 0;  // when to look at them again without an answer
     FragTable frags_;
+    Frag6Table frags6_;  // IPv6 fragments at the firewall (ext6_in)
     const FragKey* first_frag_ = nullptr;  // set while the first fragment of a datagram is being processed
+    const Frag6Key* first6_ = nullptr;     // the same for IPv6
     // The worker whose hand-off ring the packet being processed came from
     // (this worker: none), and the same for the first fragment in first_frag_.
     unsigned ring_from_, frag_from_;
     HeldFrag fheld_[FRAG_HOLD];
-    unsigned nfheld_ = 0;
+    unsigned nfheld_ = 0, fheld_head_ = 0;  // how many, and where the oldest is: the array is used in a circle
     uint64_t fheld_next_ = 0;  // when to look for held fragments that waited too long
     uint64_t te_window_ = 0;  // rate limit of the ICMP errors sent (icmp_allowed), shared by IPv4 and IPv6
     unsigned te_count_ = 0;

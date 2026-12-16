@@ -1321,10 +1321,11 @@ static void test_fw6() {
     CHECK(h.total().spoof == spoof0 + 3);
     h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, B6, 53));                             // on-link destination
     h.in(0, mk_udp6(h, WAN, 0x99, R6a, 53, IP6("2001:db8:1::1"), 5000));          // not our prefix
-    uint8_t frag[16] = {IPPROTO_UDP};
-    h.in(0, mk_ip6(h, LAN, 0x25, A6, R6a, IPPROTO_FRAGMENT, frag, sizeof frag));
+    uint8_t frag[16] = {IPPROTO_UDP, 0, 0, 9};
+    h.in(0, mk_ip6(h, LAN, 0x25, A6, R6a, IPPROTO_FRAGMENT, frag, sizeof frag));  // a fragment whose first one never came
+    h.w[0]->frag_expire(h.now + 1100);
     uint8_t hbh[16] = {IPPROTO_UDP, 1};
-    h.in(0, mk_ip6(h, LAN, 0x25, A6, R6a, IPPROTO_HOPOPTS, hbh, sizeof hbh));     // extension headers: not handled
+    h.in(0, mk_ip6(h, LAN, 0x25, A6, R6a, IPPROTO_HOPOPTS, hbh, sizeof hbh));     // extension headers, and nothing behind them
     uint8_t mdns[8] = {0x14, 0xe9, 0x14, 0xe9, 0, 8};
     rte_ether_addr grp = mcast_mac(IP6("ff02::fb"));
     h.in(0, mk_ip6(h, LAN, 0x25, link_local_of(MAC(0x25)), IP6("ff02::fb"), IPPROTO_UDP, mdns, 8, 255, &grp));
@@ -2741,7 +2742,7 @@ static void test_firewall6() {
         add_fw(c, "in deny from 2001:db8:bad::/48");
         add_fw(c, "in allow tcp to fd00:10::26 port 22");
         add_fw(c, "in allow udp to fd00:10::26 port 5000-5010");
-        add_fw(c, "in allow icmp to fd00:10::26");  // echo from outside stays closed all the same
+        add_fw(c, "in allow icmp to fd00:10::26");  // lets the outside ping that host (below)
         add_fw(c, "in deny icmp from 2001:db8:bad::/48");
     };
     Harness h(4, false, 1024, 65535, true, rules);
@@ -2779,13 +2780,12 @@ static void test_firewall6() {
     CHECK(h.out.size() == 1 && h.sessions6() == 34);
     h.clear();
     // Everything else from outside stays closed: other port, other host, a
-    // refused source, and echo whatever the rules say.
+    // refused source, and an echo reply whatever the rules say.
     unsigned f0 = h.total().filtered;
     nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, R6a, 40000, B6, 23, TCP_SYN));
     nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, R6a, 40000, A6, 22, TCP_SYN));
     nic_rx6(h, WAN, mk_udp6(h, WAN, 0x99, R6b, 7000, B6, 5011));
     nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REP, 9));
-    nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REQ, 9));
     CHECK(h.out.empty() && h.total().filtered == f0 + 4 && h.total().fw_in == 0);
     nic_rx6(h, WAN, mk_tcp6(h, WAN, 0x99, BAD, 40000, B6, 22, TCP_SYN));
     CHECK(h.out.empty() && h.total().fw_in == 1 && h.sessions6() == 34);
@@ -2810,11 +2810,411 @@ static void test_firewall6() {
     nic_rx6(h, LAN, mk_tcp6(h, LAN, 0x26, B6, 22, R6a, 40000, TCP_ACK));  // B may still open flows itself
     CHECK(h.out.size() == 1);
     h.clear();
+    // An echo request from outside, to the host a rule opens to them: it and
+    // its answer are a flow of their own, on one worker, without a hand-off.
+    {
+        const uint64_t fl0 = h.total().filtered, un0 = h.total().unsupported, s0 = h.sessions6();
+        unsigned q = nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REQ, 9));
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && dst6(h.out[0].m) == B6 && l6h(h.out[0].m)[0] == I6_ECHO_REQ);
+        CHECK(nic_rx6(h, LAN, mk_echo6(h, LAN, 0x26, B6, R6a, I6_ECHO_REP, 9)) == q);
+        CHECK(h.out.size() == 2 && h.out[1].port == WANP && dst6(h.out[1].m) == R6a && h.sessions6() == s0 + 1);
+        unsigned outside_now = 0;
+        for (auto& x : h.w) outside_now += x->fw6.sessions_from_outside();
+        CHECK(outside_now == 1 && h.total().handoff == 0 && mismatches(h) == 0);
+        h.clear();
+        // Not to a host no rule names, not from a source a rule refuses, and
+        // the flow does not let the outside answer a ping nobody sent.
+        nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, R6a, A6, I6_ECHO_REQ, 9));
+        nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REP, 9));
+        CHECK(h.out.empty() && h.total().filtered == fl0 + 2);
+        nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, BAD, B6, I6_ECHO_REQ, 9));
+        CHECK(h.out.empty() && h.total().fw_in == 2);
+        // An answer from inside to a request nobody sent opens nothing.
+        nic_rx6(h, LAN, mk_echo6(h, LAN, 0x25, A6, R6a, I6_ECHO_REP, 4));
+        CHECK(h.out.empty() && h.total().filtered == fl0 + 3 && h.sessions6() == s0 + 1 && h.total().unsupported == un0);
+        // The ping the LAN host sends under the same identifier is another flow.
+        nic_rx6(h, LAN, mk_echo6(h, LAN, 0x26, B6, R6a, I6_ECHO_REQ, 9));
+        nic_rx6(h, WAN, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REP, 9));
+        CHECK(h.out.size() == 2 && h.sessions6() == s0 + 2);
+        h.clear();
+        // An error about the ping from outside goes back to its sender.
+        nic_rx6(h, LAN, mk_err6(h, LAN, 0x26, B6, R6a, I6_UNREACH, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REQ, 9)));
+        CHECK(h.out.size() == 1 && h.out[0].port == WANP);
+        h.clear();
+        h.advance(61000);
+        h.expire_all();
+        CHECK(h.sessions6() == s0);
+    }
     // Pings to the router's WAN address.
     h.in(0, mk_echo6(h, WAN, 0x99, BAD, WAN6, I6_ECHO_REQ, 3));
-    CHECK(h.out.empty() && h.total().fw_in == 2);
+    CHECK(h.out.empty() && h.total().fw_in == 3);
     h.in(0, mk_echo6(h, WAN, 0x99, R6a, WAN6, I6_ECHO_REQ, 3));
     CHECK(h.out.size() == 1 && h.out[0].port == WANP && l6h(h.out[0].m)[0] == I6_ECHO_REP);
+}
+
+
+// ---- IPv6 at the firewall: extension headers, fragments, other protocols, a host's share ----
+
+// An extension header of 8 bytes of that kind, to put in front of what `next` names.
+static std::vector<uint8_t> xh(uint8_t kind, uint8_t next, uint8_t b2 = 0, uint8_t b3 = 0) {
+    std::vector<uint8_t> v{next, 0, b2, b3, 0, 0, 0, 0};
+    if (kind == X6_HOP || kind == X6_DSTOPTS) { v[2] = 1; v[3] = 4; }  // PadN, 6 bytes in all
+    return v;
+}
+// Puts extension headers between the fixed header of a packet and what it
+// carries: kinds in the order they come, each 8 bytes.
+static rte_mbuf* with_ext(rte_mbuf* m, std::initializer_list<uint8_t> kinds, uint8_t rtype = 2) {
+    const unsigned add = 8 * static_cast<unsigned>(kinds.size());
+    const unsigned len = rte_pktmbuf_data_len(m);
+    auto* d = reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, static_cast<uint16_t>(add))) - len;
+    std::memmove(d + 54 + add, d + 54, len - 54);
+    uint8_t* ip = d + 14;
+    uint8_t next = ip[V6_NH];
+    unsigned at = 54 + add;
+    std::vector<uint8_t> ks(kinds);
+    for (size_t i = ks.size(); i-- > 0;) {
+        at -= 8;
+        const std::vector<uint8_t> x = xh(ks[i], next, ks[i] == X6_ROUTING ? rtype : 0, 0);
+        std::memcpy(d + at, x.data(), 8);
+        next = ks[i];
+    }
+    ip[V6_NH] = next;
+    put<uint16_t>(ip + V6_PLEN, rte_cpu_to_be_16(static_cast<uint16_t>(plen6(m) + add)));
+    return m;
+}
+// The protocol behind the extension headers of a frame the router sent, and where it begins.
+static uint8_t behind6(rte_mbuf* m, const uint8_t*& l4) {
+    uint8_t nh = iph(m)[V6_NH];
+    l4 = l6h(m);
+    while (is_ext6(nh)) {
+        const unsigned len = nh == X6_FRAGMENT ? 8 : (l4[1] + 1u) * 8;
+        nh = l4[0];
+        l4 += len;
+    }
+    return nh;
+}
+// A UDP datagram of l4len bytes from sip:sp to dip:dp, as its sender cuts it
+// into fragments that carry `step` bytes each.
+static std::vector<rte_mbuf*> cut6(Harness& h, Side side, uint8_t smac, const In6& sip, uint16_t sp, const In6& dip, uint16_t dp,
+                                   unsigned l4len, uint32_t ident, unsigned step = 1232) {
+    std::vector<uint8_t> l4(l4len);
+    for (unsigned i = 8; i < l4len; i++) l4[i] = static_cast<uint8_t>(i * 13 + ident);
+    put<uint16_t>(l4.data(), rte_cpu_to_be_16(sp));
+    put<uint16_t>(l4.data() + 2, rte_cpu_to_be_16(dp));
+    put<uint16_t>(l4.data() + 4, rte_cpu_to_be_16(static_cast<uint16_t>(l4len)));
+    std::vector<rte_mbuf*> out;
+    for (unsigned off = 0; off < l4len; off += step) {
+        const unsigned n = RTE_MIN(step, l4len - off);
+        std::vector<uint8_t> b(8 + n);
+        b[0] = IPPROTO_UDP;
+        put<uint16_t>(b.data() + 2, rte_cpu_to_be_16(static_cast<uint16_t>(off | (off + n < l4len ? 1 : 0))));
+        put<uint32_t>(b.data() + 4, rte_cpu_to_be_32(ident));
+        std::memcpy(b.data() + 8, l4.data() + off, n);
+        out.push_back(mk_ip6(h, side, smac, sip, dip, X6_FRAGMENT, b.data(), static_cast<unsigned>(b.size())));
+    }
+    return out;
+}
+// What the NIC does with an IPv6 fragment, or with a packet without ports: the addresses alone.
+static unsigned nic_rx6_addr(Harness& h, Side side, rte_mbuf* m) {
+    uint8_t t[32];
+    std::memcpy(t, iph(m) + V6_SRC, 32);
+    m->hash.rss = toeplitz(h.sh.steer.key[side], 52, t, 32);
+    m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+    unsigned q = h.sh.steer.queue_of(side, m->hash.rss);
+    h.in(q, m);
+    return q;
+}
+// The bytes the fragments the router sent on a port carry, put together by their offsets; empty when a piece is missing.
+static std::vector<uint8_t> joined6(Harness& h, uint16_t port, uint32_t ident) {
+    std::vector<uint8_t> d;
+    unsigned total = 0, got = 0;
+    for (Out& o : h.out) {
+        if (o.port != port || iph(o.m)[V6_NH] != X6_FRAGMENT || rte_be_to_cpu_32(ld32(l6h(o.m) + 4)) != ident) continue;
+        const unsigned fo = rte_be_to_cpu_16(ld16(l6h(o.m) + 2)), off = fo & 0xfff8, n = plen6(o.m) - 8;
+        if (d.size() < off + n) d.resize(off + n);
+        std::memcpy(d.data() + off, l6h(o.m) + 8, n);
+        got += n;
+        if (!(fo & 1)) total = off + n;
+    }
+    return total && got == total ? d : std::vector<uint8_t>{};
+}
+static uint16_t jsport(const std::vector<uint8_t>& d) { return d.size() < 8 ? 0 : rte_be_to_cpu_16(ld16(d.data())); }
+
+static void test_fw6_ext() {
+    {   // Extension headers: read past, and the packet treated as without them.
+        Harness h(1);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_HOP, X6_DSTOPTS}));
+        CHECK(h.out.size() == 1 && h.sessions6() == 1);
+        if (h.out.size() != 1) return;
+        const uint8_t* l4;
+        CHECK(h.out[0].port == WANP && iph(h.out[0].m)[V6_NH] == X6_HOP && plen6(h.out[0].m) == 40 &&
+              behind6(h.out[0].m, l4) == IPPROTO_UDP && rte_be_to_cpu_16(ld16(l4)) == 5000 && iph(h.out[0].m)[V6_HLIM] == 63);
+        h.clear();
+        // The answer, with headers of its own or without, belongs to the same flow.
+        h.in(0, with_ext(mk_udp6(h, WAN, 0x99, R6a, 4500, A6, 5000), {X6_DSTOPTS, X6_ROUTING}));
+        h.in(0, mk_udp6(h, WAN, 0x99, R6a, 4500, A6, 5000));
+        CHECK(h.out.size() == 2 && h.out[0].port == LANP && h.out[1].port == LANP && h.sessions6() == 1);
+        h.clear();
+        // Nobody else comes in for having headers, and TCP states are read behind them.
+        h.in(0, with_ext(mk_udp6(h, WAN, 0x99, R6b, 4500, A6, 5000), {X6_DSTOPTS}));
+        CHECK(h.out.empty() && h.total().filtered == 1);
+        h.in(0, with_ext(mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_SYN), {X6_DSTOPTS}));
+        h.in(0, with_ext(mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_SYN | TCP_ACK), {X6_DSTOPTS}));
+        h.in(0, with_ext(mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_RST | TCP_ACK), {X6_DSTOPTS}));
+        CHECK(h.out.size() == 3 && h.sessions6() == 2);
+        h.advance(11000);
+        h.expire_all();
+        CHECK(h.sessions6() == 1);  // the connection its sender reset is gone after 10 s, the UDP flow is not
+        h.clear();
+        // A fragment header on a packet that is whole is no fragment.
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5001, R6a, 4500), {X6_FRAGMENT}));
+        CHECK(h.out.size() == 1 && h.sessions6() == 2 && h.total().frag_fwd == 0);
+        h.clear();
+        // An error that quotes the flow passes when it has headers itself.
+        h.in(0, with_ext(mk_err6(h, WAN, 0x99, IP6("2001:db8:ffff::1"), A6, I6_TOO_BIG, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500)),
+                         {X6_DSTOPTS}));
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && h.total().icmp_err == 1);
+        h.clear();
+        // Time Exceeded quotes the packet from its fixed header on, headers included.
+        rte_mbuf* low = with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_DSTOPTS});
+        iph(low)[V6_HLIM] = 1;
+        h.in(0, low);
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && l6h(h.out[0].m)[0] == I6_TIME_EXCEEDED && plen6(h.out[0].m) == 8 + 40 + 8 + 24 &&
+              l6h(h.out[0].m)[8 + V6_NH] == X6_DSTOPTS && csum6_ok(h.out[0].m));
+        h.clear();
+
+        // Refused: a routing header of type 0, hop-by-hop options that are not
+        // first, two fragment headers, a chain longer than eight, a chain
+        // that runs out of the packet, and "no next header".
+        const uint64_t u0 = h.total().unsupported;
+        const unsigned s0 = h.sessions6();
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5010, R6a, 4500), {X6_ROUTING}, 0));
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5011, R6a, 4500), {X6_DSTOPTS, X6_HOP}));
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5012, R6a, 4500), {X6_FRAGMENT, X6_FRAGMENT}));
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5013, R6a, 4500),
+                         {X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS}));
+        rte_mbuf* shortm = with_ext(mk_udp6(h, LAN, 0x25, A6, 5014, R6a, 4500), {X6_DSTOPTS});
+        l6h(shortm)[1] = 9;  // says 80 bytes, and the packet has 32 behind its fixed header
+        h.in(0, shortm);
+        rte_mbuf* none = with_ext(mk_udp6(h, LAN, 0x25, A6, 5015, R6a, 4500), {X6_DSTOPTS});
+        l6h(none)[0] = IPPROTO_NONE;
+        h.in(0, none);
+        CHECK(h.out.empty() && h.total().unsupported == u0 + 6 && h.sessions6() == s0);
+        // Eight headers are read.
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5016, R6a, 4500),
+                         {X6_HOP, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS, X6_DSTOPTS}));
+        CHECK(h.out.size() == 1 && h.sessions6() == s0 + 1);
+    }
+    {   // Fragments, one worker.
+        Harness h(1);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
+        std::vector<rte_mbuf*> f = cut6(h, LAN, 0x25, A6, 5000, R6a, 53, 3000, 100);
+        CHECK(f.size() == 3);
+        for (rte_mbuf* m : f) h.in(0, m);
+        std::vector<uint8_t> d = joined6(h, WANP, 100);
+        CHECK(h.out.size() == 3 && d.size() == 3000 && jsport(d) == 5000 && h.sessions6() == 1 && h.total().frag_fwd == 3 && h.total().frag == 0);
+        for (Out& o : h.out) CHECK(iph(o.m)[V6_HLIM] == 63 && same_mac(edst(o.m), MAC(0x99)) && src6(o.m) == A6);
+        h.clear();
+        // The answer in fragments reaches the host; so does one whose later fragments come first.
+        for (rte_mbuf* m : cut6(h, WAN, 0x99, R6a, 53, A6, 5000, 4000, 200)) h.in(0, m);
+        d = joined6(h, LANP, 200);
+        CHECK(h.out.size() == 4 && d.size() == 4000 && jsport(d) == 53);
+        for (Out& o : h.out) CHECK(same_mac(edst(o.m), MAC(0x25)) && dst6(o.m) == A6);
+        h.clear();
+        f = cut6(h, WAN, 0x99, R6a, 53, A6, 5000, 3000, 201);
+        h.in(0, f[2]);
+        h.in(0, f[1]);
+        CHECK(h.out.empty() && h.total().frag_wait == 2);
+        h.in(0, f[0]);
+        d = joined6(h, LANP, 201);
+        CHECK(h.out.size() == 3 && d.size() == 3000 && l6h(h.out[0].m)[2] == 0 && l6h(h.out[0].m)[3] == 1);  // the first one first
+        h.clear();
+        // Fragments of a flow nobody opened: the first is refused, and the others with it.
+        const uint64_t fl0 = h.total().filtered, fr0 = h.total().frag;
+        for (rte_mbuf* m : cut6(h, WAN, 0x99, R6b, 53, A6, 5000, 3000, 300)) h.in(0, m);
+        CHECK(h.out.empty() && h.total().filtered == fl0 + 1 && h.total().frag == fr0 + 2 && h.sessions6() == 1);
+        // Later fragments whose first never comes wait a second, IPv4 and IPv6 in the same places.
+        f = cut6(h, WAN, 0x99, R6a, 53, A6, 5000, 3000, 301);
+        h.in(0, f[1]);
+        h.in(0, f[2]);
+        rte_pktmbuf_free(f[0]);
+        CHECK(h.out.empty() && h.total().frag_wait == 4);
+        h.advance(1100);
+        h.w[0]->frag_expire(h.now);
+        CHECK(h.total().frag == fr0 + 4);
+        // What is remembered of a datagram lasts 3 s: a fragment that comes after that is alone.
+        f = cut6(h, LAN, 0x25, A6, 5000, R6a, 53, 3000, 302);
+        h.in(0, f[0]);
+        h.advance(3100);
+        h.in(0, f[1]);
+        CHECK(h.out.size() == 1 && h.total().frag_wait == 5);
+        rte_pktmbuf_free(f[2]);
+        h.clear();
+        // A first fragment too short to hold the ports opens nothing.
+        f = cut6(h, LAN, 0x25, A6, 5020, R6a, 53, 12, 303, 8);
+        // (cut at 8 bytes the first one has the ports and no more: UDP's header is whole; cut the header itself short)
+        rte_pktmbuf_trim(f[0], 4);
+        put<uint16_t>(iph(f[0]) + V6_PLEN, rte_cpu_to_be_16(12));
+        const uint64_t u0 = h.total().unsupported;
+        h.in(0, f[0]);
+        h.in(0, f[1]);
+        CHECK(h.out.empty() && h.total().unsupported == u0 + 1 && h.sessions6() == 1);
+    }
+    {   // Fragments, four workers. The NIC gives every fragment of a datagram
+        // to one worker, by the addresses; the flow is another worker's three
+        // times in four. The first goes to its owner, the others after it,
+        // and the owner's word comes back.
+        Harness h(4);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
+        unsigned sent = 0, others = 0;
+        for (uint16_t i = 0; i < 32; i++) {
+            const uint16_t sp = static_cast<uint16_t>(6000 + i);
+            const unsigned owner = h.sh.steer.owner6(A6, R6a, rte_cpu_to_be_16(sp), RTE_BE16(53));
+            unsigned q = 0;
+            for (rte_mbuf* m : cut6(h, LAN, 0x25, A6, sp, R6a, 53, 3000, 1000u + i)) q = nic_rx6_addr(h, LAN, m);
+            others += q != owner;
+            std::vector<uint8_t> d = joined6(h, WANP, 1000u + i);
+            CHECK(h.out.size() == 3 && d.size() == 3000 && jsport(d) == sp && h.w[owner]->fw6.sessions_in_use() > 0);
+            h.clear();
+            // The answer: in one piece on the owner's queue, then in fragments.
+            CHECK(nic_rx6(h, WAN, mk_udp6(h, WAN, 0x99, R6a, 53, A6, sp)) == owner && h.out.size() == 1);
+            h.clear();
+            for (rte_mbuf* m : cut6(h, WAN, 0x99, R6a, 53, A6, sp, 3000, 2000u + i)) nic_rx6_addr(h, WAN, m);
+            d = joined6(h, LANP, 2000u + i);
+            CHECK(h.out.size() == 3 && d.size() == 3000 && jsport(d) == 53);
+            h.clear();
+            sent += 2;
+        }
+        CHECK(h.sessions6() == 32 && mismatches(h) == 0 && others >= 16 && h.total().frag_fwd == 3 * sent);
+        CHECK(h.total().frag_note == 2 * others && h.total().handoff == 6 * others && h.total().frag == 0);
+        // A packet with extension headers that the card puts on another queue than its flow's is passed on, and not counted.
+        const unsigned owner = h.sh.steer.owner6(A6, R6a, RTE_BE16(6000), RTE_BE16(53));
+        const uint64_t ho = h.total().handoff;
+        h.in((owner + 1) % 4, with_ext(mk_udp6(h, LAN, 0x25, A6, 6000, R6a, 53), {X6_DSTOPTS}));
+        CHECK(h.out.size() == 1 && h.total().handoff == ho + 1 && mismatches(h) == 0);
+        h.clear();
+        // First fragments of nothing do not push out what the owner said it accepted.
+        std::vector<rte_mbuf*> f = cut6(h, WAN, 0x99, R6a, 53, A6, 6001, 3000, 3000);
+        unsigned q = nic_rx6_addr(h, WAN, f[0]);
+        CHECK(h.out.size() == 1);
+        for (uint32_t i = 0; i < 20000; i++) {
+            std::vector<rte_mbuf*> junk = cut6(h, WAN, 0x99, R6a, 53, A6, 9, 2000, 50000u + i);
+            h.in(q, junk[0]);
+            rte_pktmbuf_free(junk[1]);
+        }
+        nic_rx6_addr(h, WAN, f[1]);
+        nic_rx6_addr(h, WAN, f[2]);
+        CHECK(h.out.size() == 3 && joined6(h, LANP, 3000).size() == 3000);
+    }
+    {   // ESP, and any other protocol: a flow of two addresses, opened from inside.
+        auto rules = [](Config& c) {
+            add_fw(c, "in allow esp to fd00:10::26");
+            add_fw(c, "out deny esp to 2606:4700:4700::1111");
+        };
+        Harness h(4, false, 1024, 65535, true, rules);
+        const uint16_t LANP = h.sh.cfg.ports[LAN].id, WANP = h.sh.cfg.ports[WAN].id;
+        const uint8_t spi[16] = {0, 0, 0x10, 0x01, 0, 0, 0, 1, 9, 9, 9, 9, 9, 9, 9, 9};
+        const uint8_t ips[16] = {0, 0, 0x20, 0x02, 0, 0, 0, 1, 7, 7, 7, 7, 7, 7, 7, 7};  // the other direction has another SPI
+        nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6a, A6, X6_ESP, ips, 16));
+        CHECK(h.out.empty() && h.total().filtered == 1 && h.sessions6() == 0);
+        unsigned q = nic_rx6(h, LAN, mk_ip6(h, LAN, 0x25, A6, R6a, X6_ESP, spi, 16));
+        CHECK(h.out.size() == 1 && h.out[0].port == WANP && h.sessions6() == 1);
+        CHECK(nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6a, A6, X6_ESP, ips, 16)) == q);
+        CHECK(h.out.size() == 2 && h.out[1].port == LANP && dst6(h.out[1].m) == A6 && h.total().handoff == 0);
+        h.clear();
+        // Another protocol between the same two hosts is another flow, which ESP does not open.
+        const uint8_t gre[8] = {0, 0, 0x86, 0xdd, 1, 2, 3, 4};
+        nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6a, A6, 47, gre, 8));
+        CHECK(h.out.empty() && h.total().filtered == 2);
+        nic_rx6(h, LAN, mk_ip6(h, LAN, 0x25, A6, R6a, 47, gre, 8));
+        nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6a, A6, 47, gre, 8));
+        nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6a, A6, 132, gre, 8));  // nor does it open SCTP
+        CHECK(h.out.size() == 2 && h.sessions6() == 2 && h.total().filtered == 3);
+        h.clear();
+        // The rules: a host the outside may open ESP to, a remote the LAN may not.
+        nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6b, B6, X6_ESP, ips, 16));
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && h.sessions6() == 3);
+        nic_rx6(h, WAN, mk_ip6(h, WAN, 0x99, R6b, B6, 47, gre, 8));  // the rule says esp
+        nic_rx6(h, LAN, mk_ip6(h, LAN, 0x25, A6, R6b, X6_ESP, spi, 16));
+        CHECK(h.out.size() == 1 && h.total().filtered == 4 && h.total().fw_out == 1);
+        h.clear();
+        // Behind destination options too.
+        nic_rx6_addr(h, LAN, with_ext(mk_ip6(h, LAN, 0x25, A6, R6a, X6_ESP, spi, 16), {X6_DSTOPTS}));
+        CHECK(h.out.size() == 1 && h.sessions6() == 3 && h.total().handoff == 0);
+        h.clear();
+        // An error about such a flow passes. They last as UDP flows do:
+        // 120 s when both sides spoke, 30 s when one did.
+        nic_rx6_addr(h, WAN, mk_err6(h, WAN, 0x99, IP6("2001:db8:ffff::1"), A6, I6_UNREACH, mk_ip6(h, LAN, 0x25, A6, R6a, X6_ESP, spi, 16)));
+        CHECK(h.out.size() == 1 && h.out[0].port == LANP && h.total().icmp_err == 1);
+        h.clear();
+        h.advance(31000);
+        h.expire_all();
+        CHECK(h.sessions6() == 2);  // the one from outside to B was never answered
+        h.advance(90000);
+        h.expire_all();
+        CHECK(h.sessions6() == 0);
+    }
+    {   // A rule with ports does not match what has none.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { add_fw(c, "in allow to fd00:10::26 port 1-65535"); });
+        const uint8_t spi[16] = {0, 0, 0x10, 0x01};
+        h.in(0, mk_ip6(h, WAN, 0x99, R6a, B6, X6_ESP, spi, 16));
+        h.in(0, mk_echo6(h, WAN, 0x99, R6a, B6, I6_ECHO_REQ, 5));
+        CHECK(h.out.empty() && h.total().filtered == 2);
+        h.in(0, mk_udp6(h, WAN, 0x99, R6a, 9, B6, 9));
+        CHECK(h.out.size() == 1);
+        std::string e;
+        Firewall fw;
+        CHECK(!fw.add("in allow esp to any port 500", e) && !fw.add("lan allow esp", e) && fw.add("in allow esp", e));
+    }
+    {   // A LAN station's share of a worker's IPv6 sessions: by its hardware
+        // address, whatever addresses of the prefix it sends from.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { c.max_sessions = 64; c.host_share = 50; add_fw(c, "in allow udp to fd00:10::26 port 7000-7100"); });
+        Fw6& fw = h.w[0]->fw6;
+        for (uint16_t i = 0; i < 40; i++) {
+            In6 from = A6;
+            from.b[14] = static_cast<uint8_t>(i);  // forty addresses of one machine
+            h.in(0, mk_udp6(h, LAN, 0x25, from, 5000, R6a, static_cast<uint16_t>(1000 + i)));
+        }
+        CHECK(h.out.size() == 32 && h.total().host_limit == 8 && h.total().no_session == 0 && fw.host_sessions(MAC(0x25)) == 32);
+        h.clear();
+        // Its flows go on, and another station opens its own.
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 1000));
+        h.in(0, mk_udp6(h, WAN, 0x99, R6a, 1000, A6, 5000));
+        for (uint16_t i = 0; i < 20; i++) h.in(0, mk_udp6(h, LAN, 0x26, B6, 5000, R6a, static_cast<uint16_t>(2000 + i)));
+        CHECK(h.out.size() == 22 && h.total().host_limit == 8 && fw.host_sessions(MAC(0x26)) == 20);
+        h.clear();
+        // What the outside opens to a host is not in that host's share.
+        for (uint16_t i = 0; i < 10; i++) h.in(0, mk_udp6(h, WAN, 0x99, R6a, 9, B6, static_cast<uint16_t>(7000 + i)));
+        CHECK(h.out.size() == 10 && fw.host_sessions(MAC(0x26)) == 20 && fw.sessions_in_use() == 62);
+        h.clear();
+        // A flow that ends gives its place back.
+        h.advance(31000);  // the unanswered ones; the one that was answered stays
+        h.expire_all();
+        CHECK(fw.sessions_in_use() == 1 && fw.host_sessions(MAC(0x25)) == 1 && fw.host_sessions(MAC(0x26)) == 0);
+        for (uint16_t i = 0; i < 40; i++) h.in(0, mk_udp6(h, LAN, 0x25, A6, static_cast<uint16_t>(6000 + i), R6a, 53));
+        CHECK(h.out.size() == 31 && h.total().host_limit == 17);
+        h.clear();
+        // Stations whose group of four places is taken share one more: many
+        // made-up hardware addresses do not get a share each.
+        Harness g(1, false, 1024, 65535, true, [](Config& c) { c.max_sessions = 16384; c.host_share = 1; });
+        unsigned passed = 0;
+        for (unsigned i = 0; i < 6000; i++) {
+            rte_mbuf* m = mk_udp6(g, LAN, 0x25, A6, static_cast<uint16_t>(1024 + i), R6a, 53);
+            rte_ether_addr& sm = rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr;
+            sm.addr_bytes[2] = static_cast<uint8_t>(i >> 8);
+            sm.addr_bytes[3] = static_cast<uint8_t>(i);
+            g.in(0, m);
+            passed += static_cast<unsigned>(g.out.size());
+            g.clear();
+        }
+        // 6000 stations, one flow each: 4096 places and the crowd's 163 flows at most.
+        CHECK(passed < 6000 && passed >= 163 && passed <= 4096 + 163 && g.total().host_limit == 6000 - passed && g.total().no_session == 0);
+        // No share at 100 per cent.
+        Harness n(1, false, 1024, 65535, true, [](Config& c) { c.max_sessions = 64; });
+        for (uint16_t i = 0; i < 70; i++) n.in(0, mk_udp6(n, LAN, 0x25, A6, static_cast<uint16_t>(6000 + i), R6a, 53));
+        CHECK(n.out.size() == 64 && n.total().host_limit == 0 && n.total().no_session == 6);
+    }
 }
 
 
@@ -3632,10 +4032,26 @@ static void test_fragments() {
         h.in(0, f[2]);
         CHECK(h.out.empty());
 
-        // No more than 128 fragments are held; the rest is dropped.
+        // No more than 128 fragments are held, and the oldest make room for the ones that come.
         const uint64_t f0 = h.total().frag, w0 = h.total().frag_wait;
         for (uint16_t i = 0; i < 140; i++) h.in(0, mk_udp(h, WAN, 0x99, IP4(9, 9, static_cast<uint8_t>(i), 9), 53, WAN_IP, pub, 64, 185));
-        CHECK(h.out.empty() && h.total().frag_wait == w0 + 128 && h.total().frag == f0 + 12);
+        CHECK(h.out.empty() && h.total().frag_wait == w0 + 140 && h.total().frag == f0 + 12);
+        // So a fragment that comes before its first one, with every place
+        // taken by fragments of nothing, is still there when the first comes.
+        d = datagram(A, 5003, R1, 53, 3000, 801);
+        f = cut(h, LAN, 0x25, d);
+        h.in(0, f[1]);
+        for (uint16_t i = 0; i < 100; i++) h.in(0, mk_udp(h, WAN, 0x99, IP4(9, 8, static_cast<uint8_t>(i), 9), 53, WAN_IP, pub, 64, 185));
+        h.in(0, f[0]);
+        h.in(0, f[2]);
+        r = reassemble(h, WANP, 801);
+        CHECK(h.out.size() == 3 && datagram_ok(r) && dsrc(r) == WAN_IP && same_data(r, d));
+        h.clear();
+        // The ones of nothing wait their second and go, in the order they came.
+        const uint64_t f1 = h.total().frag;
+        h.advance(1200);
+        h.w[0]->frag_expire(h.now);
+        CHECK(h.total().frag == f1 + 127 && h.out.empty());  // (128 less the one that left with its datagram)
     }
     {
         // A LAN with jumbo frames: fragments longer than the WAN link takes are cut further, at the right offsets.
@@ -7650,6 +8066,130 @@ static void test_lease_file() {
     }
 }
 
+// A router advertisement of the provider's router that names a prefix.
+static rte_mbuf* mk_wan_ra_pfx(Harness& h, uint8_t smac, const In6& sip, uint16_t life, const In6& pfx, uint8_t flags, uint32_t valid,
+                               uint32_t pref, uint8_t plen = 64) {
+    uint8_t l4[56] = {};
+    l4[0] = I6_RA;
+    l4[4] = 64;
+    put<uint16_t>(l4 + 6, rte_cpu_to_be_16(life));
+    l4[16] = 1; l4[17] = 1;
+    std::memcpy(l4 + 18, MAC(smac).addr_bytes, 6);
+    l4[24] = 3; l4[25] = 4; l4[26] = plen; l4[27] = flags;
+    put<uint32_t>(l4 + 28, rte_cpu_to_be_32(valid));
+    put<uint32_t>(l4 + 32, rte_cpu_to_be_32(pref));
+    std::memcpy(l4 + 40, pfx.b, 16);
+    const In6 all = IP6("ff02::1");
+    const rte_ether_addr dm = mcast_mac(all);
+    rte_mbuf* m = by(h, h.sh.cfg.up6, seal6(mk_ip6(h, WAN, smac, sip, all, IPPROTO_ICMPV6, l4, sizeof l4, 255)));
+    rte_pktmbuf_mtod(m, rte_ether_hdr*)->dst_addr = dm;
+    return m;
+}
+
+// The IPv6 address of the uplink made from the prefix its router advertises (--wan-ip6 auto).
+static void test_wan_ip6_auto() {
+    const In6 P = IP6("2001:db8:77::"), Q = IP6("2001:db8:78::");
+    auto learnt = [](Config& c) {
+        must(conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--max-sessions", "4096", "--wan-ip", "203.0.113.2/24",
+                      "--wan-gw", "203.0.113.1", "--wan-gw6", "auto", "--wan-ip6", "auto"}), "auto6");
+    };
+    auto given = [](Config& c) {
+        must(conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--max-sessions", "4096", "--wan-ip", "203.0.113.2/24",
+                      "--wan-gw", "203.0.113.1", "--wan-gw6", "fe80::1", "--wan-ip6", "auto"}), "auto6 given");
+    };
+    auto made = [](Harness& h, const In6& prefix) {
+        In6 a = prefix;
+        std::memcpy(a.b + 8, h.sh.ll6[h.sh.cfg.wan[0].port].b + 8, 8);
+        return a;
+    };
+    {
+        Harness h(2, false, 1024, 65535, true, learnt);
+        const Config& c = h.sh.cfg;
+        CHECK(c.dyn && c.wan[0].ip6_auto && c.wan[0].gw6_auto && c.wan[0].plen6 == 0);
+        h.step();
+        h.clear();
+        h.events();
+        // What is no prefix to make an address from: not autonomous, not a /64, link-local, the LAN's own, nothing valid.
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, P, 0x80, 86400, 14400));
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, P, 0xc0, 86400, 14400, 60));
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, IP6("fe80::"), 0xc0, 86400, 14400));
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, IP6("fd00:10::"), 0xc0, 86400, 14400));
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, P, 0xc0, 0, 0));
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, P, 0xc0, 600, 900));
+        h.step();
+        CHECK(c.wan[0].gw6 == PGW && c.wan[0].plen6 == 0);
+        h.events();
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, P, 0xc0, 86400, 14400));
+        h.step();
+        const In6 mine = made(h, P);
+        CHECK(c.wan[0].plen6 == 64 && c.wan[0].ip6 == mine && !mine.link_local() &&
+              has_event(h.events(), "from the prefix its router advertises, valid 86400 s"));
+        h.clear();
+        // The address answers: a ping from outside, and the router's question about who has it.
+        h.in(0, by(h, 0, mk_echo6(h, WAN, 0x99, R6a, mine, I6_ECHO_REQ, 3)));
+        CHECK(h.out.size() == 1 && l6h(h.out[0].m)[0] == I6_ECHO_REP && src6(h.out[0].m) == mine);
+        h.clear();
+        h.in(0, by(h, 0, mk_ns(h, WAN, 0x77, PGW, mine)));
+        CHECK(h.out.size() == 1 && l6h(h.out[0].m)[0] == I6_NA && ld6(l6h(h.out[0].m) + 8) == mine);
+        h.clear();
+        // The prefix is on the link: its hosts are neighbours, asked for themselves.
+        const In6 nb = IP6("2001:db8:77::5");
+        h.sh.neigh6.learn(1, nb, MAC(0x55), h.now, true);
+        h.in(0, mk_udp6(h, LAN, 0x25, A6, 5000, nb, 4500));
+        CHECK(h.out.size() == 1 && same_mac(edst(h.out[0].m), MAC(0x55)));
+        h.clear();
+        // Another router of the link, and another prefix of the same one: the address stays.
+        h.in(1, mk_wan_ra_pfx(h, 0x78, IP6("fe80::2"), 1800, Q, 0xc0, 86400, 14400));
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, Q, 0xc0, 86400, 14400));
+        h.step();
+        CHECK(c.wan[0].ip6 == mine);
+        // A lifetime of a minute, when a day was left, cuts it to two hours and no further.
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 9000, P, 0xc0, 60, 60));
+        h.step();
+        jump(h, 61000);
+        CHECK(c.wan[0].plen6 == 64 && c.wan[0].ip6 == mine);
+        // A longer one is taken as it is.
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 9000, P, 0xc0, 10800, 60));
+        h.step();
+        jump(h, 7300000);
+        CHECK(c.wan[0].plen6 == 64);
+        h.events();
+        jump(h, 3600000);
+        CHECK(c.wan[0].plen6 == 0 && c.wan[0].ip6.zero() && has_event(h.events(), "is no longer advertised, the address is gone"));
+        h.clear();
+        h.in(0, by(h, 0, mk_echo6(h, WAN, 0x99, R6a, mine, I6_ECHO_REQ, 3)));
+        CHECK(h.out.empty());
+        // Then the next prefix is taken. Without the on-link flag the address alone: its prefix is reached by the gateway.
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, Q, 0x40, 86400, 14400));
+        h.step();
+        CHECK(c.wan[0].plen6 == 128 && c.wan[0].ip6 == made(h, Q) && c.wan[0].gw6 == PGW);
+    }
+    {   // A gateway that is given: its advertisements only.
+        Harness h(2, false, 1024, 65535, true, given);
+        const Config& c = h.sh.cfg;
+        CHECK(c.dyn && c.wan[0].ip6_auto && !c.wan[0].gw6_auto);
+        h.in(1, mk_wan_ra_pfx(h, 0x78, IP6("fe80::2"), 1800, Q, 0xc0, 86400, 14400));
+        h.step();
+        CHECK(c.wan[0].plen6 == 0);
+        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 0, P, 0xc0, 86400, 14400));  // (no default router: nobody asked that of it)
+        h.step();
+        CHECK(c.wan[0].plen6 == 64 && c.wan[0].ip6 == made(h, P) && c.wan[0].gw6 == PGW);
+    }
+    // The settings.
+    Config c;
+    CHECK(!conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1",
+                    "--wan-gw6", "2001:db8::1", "--wan-ip6", "auto"}));
+    Config d;
+    CHECK(!conf(d, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1",
+                    "--wan-ip6", "auto"}));
+    Config e;
+    CHECK(conf(e, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--uplink",
+                   "fibre port=1 ip=203.0.113.2/24 gw=203.0.113.1 gw6=auto ip6=auto"}) && e.wan[0].ip6_auto && e.dyn);
+    Config f;  // the last word counts
+    CHECK(conf(f, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1",
+                   "--wan-gw6", "fe80::1", "--wan-ip6", "auto", "--wan-ip6", "2001:db8:113::2/64"}) && !f.wan[0].ip6_auto && !f.dyn);
+}
+
 static void test_dhcp_config() {
     auto parse = [](std::vector<const char*> a, Config& c) {
         a.insert(a.begin(), "t");
@@ -9829,6 +10369,21 @@ static void test_dhcp_answers() {
 // One LAN host does not take more than its share of a worker's public ports
 // and sessions (host-share, in per cent): what it asks beyond is refused
 // and counted, and the others go on.
+// A station's share of the flows between LAN networks (the share in the IPv6 firewall is in test_fw6_ext).
+static void test_lan_share() {
+    {   // The same share in the flows between LAN networks.
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { routed(c); c.max_sessions = 64; c.host_share = 50; });
+        routed_learn(h);
+        for (uint16_t i = 0; i < 40; i++) h.in(0, mk_udp(h, LAN, 0x25, A, static_cast<uint16_t>(5000 + i), C, 53));
+        h.w[0]->lan_retry(h.now);
+        CHECK(h.total().lan_fwd == 32 && h.total().host_limit == 8 && h.w[0]->lan.host_sessions(MAC(0x25)) == 32);
+        h.clear();
+        h.in(0, from_lan(h, 1, mk_udp(h, LAN, 0x35, C, 53, A, 5000)));  // an answer: C's own half of that flow
+        h.w[0]->lan_retry(h.now);
+        CHECK(h.total().lan_fwd == 33 && h.total().host_limit == 8);
+    }
+}
+
 static void test_host_share() {
     const rte_be32_t C = IP4(192, 168, 10, 27);
     CHECK(Config{}.host_share == 50);
@@ -12217,7 +12772,267 @@ static void test_idle_wait() {
     }
 }
 
-int main() {
+// ---------------------------------------------------------------------------
+// "unit-tests fuzz [PACKETS [SEED]]": damaged packets through the worker code.
+// Not a test of what the router answers: it looks for what the sanitizers
+// report (tests/fuzz-sanitizers.sh builds for them) and for a crash. Each
+// frame is a copy of a good one (every kind the tests above know how to
+// make) with bytes changed, cut short or made longer, given to a worker in a
+// buffer of a pool of its own. The buffer is made to end where the frame
+// ends (half of the time) or a little after it, and under the address
+// sanitizer what is behind that end is poisoned: a read past the end of a
+// packet is a report and not a guess, and so is a write the router makes
+// without asking the buffer for the room. (It may ask: an answer written in
+// the place of a request grows the frame. Hence the times with room left.)
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define FUZZ_POISON(p, n) ASAN_POISON_MEMORY_REGION(p, n)
+#define FUZZ_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION(p, n)
+static const char* const FUZZ_BUILD = "address sanitizer on: the end of every frame is poisoned";
+#else
+#define FUZZ_POISON(p, n) ((void)(p), (void)(n))
+#define FUZZ_UNPOISON(p, n) ((void)(p), (void)(n))
+static const char* const FUZZ_BUILD = "NO address sanitizer in this build: only a crash would show (tests/fuzz-sanitizers.sh)";
+#endif
+
+static rte_mempool* g_fuzz;
+struct FuzzRng {
+    uint64_t s;
+    uint32_t operator()() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s >> 16); }
+    unsigned below(unsigned n) { return (*this)() % n; }
+};
+
+static void fuzz_plain(Config& c) {
+    must(conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64", "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1",
+                  "--wan-ip6", "2001:db8:113::2/64", "--wan-gw6", "fe80::99", "--max-sessions", "4096", "--portmap", "on",
+                  "--fw", "in allow icmp to fd00:10::/64", "--fw", "in allow esp", "--fw", "in allow udp to fd00:10::26 port 4500",
+                  "--fw", "out deny udp to any port 9"}), "fuzz_plain");
+    c.eif = true;
+    add_fwd(c, "tcp:8080:192.168.10.25:80");
+    add_fwd(c, "udp:5000-5003:192.168.10.26:6000");
+}
+static void fuzz_dyn(Config& c) {
+    must(conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "pd", "--lan-net", "20=192.168.20.1/24,pd:a1", "--max-sessions", "4096",
+                  "--wan-ip", "dhcp", "--wan-dhcp6", "on", "--wan-gw6", "auto", "--wan-ip6", "auto"}), "fuzz_dyn");
+}
+static void fuzz_routed(Config& c) {
+    routed(c);
+    add_rule(c, "lan allow tcp from net iot to 192.168.10.26 port 8883");
+    add_rule(c, "lan deny from net guest");
+    add_rule(c, "in allow icmp");
+}
+
+// The good frames of one configuration. Some are given to the router on the
+// way, so that the answers among them are answers to something.
+static std::vector<rte_mbuf*> fuzz_corpus(Harness& h, unsigned kind) {
+    std::vector<rte_mbuf*> v;
+    auto keep = [&](rte_mbuf* m) { v.push_back(m); return m; };
+    auto many = [&](std::vector<rte_mbuf*> f) { for (rte_mbuf* m : f) v.push_back(m); };
+    auto copy = [](rte_mbuf* m) {
+        rte_mbuf* n = rte_pktmbuf_alloc(g_pool);
+        std::memcpy(rte_pktmbuf_append(n, rte_pktmbuf_data_len(m)), rte_pktmbuf_mtod(m, void*), rte_pktmbuf_data_len(m));
+        n->port = m->port;
+        return n;
+    };
+    // The public port a flow from inside was given, read from what the router sent.
+    auto out_port = [&](rte_mbuf* m) {
+        h.clear();
+        h.in(0, copy(m));
+        uint16_t p = 40000;
+        if (!h.out.empty()) { const uint8_t* l4 = l4h(h.out.back().m); p = static_cast<uint16_t>(l4[0] << 8 | l4[1]); }
+        h.clear();
+        return p;
+    };
+    // IPv4
+    uint16_t pu = out_port(keep(mk_udp(h, LAN, 0x25, A, 5000, R1, 4500)));
+    keep(mk_udp(h, WAN, 0x99, R1, 4500, WAN_IP, pu));
+    keep(mk_udp(h, WAN, 0x99, R2, 53, WAN_IP, pu));
+    uint16_t pt = out_port(keep(mk_tcp(h, LAN, 0x25, A, 40000, R1, 443, TCP_SYN, 1000)));
+    keep(mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, pt, TCP_SYN | TCP_ACK, 5000, 1001));
+    keep(mk_tcp(h, LAN, 0x25, A, 40000, R1, 443, TCP_ACK, 1001, 5001));
+    keep(mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, pt, TCP_RST, 5001));
+    keep(mk_tcp(h, WAN, 0x99, R1, 443, WAN_IP, pt, TCP_FIN | TCP_ACK, 5001, 1001));
+    keep(mk_tcp(h, WAN, 0x99, R1, 40000, WAN_IP, 8080, TCP_SYN));
+    keep(mk_udp(h, WAN, 0x99, R1, 7000, WAN_IP, 5001));
+    keep(mk_udp(h, LAN, 0x26, B, 6000, WAN_IP, pu));  // hairpin
+    keep(mk_udp(h, LAN, 0x25, A, 5000, R1, 4500, 1));  // TTL at its end
+    keep(mk_echo(h, LAN, 0x25, A, R1, 8, 77));
+    keep(mk_echo(h, WAN, 0x99, R1, WAN_IP, 0, 77));
+    keep(mk_echo(h, WAN, 0x99, R1, WAN_IP, 8, 5));
+    keep(mk_echo(h, LAN, 0x25, A, LAN_IP, 8, 6));
+    keep(mk_err(h, WAN, 0x99, R2, WAN_IP, mk_udp(h, WAN, 0x99, WAN_IP, pu, R1, 4500)));
+    keep(mk_err(h, LAN, 0x25, A, R1, mk_udp(h, LAN, 0x25, R1, 4500, A, 5000)));
+    keep(mk_arp(A, LAN_IP, 0x25));
+    keep(mk_arp_reply(h, A, 0x25));
+    many(cut(h, LAN, 0x25, datagram(A, 5000, R1, 4500, 3000, 300)));
+    many(cut(h, WAN, 0x99, datagram(R1, 4500, WAN_IP, pu, 3000, 301)));
+    many(cut(h, WAN, 0x99, datagram(R1, 0, WAN_IP, 77, 2000, 302, 0)));
+    keep(mk_pm(h, 0x25, A, 4000, pmp_map(1, 6881, 6881, 3600)));
+    keep(mk_pm(h, 0x25, A, 4001, pcp_map(A, 7, 17, 6882, 6882, 3600)));
+    keep(mk_pm(h, 0x25, A, 4008, {0, 0}));
+    keep(tagged(mk_udp(h, LAN, 0x25, A, 5000, R1, 4500), 20));
+    keep(tagged(mk_udp(h, LAN, 0x25, IP4(192, 168, 20, 7), 5000, A, 4500), 20));
+    keep(tagged(tagged(mk_udp(h, LAN, 0x25, A, 5000, R1, 4500), 20), 30));
+    // IPv6
+    keep(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500));
+    h.in(0, copy(v.back()));
+    keep(mk_udp6(h, WAN, 0x99, R6a, 4500, A6, 5000));
+    keep(mk_udp6(h, WAN, 0x99, R6b, 4500, B6, 4500));
+    keep(mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_SYN, 1000));
+    h.in(0, copy(v.back()));
+    keep(mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_SYN | TCP_ACK, 5000, 1001));
+    keep(mk_tcp6(h, WAN, 0x99, R6a, 443, A6, 40000, TCP_RST, 5001));
+    keep(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500, 1));
+    keep(mk_echo6(h, LAN, 0x25, A6, R6a, I6_ECHO_REQ, 9));
+    keep(mk_echo6(h, WAN, 0x99, R6a, A6, I6_ECHO_REP, 9));
+    keep(mk_echo6(h, WAN, 0x99, R6a, A6, I6_ECHO_REQ, 10));
+    keep(mk_echo6(h, LAN, 0x25, A6, R6a, I6_ECHO_REP, 10));
+    keep(mk_echo6(h, LAN, 0x25, A6, LAN6, I6_ECHO_REQ, 11));
+    keep(mk_err6(h, WAN, 0x99, IP6("2001:db8:ffff::1"), A6, I6_TOO_BIG, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500)));
+    keep(mk_err6(h, LAN, 0x25, A6, R6a, I6_UNREACH, mk_udp6(h, WAN, 0x99, R6a, 4500, A6, 5000)));
+    keep(mk_ns(h, LAN, 0x25, A6, LAN6));
+    keep(mk_ns(h, WAN, 0x99, GW6, h.sh.cfg.wan[0].ip6));
+    keep(mk_na(h, LAN, 0x25, A6, LAN6, A6));
+    keep(mk_rs(h, LAN, 0x25));
+    keep(mk_wan_ra(h, 0x99, GW6, 1800));
+    keep(mk_wan_ra_pfx(h, 0x99, GW6, 1800, IP6("2001:db8:77::"), 0xc0, 7200, 3600));
+    keep(mk_wan_ra_pfx(h, 0x99, GW6, 1800, IP6("2001:db8:77::"), 0x40, 60, 30));
+    for (uint8_t x : {X6_HOP, X6_DSTOPTS, X6_ROUTING, X6_FRAGMENT}) {
+        keep(with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {x}));
+        keep(with_ext(mk_udp6(h, WAN, 0x99, R6a, 4500, A6, 5000), {x}));
+        keep(with_ext(mk_tcp6(h, LAN, 0x25, A6, 40000, R6a, 443, TCP_ACK), {X6_DSTOPTS, x}));
+        keep(with_ext(mk_echo6(h, WAN, 0x99, R6a, A6, I6_ECHO_REQ, 12), {x, X6_DSTOPTS}));
+    }
+    keep(with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_HOP, X6_DSTOPTS, X6_ROUTING, X6_DSTOPTS, X6_HOP, X6_DSTOPTS, X6_DSTOPTS}));
+    keep(with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_ROUTING}, 0));
+    keep(with_ext(mk_err6(h, WAN, 0x99, R6b, A6, I6_TOO_BIG, with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_DSTOPTS})), {X6_DSTOPTS}));
+    const uint8_t esp[24] = {0, 0, 0x12, 0x34, 0, 0, 0, 1};
+    keep(mk_ip6(h, LAN, 0x25, A6, R6a, 50, esp, sizeof esp));
+    h.in(0, copy(v.back()));
+    keep(mk_ip6(h, WAN, 0x99, R6a, A6, 50, esp, sizeof esp));
+    keep(mk_ip6(h, WAN, 0x99, R6a, B6, 132, esp, sizeof esp));
+    keep(mk_ip6(h, LAN, 0x25, A6, R6a, 59, esp, 0));
+    many(cut6(h, LAN, 0x25, A6, 5000, R6a, 4500, 3000, 400));
+    many(cut6(h, WAN, 0x99, R6a, 4500, A6, 5000, 3000, 401));
+    many(cut6(h, WAN, 0x99, R6b, 4500, B6, 4500, 2000, 402, 512));
+    // The provider's answers to the router's own clients, the hosts' requests to its server.
+    if (kind == 1) {
+        jump(h, 100);
+        const rte_be32_t SRV = IP4(203, 0, 113, 1), LEASED = IP4(203, 0, 113, 77);
+        uint32_t x4 = 1, x6 = 1;
+        if (auto d = sent4(h, 1); !d.empty()) x4 = d[0].xid;
+        if (auto d = sent6(h, 1); !d.empty()) x6 = d[0].xid;
+        h.clear();
+        const Opts lease = lease_opts(IP4(255, 255, 255, 0), SRV, 3600, 1800, 3150);
+        const Bytes duid = cat({0, 3, 0, 1}, mac_bytes(h.sh.mac[h.sh.cfg.wan[0].port]));
+        const Bytes offer = ia_pd(300, 480, ia_prefix(P56, 56, 600, 1200));
+        keep(mk_dhcp(h, 0, 2, x4, LEASED, SRV, lease, true));
+        keep(mk_dhcp(h, 0, 5, x4, LEASED, SRV, lease, true));
+        keep(mk_dhcp(h, 0, 6, x4, 0, SRV, {}, true));
+        keep(mk_dhcp(h, 0, 5, x4, LEASED, SRV, lease, false));
+        keep(mk_dhcp6(h, 2, x6, duid, offer));
+        keep(mk_dhcp6(h, 7, x6, duid, offer));
+        keep(mk_dhcp6(h, 7, x6, duid, ia_pd(0, 0, ia_prefix(Q56, 56, 0, 0))));
+    }
+    if (kind == 3) {
+        Ask a;
+        keep(mk_ask(h, a));
+        a.type = 3; a.opt = {{50, {192, 168, 10, 100}}, {54, {192, 168, 10, 1}}, {12, {'h', 'o', 's', 't'}}, {61, {1, 2, 3, 4, 5, 6, 7}}};
+        keep(mk_ask(h, a));
+        a.type = 3; a.opt.clear(); a.ciaddr = IP4(192, 168, 10, 100); a.sip = a.ciaddr; a.to = LAN_IP;
+        keep(mk_ask(h, a));
+        a.type = 7; keep(mk_ask(h, a));
+        a.type = 4; a.opt = {{50, {192, 168, 10, 100}}}; a.ciaddr = 0; a.sip = 0; a.to = 0;
+        keep(mk_ask(h, a));
+        a.type = 8; a.ciaddr = A; a.sip = A; keep(mk_ask(h, a));
+    }
+    h.clear();
+    return v;
+}
+
+static int fuzz_main(uint64_t packets, uint64_t seed) {
+    std::printf("fuzz: %llu packets, seed %llu; %s\n", static_cast<unsigned long long>(packets), static_cast<unsigned long long>(seed),
+                FUZZ_BUILD);
+    g_fuzz = rte_pktmbuf_pool_create("fuzz_pool", 4095, 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
+    if (!g_fuzz) return 2;
+    FuzzRng rnd{seed * 0x9e3779b97f4a7c15ull + 1};
+    static const uint8_t LIKELY[] = {0, 1, 0xff, 0x7f, 0x80, 6, 17, 1, 58, 43, 44, 50, 60, 59, 0x45, 0x60, 0x86, 0xdd, 0x81, 8, 4, 40};
+    static void (*const SETUP[])(Config&) = {fuzz_plain, fuzz_dyn, fuzz_routed, srv_now};
+    const uint64_t round = 25000;  // packets on one router; then a new one, of the next configuration
+    uint64_t done = 0, held_max = 0;
+    for (unsigned r = 0; done < packets; r++) {
+        const unsigned kind = r % RTE_DIM(SETUP);
+        const unsigned nw = 1 + rnd.below(4);
+        Harness h(nw, false, 1024, 65535, true, SETUP[kind]);
+        if (kind == 2) routed_learn(h);
+        std::vector<rte_mbuf*> corpus = fuzz_corpus(h, kind);
+        if (r < RTE_DIM(SETUP)) std::printf("fuzz: configuration %u: %zu good frames to start from\n", kind, corpus.size());
+        for (uint64_t i = 0; i < round && done < packets; i++, done++) {
+            rte_mbuf* good = corpus[rnd.below(static_cast<unsigned>(corpus.size()))];
+            rte_mbuf* m = rte_pktmbuf_alloc(g_fuzz);
+            if (!m) { std::printf("fuzz: the router holds every buffer of the pool\n"); return 1; }
+            const uint16_t whole = static_cast<uint16_t>(rte_pktmbuf_data_room_size(g_fuzz));
+            m->buf_len = whole;  // as the pool made it: the last use left it shorter
+            FUZZ_UNPOISON(m->buf_addr, whole);
+            unsigned len = rte_pktmbuf_data_len(good);
+            uint8_t* d = rte_pktmbuf_mtod(m, uint8_t*);
+            const unsigned room = whole - m->data_off;
+            std::memcpy(d, rte_pktmbuf_mtod(good, void*), len);
+            m->port = good->port;
+            const unsigned what = rnd.below(16);  // 0: the good frame as it is, so that the damaged ones find state
+            for (unsigned k = 0, n = what ? 1 + rnd.below(4) : 0; k < n; k++) {
+                // Where: mostly in the headers.
+                const unsigned at = rnd.below(4) ? rnd.below(RTE_MIN(len, 130u)) : rnd.below(len);
+                switch (rnd.below(8)) {
+                case 0: d[at] ^= static_cast<uint8_t>(1u << rnd.below(8)); break;
+                case 1: d[at] = static_cast<uint8_t>(rnd()); break;
+                case 2: d[at] = LIKELY[rnd.below(sizeof LIKELY)]; break;
+                case 3: if (at + 1 < len) { d[at] = static_cast<uint8_t>(rnd()); d[at + 1] = static_cast<uint8_t>(rnd()); } break;
+                case 4: len = 1 + rnd.below(len); break;                            // cut short, anywhere
+                case 5: len = RTE_MAX(1u, len - RTE_MIN(len - 1, rnd.below(9))); break;  // a few bytes short
+                case 6: {                                                           // longer, with anything
+                    const unsigned add = RTE_MIN(1 + rnd.below(80), room - len);
+                    for (unsigned j = 0; j < add; j++) d[len + j] = static_cast<uint8_t>(rnd());
+                    len += add;
+                    break;
+                }
+                default:                                                            // one frame's start, another's end
+                    if (rte_mbuf* o = corpus[rnd.below(static_cast<unsigned>(corpus.size()))]; at < rte_pktmbuf_data_len(o)) {
+                        len = rte_pktmbuf_data_len(o);
+                        std::memcpy(d + at, rte_pktmbuf_mtod(o, uint8_t*) + at, len - at);
+                    }
+                }
+            }
+            m->data_len = static_cast<uint16_t>(len);
+            m->pkt_len = len;
+            static const unsigned SLACK[] = {0, 0, 0, 0, 8, 40, 200, 2000};
+            const unsigned left = RTE_MIN(SLACK[rnd.below(RTE_DIM(SLACK))], room - len);
+            m->buf_len = static_cast<uint16_t>(m->data_off + len + left);
+            FUZZ_POISON(d + len + left, room - len - left);
+            if (rnd.below(8) == 0) m->port = static_cast<uint16_t>(rnd.below(h.sh.cfg.nports));
+            if (rnd.below(4)) { m->hash.rss = rnd(); m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH; }
+            h.in(rnd.below(nw), m);
+            h.clear();
+            if (rnd.below(64) == 0) {
+                static const unsigned STEP[] = {1, 10, 100, 1000, 5000, 31000, 130000};
+                h.advance(STEP[rnd.below(RTE_DIM(STEP))]);
+                h.step();
+                for (auto& x : h.w) { x->frag_expire(h.now); x->retry_waiting(h.now); }
+                if (rnd.below(4) == 0) h.expire_all();
+                h.clear();
+            }
+            held_max = RTE_MAX(held_max, static_cast<uint64_t>(rte_mempool_in_use_count(g_fuzz)));
+        }
+        for (rte_mbuf* m : corpus) rte_pktmbuf_free(m);
+    }
+    // What is left in the buffers of the pool stays poisoned: nothing reads them again.
+    std::printf("fuzz: %llu packets through the workers, at most %llu held at once; setup checks %d, failed %d\n",
+                static_cast<unsigned long long>(done), static_cast<unsigned long long>(held_max), g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}
+
+
+int main(int argc, char** cmd) {
     const char* argv[] = {"unit-tests", "--no-huge", "--no-pci", "--in-memory", "--no-telemetry",
                           "-l", "0", "-m", "512", "--log-level", "5"};
     if (rte_eal_init(RTE_DIM(argv), const_cast<char**>(argv)) < 0) {
@@ -12231,6 +13046,8 @@ int main() {
         std::printf("pool or dynfield setup failed\n");
         return 2;
     }
+    if (argc > 1 && !std::strcmp(cmd[1], "fuzz"))
+        return fuzz_main(argc > 2 ? std::strtoull(cmd[2], nullptr, 0) : 200000, argc > 3 ? std::strtoull(cmd[3], nullptr, 0) : 1);
     unsigned before = rte_mempool_avail_count(g_pool);
     test_failover_port_share();
     test_on_link_probe();
@@ -12296,6 +13113,9 @@ int main() {
     test_frag_flood();
     test_dhcp_answers();
     test_host_share();
+    test_fw6_ext();
+    test_wan_ip6_auto();
+    test_lan_share();
     test_keyed_hash();
     test_neigh_claim();
     test_tag_table();

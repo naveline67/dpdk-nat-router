@@ -59,6 +59,9 @@ unit_conf = configuration_data({
 })
 configure_file(input : 'dist/systemd/natrouter.service.in', output : 'natrouter.service', configuration : unit_conf,
   install_dir : get_option('prefix') / 'lib' / 'systemd' / 'system')
+# The drop-in for a router that runs as a user of its own: an example, put in place by hand.
+configure_file(input : 'dist/systemd/natrouter-user.conf.in', output : 'natrouter-user.conf', configuration : unit_conf,
+  install_dir : datadir)
 install_data('dist/natrouter-bind', 'dist/natrouter-hugepages', install_dir : pkglibdir, install_mode : 'rwxr-xr-x')
 install_data('natrouter.conf.example', install_dir : datadir)
 install_data('dist/grafana/natrouter-dashboard.json', 'dist/grafana/provisioning-example.yaml', install_dir : datadir / 'grafana')

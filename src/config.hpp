@@ -91,6 +91,10 @@ struct Uplink : Net {
     // The MAC address the port of this uplink takes, instead of the card's own.
     bool mac_set = false;
     rte_ether_addr mac{};
+    // The IPv6 address of the uplink itself is made from the prefix its
+    // router advertises and the hardware address of the port (RFC 4862):
+    // ip6 and plen6 are then written when a prefix comes, and when it ends.
+    bool ip6_auto = false;
     rte_be32_t next_hop(rte_be32_t dst) const { return has(dst) ? dst : gw; }
 };
 

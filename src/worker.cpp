@@ -83,7 +83,7 @@ uint32_t flow_hash6(const uint8_t* ip) {
 
 Worker::Worker(unsigned id_, Shared& sh, int socket)
     : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), lan(id_, sh.cfg, socket, true), id(id_), sh_(sh),
-      ring_from_(id_), frag_from_(id_) {
+      frags6_(sh.cfg.v6 && sh.cfg.fw6), ring_from_(id_), frag_from_(id_) {
     if (id == 0 && !sh.cfg.portmap.empty()) pm_ann_left_ = 10;
     for (Side s : {LAN, WAN})
         for (unsigned i = 0; i < sh.cfg.nets(s); i++)
@@ -176,7 +176,7 @@ void Worker::wait_out(uint32_t seq) {
 
 Worker::~Worker() {
     for (unsigned i = 0; i < nwait_; i++) rte_pktmbuf_free(wait_[i].m);
-    for (unsigned i = 0; i < nfheld_; i++) rte_pktmbuf_free(fheld_[i].m);
+    for (unsigned i = 0; i < nfheld_; i++) rte_pktmbuf_free(fheld_at(i).m);
     for (unsigned i = 0; i < nlheld_; i++) rte_pktmbuf_free(lheld_[i]);
 }
 
@@ -828,7 +828,7 @@ FragEntry& Worker::frag_accepted() {
     e.owner = static_cast<uint8_t>(id);
     e.translated = true;
     st.frag_fwd++;
-    if (frag_from_ != id) frag_note(k, frag_from_);
+    if (frag_from_ != id) frag_note(&k, sizeof k, frag_from_);
     return e;
 }
 
@@ -838,13 +838,13 @@ FragEntry& Worker::frag_accepted() {
 // what would become of it; with this it keeps that memory where first
 // fragments that belong to nothing cannot push it out (frag.hpp). A few bytes
 // in a buffer, counted in `frag_note`, never a packet of the traffic.
-void Worker::frag_note(const FragKey& k, unsigned to) {
+void Worker::frag_note(const void* key, unsigned len, unsigned to) {
     rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
-    auto* d = m ? reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, ETH + sizeof k)) : nullptr;
+    auto* d = m ? reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, static_cast<uint16_t>(ETH + len))) : nullptr;
     if (!d) return rte_pktmbuf_free(m);
     std::memset(d, 0, ETH);
     reinterpret_cast<rte_ether_hdr*>(d)->ether_type = BE_FRAG_NOTE;
-    std::memcpy(d + ETH, &k, sizeof k);
+    std::memcpy(d + ETH, key, len);  // the length says which: a FragKey or a Frag6Key
     m->port = sh_.cfg.lan[0].dev;
     st.frag_note++;
     Buf& b = hob_[to];
@@ -857,9 +857,13 @@ void Worker::frag_note(const FragKey& k, unsigned to) {
 // and went to another worker: the note is about the older one.
 void Worker::frag_note_in(rte_mbuf* m, unsigned from) {
     FragKey k;
-    const bool ok = rte_pktmbuf_data_len(m) >= ETH + sizeof k;
+    Frag6Key k6;
+    const unsigned len = rte_pktmbuf_data_len(m);
+    const bool ok = len == ETH + sizeof k, ok6 = len == ETH + sizeof k6;
     if (ok) std::memcpy(&k, rte_pktmbuf_mtod_offset(m, const uint8_t*, ETH), sizeof k);
+    if (ok6) std::memcpy(&k6, rte_pktmbuf_mtod_offset(m, const uint8_t*, ETH), sizeof k6);
     rte_pktmbuf_free(m);
+    if (ok6) return frag6_note_in(k6, from);
     if (!ok) return;
     const FragEntry* seen = frags_.seen(k, now_);
     if (seen && seen->owner != from) return;
@@ -903,10 +907,29 @@ void Worker::frag_later(rte_mbuf* m, const Pkt& p, const FragKey& k, Side side, 
         return wan_out(m, p, up, c.wan[up].next_hop(k.dst), k.src);
     }
     if (e && e->owner != id) return pass(e->owner, m, side, from_nic);
-    if (e || !from_nic || nfheld_ == FRAG_HOLD) return drop(m, st.frag);
+    if (e || !from_nic) return drop(m, st.frag);
+    HeldFrag& h = frag_hold(m);
+    h.v6 = false;
+    h.k = k;
+}
+
+// Anyone can send later fragments of datagrams that do not exist, and each
+// is held for a second. When all the places are taken the oldest goes, not
+// the newcomer: a fragment that came before its first one waits for a packet
+// that is a few packets behind it, so the youngest are the ones worth
+// keeping, and what does not exist only pushes out what waited longest.
+Worker::HeldFrag& Worker::frag_hold(rte_mbuf* m) {
     if (!nfheld_) fheld_next_ = now_ + 100;
-    fheld_[nfheld_++] = HeldFrag{m, k, now_};
+    if (nfheld_ == FRAG_HOLD) {
+        drop(fheld_at(0).m, st.frag);
+        fheld_head_ = (fheld_head_ + 1) % FRAG_HOLD;
+        nfheld_--;
+    }
+    HeldFrag& h = fheld_at(nfheld_++);
+    h.m = m;
+    h.since = now_;
     st.frag_wait++;
+    return h;
 }
 
 // The first fragment of a datagram has been dealt with: the fragments of it
@@ -915,8 +938,9 @@ void Worker::frag_release(const FragKey& k) {
     rte_mbuf* go[FRAG_HOLD];
     unsigned n = 0, keep = 0;
     for (unsigned i = 0; i < nfheld_; i++) {
-        if (fheld_[i].k == k) go[n++] = fheld_[i].m;
-        else fheld_[keep++] = fheld_[i];
+        HeldFrag& h = fheld_at(i);
+        if (!h.v6 && h.k == k) go[n++] = h.m;
+        else fheld_at(keep++) = h;
     }
     nfheld_ = keep;
     for (unsigned i = 0; i < n; i++) {
@@ -931,8 +955,9 @@ void Worker::frag_expire(uint64_t now) {
     fheld_next_ = now + 100;
     unsigned keep = 0;
     for (unsigned i = 0; i < nfheld_; i++) {
-        if (now - fheld_[i].since >= FRAG_HOLD_MS) drop(fheld_[i].m, st.frag);
-        else fheld_[keep++] = fheld_[i];
+        HeldFrag& h = fheld_at(i);
+        if (now - h.since >= FRAG_HOLD_MS) drop(h.m, st.frag);
+        else fheld_at(keep++) = h;
     }
     nfheld_ = keep;
 }

@@ -57,6 +57,23 @@ expect "a device that does not exist is an error" 1 "0000:07:00.0: no such PCI d
 expect "a missing file is an error" 1 "cannot read" -- run bind "$T/none.conf"
 expect "no action: usage" 2 "natrouter-bind bind" -- run
 
+echo "== own =="
+# The device of an IOMMU group, as /dev/vfio/N; the user is the one who runs
+# the test, the only one a chown without root can name.
+ME=$(id -un)
+D=$T/dev
+mkdir -p "$D/vfio" "$S/kernel/iommu_groups/37"
+ln -s "$S/kernel/iommu_groups/37" "$S/bus/pci/devices/0000:04:00.0/iommu_group"
+: >"$D/vfio/37"; chmod 666 "$D/vfio/37"
+own() { NATROUTER_DEV=$D run own "$@"; }
+expect "the group device of a port on vfio-pci is given" 0 "0000:04:00.0: $D/vfio/37 is $ME's" -- own "$ME" <(printf 'eal -a 0000:04:00.0\n')
+[ "$(stat -c %a "$D/vfio/37")" = 600 ] && ok "and nobody else may open it" || fail "and nobody else may open it"
+expect "a port on its kernel driver has none to give" 1 "on i40e, not on vfio-pci" -- own "$ME" <(printf 'eal -a 0000:04:00.1\n')
+rm "$D/vfio/37"
+expect "no group device: said, with the reason" 1 "no IOMMU group device" -- own "$ME" <(printf 'eal -a 0000:04:00.0\n')
+expect "a user that does not exist is refused" 1 "there is no user no-such-user-here" -- own no-such-user-here <(printf 'eal -a 0000:04:00.0\n')
+expect "own without a user: usage" 2 "natrouter-bind own USER" -- own
+
 echo "== bind =="
 expect "a device already on vfio-pci is left alone" 0 "0000:04:00.0: already on vfio-pci" -- run bind <(printf 'eal -a 0000:04:00.0\n')
 expect "the port with the default route is refused" 1 "eno9 carries a default route" -- run bind <(printf 'eal -a 0000:05:00.0\n')

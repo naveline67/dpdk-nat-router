@@ -235,6 +235,23 @@ srv.wait(timeout=6)
 sys.exit(0 if d == data else 1)
 PY
 }
+big_udp6() {  # SIZE: the same over IPv6, where the sender cuts and the router follows the fragments at its firewall
+    ip netns exec nr-lan python3 - "$1" <<'PY'
+import os, socket, subprocess, sys, time
+size = int(sys.argv[1])
+srv = subprocess.Popen(["ip", "netns", "exec", "nr-wan", "python3", "-c",
+    "import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('2001:db8:9::9', 5356)); s.settimeout(4)\n"
+    "try:\n    d, a = s.recvfrom(65535); s.sendto(d, a)\nexcept OSError: pass"])
+time.sleep(0.5)
+c = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); c.settimeout(3)
+data = os.urandom(size)
+c.sendto(data, ("2001:db8:9::9", 5356))
+try: d, _ = c.recvfrom(65535)
+except OSError: d = b""
+srv.wait(timeout=6)
+sys.exit(0 if d == data else 1)
+PY
+}
 # After stop_router: the router forwarded at least WANTED fragments, dropped none, and the NIC model held.
 fragments() {
     local fwd drop; fwd=$(sed -n 's/.* frag_fwd \([0-9]*\).*/\1/p' "$TMP/router.log" | tail -1)
@@ -348,9 +365,13 @@ srv.wait(timeout=3)
 sys.exit(0 if d == b"hello|" + sys.argv[1].encode() else 1)
 PY
 if inbound6; then fail "unsolicited inbound TCP is not forwarded"; else ok "unsolicited inbound TCP is not forwarded"; fi
+check "IPv6: a ping of 3000 bytes, in fragments both ways" ip netns exec nr-lan ping -6 -c 3 -i 0.2 -W 2 -s 3000 2001:db8:9::9
+check "IPv6: a 5000-byte datagram comes back whole"  big_udp6 5000
+check "IPv6: a 60000-byte datagram comes back whole" big_udp6 60000
+refused "IPv6: no rule, no ping from outside to the LAN host" ip netns exec nr-wan ping -6 -c 2 -W 1 "$LAN6"
 stop_router
 held 3
-fragments 100
+fragments 200
 echo "-- router statistics --"; grep -A4 '^workers rx' "$TMP/router.log" | tail -5
 
 echo "== the sleep between two rounds, where waiting for an interrupt is turned off =="
@@ -377,7 +398,8 @@ start_router --forward tcp:8022:192.168.77.10:2222 --forward udp:5354:192.168.77
     --fw "in deny tcp to any port 2223" \
     --fw "in deny icmp from 100.64.9.9" \
     --fw "out deny udp to 2001:db8:9::9 port 5353" \
-    --fw "in allow tcp to fd00:77::/64 port 2222"
+    --fw "in allow tcp to fd00:77::/64 port 2222" \
+    --fw "in allow icmp to fd00:77::/64"
 ip -n nr-lan addr add 192.168.77.11/24 dev $LDEV
 check "ping far host through NAT" ip netns exec nr-lan ping -c 3 -W 2 100.64.9.9
 expect "forward: public port 8022 reaches port 2222 of the host, source address kept" \
@@ -409,6 +431,7 @@ check "router answers a ping from outside" ip netns exec nr-wan ping -c 2 -W 2 1
 refused "in rule: no answer to a ping from 100.64.9.9" ip netns exec nr-wan ping -c 2 -W 1 -I 100.64.9.9 198.51.100.2
 expect "IPv6: allow rule opens port 2222 from outside" "2001:db8:51::1 $LAN6" inbound "$LAN6" 2222 :: 2222
 refused "IPv6: other ports stay closed" inbound "$LAN6" 2224 :: 2224
+check "IPv6: an allow rule for icmp lets the outside ping the LAN host" ip netns exec nr-wan ping -6 -c 3 -i 0.2 -W 2 "$LAN6"
 check "IPv6: TCP download still works" ip netns exec nr-lan curl -sS -g --max-time 60 -o /dev/null "http://[2001:db8:9::9]:8080/blob"
 refused "IPv6: out rule drops UDP to port 5353 of the far host" ip netns exec nr-lan python3 - <<'PY'
 import socket, subprocess, sys, time

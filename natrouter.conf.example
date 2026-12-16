@@ -116,6 +116,10 @@ wan-gw 203.0.113.1
 # IPv6: forwarded without translation, behind a stateful firewall.
 #lan-ip6 2001:db8:1::1/64
 #wan-gw6 fe80::1
+# An IPv6 address for the uplink itself, made from the prefix that gateway
+# advertises (the router forwards without one; it is what a ping of the
+# uplink from outside is answered with):
+#wan-ip6 auto
 #ra-dns 2001:db8::53
 
 # Shaping, in Mbit/s. Needs the extra lcore.
@@ -141,6 +145,7 @@ dmz-host 192.168.10.9
 # that one LAN host may hold, in per cent: a host that opens connections
 # without end stops at its share and the others keep theirs. 50 is the
 # default; 100 is no limit (a LAN of one machine that needs every port).
+# For IPv6, and between LAN networks, the share is per hardware address.
 #host-share 50
 
 # LAN hosts that may ask the router for a public port themselves (NAT-PMP
@@ -151,6 +156,10 @@ portmap 192.168.10.0/24
 fw out deny tcp to any port 25
 fw in allow tcp from 198.51.100.0/24 to any port 22
 fw in deny tcp to any port 22
+# IPv6 hosts: nothing begins from outside without a rule. A host that
+# answers pings from outside, a VPN gateway that takes ESP:
+#fw in allow icmp to 2001:db8:1::5
+#fw in allow esp to 2001:db8:1::7
 # A rule may also name a LAN network (net NAME) or an uplink (via NAME),
 # hold only at some times (days, then hours, in the machine's local time),
 # let through no more than so many new flows (limit, on allow rules), and

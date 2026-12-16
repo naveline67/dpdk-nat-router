@@ -28,6 +28,11 @@
 # whole test goes through that. Nothing is installed: the unit is a transient
 # one, and the binary is copied to /run for the time of the test.
 #
+# With USERSVC=1 as well, that service runs as the user who called sudo
+# instead of root, the way dist/systemd/natrouter-user.conf.in has it: the
+# VFIO device of each port given to the user (natrouter-bind own), one
+# ambient capability, the EAL's memory without files.
+#
 # Both ports must already be bound to vfio-pci. WAN_IP (the router) and OUT_IP
 # (the outside host) must be two free addresses of the WAN network.
 set -u
@@ -65,6 +70,13 @@ start_service() {
     for d in /run/dpdk /run/natrouter; do [ -e $d ] || MADE="$MADE $d"; done   # RuntimeDirectory= makes them
     # ProtectHome hides the build directory: the program runs from /run, as it would from /usr/local/bin.
     mkdir -p "$SVCDIR" && cp "$BIN" "$SVCDIR/natrouter" || exit 1
+    if [ "${USERSVC:-0}" = 1 ]; then
+        local u=${SUDO_USER:?USERSVC=1 needs sudo, to know the user}
+        printf 'eal -a %s -a %s\n' "$LANPCI" "$WANPCI" >"$TMP/own.conf"
+        "$(dirname "$0")/../dist/natrouter-bind" own "$u" "$TMP/own.conf" || { echo "the VFIO devices could not be given to $u"; exit 1; }
+        props+=(-p "User=$u" -p "AmbientCapabilities=CAP_IPC_LOCK")
+        set -- --in-memory "$@"
+    fi
     systemctl reset-failed "$UNIT" 2>/dev/null
     SINCE=$(date '+%Y-%m-%d %H:%M:%S')
     systemd-run --quiet --no-block --unit "$UNIT" "${props[@]}" "$SVCDIR/natrouter" "$@" || { echo "systemd-run refused the unit"; exit 1; }
@@ -324,6 +336,7 @@ ARGS=(-l "$LCORES" $MEM --no-telemetry --log-level 5 \
     --lan-ip6 $L6::1/64 --wan-ip6 $W6/64 --wan-gw6 $H6 --ra off \
     --forward tcp:8022:$LANNET.10:2222 --forward udp:5354:$LANNET.10:5353 --dmz-host $LANNET.11 \
     --fw "in deny tcp to any port 2223" --fw "in allow tcp to $L6::/64 port 2222" \
+    --fw "in allow icmp to $L6::20" --fw "in allow esp to $L6::20" \
     --max-sessions 65536 --stats-interval 0 "${@:8}")
 if [ "${SERVICE:-0}" = 1 ]; then
     start_service "${ARGS[@]}"      # with the EAL's files in /run/dpdk, as the service has them
@@ -489,6 +502,40 @@ measure "512 UDP flows from 16 LAN addresses, untranslated" \
     $NS python3 "$TMP/blast.py" udp $H6 5201 32 "" $SRC6
 measure "TCP upload, 16 streams, 6 s"   $NS python3 "$TMP/blast.py" tcp up $H6 5201 6 100 $SRC6
 measure "TCP download, 16 streams, 6 s" $NS python3 "$TMP/blast.py" tcp down $H6 5201 6 100 $SRC6
+# Since 2026-12-16: fragments, pings from outside and ESP at the IPv6 firewall.
+check "ping the outside host with 3000 bytes (IPv6 fragments both ways)" $NS ping -6 -c 3 -W 2 -s 3000 $H6
+measure "128 datagrams of 4000 bytes from 16 LAN addresses, in IPv6 fragments both ways" \
+    $NS python3 "$TMP/blast.py" bigudp $H6 5202 4000 8 $SRC6
+measure "32 datagrams of 60000 bytes, 41 fragments each, IPv6" \
+    $NS python3 "$TMP/blast.py" bigudp $H6 5202 60000 2 $SRC6
+refused "a ping from outside to a LAN host is dropped" $OUT ping -6 -c 2 -W 1 $L6::10
+check "and answered where a rule opens it (in allow icmp to $L6::20)" $OUT ping -6 -c 2 -W 2 $L6::20
+# ESP: a raw socket each side (the kernel has no state for it and says nothing itself).
+esp() {  # FROM_NS FROM_ADDR TO_NS TO_ADDR: one ESP packet, and its answer
+    $3 python3 -c "
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 50); s.bind(('$4', 0)); s.settimeout(3)
+try:
+    d, a = s.recvfrom(200)
+    if d[:4] == bytes([0, 0, 0x12, 0x34]): s.sendto(bytes([0, 0, 0x56, 0x78]) + d[4:], (a[0], 0))
+except OSError: pass" &
+    local srv=$!
+    sleep 0.5
+    $1 python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 50); s.bind(('$2', 0)); s.settimeout(2)
+s.sendto(bytes([0, 0, 0x12, 0x34]) + bytes(28), ('$4', 0))
+try:
+    d, a = s.recvfrom(200)
+    sys.exit(0 if d[:4] == bytes([0, 0, 0x56, 0x78]) and a[0] == '$4' else 1)
+except OSError: sys.exit(1)"
+    local rc=$?
+    wait $srv 2>/dev/null
+    return $rc
+}
+check "ESP from a LAN host to the outside host, and its answer" esp "$NS" $L6::21 "$OUT" $H6
+refused "ESP from outside to a LAN host is dropped" esp "$OUT" $H6 "$NS" $L6::22
+check "and passes where a rule opens it (in allow esp to $L6::20)" esp "$OUT" $H6 "$NS" $L6::20
 expect "allow rule opens port 2222 from outside" "$H6 $L6::10" inbound out $L6::10 2222 :: 2222
 refused "other ports stay closed" inbound out $L6::10 2224 :: 2224
 
@@ -516,7 +563,8 @@ else fail "ends from outside not believed: ${DOUBT:-0}, where 3 forged resets we
 if [ "${SERVICE:-0}" = 1 ]; then
     grep -q "Deactivated successfully" "$TMP/router.log" && ok "the service stopped cleanly, after $(( $(date +%s) - $(date -d "$SINCE" +%s) )) s under a watchdog of $(sed -n 's/^WatchdogSec=//p' "$UNITFILE") s" \
         || { fail "the service stopped cleanly"; grep -iE "natrouter-live-test|fatal|EAL" "$TMP/router.log" | tail -5 | sed 's/^/        /'; }
-    if grep -iE "not permitted|permission denied" "$TMP/router.log" >"$TMP/refused"; then
+    # (As a user the router cannot choose the processor of an interrupt, and says so: that one is expected.)
+    if grep -iE "not permitted|permission denied" "$TMP/router.log" | { [ "${USERSVC:-0}" = 1 ] && grep -v "interrupt" || cat; } >"$TMP/refused"; [ -s "$TMP/refused" ]; then
         fail "something the router asked for was refused:"; sed 's/^/        /' "$TMP/refused"
     else ok "nothing the router asked for was refused"; fi
 fi

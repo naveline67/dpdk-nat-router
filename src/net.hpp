@@ -13,6 +13,10 @@ namespace nr {
 
 enum Side : uint8_t { LAN = 0, WAN = 1 };
 enum Proto : uint8_t { P_TCP = 0, P_UDP = 1, P_ICMP = 2, P_COUNT = 3 };
+// Two more that only the IPv6 firewall follows (worker6.cpp), and that no
+// table of NAT is ever indexed with: ESP, and any other protocol, which a
+// flow then names by its number (Flow6Key::zero[0]). Neither has ports.
+constexpr Proto P_ESP = static_cast<Proto>(4), P_OTHER = static_cast<Proto>(5);
 // How many uplinks (WAN networks) the router can have.
 constexpr unsigned MAX_WAN = 4;
 // How many ports it can use, LAN and WAN together.
@@ -28,6 +32,13 @@ enum : unsigned {
     ICMP_TYPE = 0, ICMP_CSUM = 2, ICMP_ID = 4,  // the same three offsets hold for ICMPv6
     V6_PLEN = 4, V6_NH = 6, V6_HLIM = 7, V6_SRC = 8, V6_DST = 24, V6_HDR = 40,
 };
+// IPv6 extension headers the router reads past (worker6.cpp, ext6_in). The
+// system headers have names for them; these are here for is_ext6.
+enum : uint8_t { X6_HOP = 0, X6_ROUTING = 43, X6_FRAGMENT = 44, X6_ESP = 50, X6_DSTOPTS = 60 };
+// Is it one of the four the router walks through to find what a packet carries?
+static inline bool is_ext6(uint8_t nh) {
+    return nh <= X6_DSTOPTS && ((1ull << X6_HOP | 1ull << X6_ROUTING | 1ull << X6_FRAGMENT | 1ull << X6_DSTOPTS) >> nh & 1);
+}
 // ICMPv6 message types (named I6_* because the system headers own ICMP6_* and ND_*).
 enum : uint8_t {
     I6_UNREACH = 1, I6_TOO_BIG = 2, I6_TIME_EXCEEDED = 3, I6_PARAM = 4,

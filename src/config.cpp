@@ -547,7 +547,8 @@ static bool parse_uplink(const char* v, Config& c, std::string& err) {
         else if (k == "weight") { ok = parse_u32(x, n) && n >= 1 && n <= 1000; if (ok) u->weight = static_cast<uint16_t>(n); }
         else if (k == "up") ok = parse_mbit(x, u->shape_bps[WAN]);
         else if (k == "down") ok = parse_mbit(x, u->shape_bps[LAN]);
-        else if (k == "ip6") ok = parse_cidr6(x, u->ip6, u->plen6);
+        else if (k == "ip6" && val == "auto") { ok = u->ip6_auto = true; u->ip6 = In6{}; u->plen6 = 0; }
+        else if (k == "ip6") { ok = parse_cidr6(x, u->ip6, u->plen6); u->ip6_auto = false; }
         else if (k == "gw6") { ok = parse_ip6(x, u->gw6) && !u->gw6.multicast(); u->gw6_auto = false; }
         else { err = "unknown key: " + k; return false; }  // the key alone: its value may be a credential under a mistyped name
         if (!ok) { err = "bad value: " + t[i]; return false; }
@@ -848,7 +849,11 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         else return bad("auto, on or off");
         break;
     case LANIP6: if (!parse_lan6(v, c.lan[0])) return bad(); break;
-    case WANIP6: if (!parse_cidr6(v, wan->ip6, wan->plen6)) return bad(); break;
+    case WANIP6:
+        if (std::string(v) == "auto") { wan->ip6_auto = true; wan->ip6 = In6{}; wan->plen6 = 0; break; }
+        if (!parse_cidr6(v, wan->ip6, wan->plen6)) return bad();
+        wan->ip6_auto = false;
+        break;
     case GW6:
         if (std::string(v) == "auto") { wan->gw6_auto = true; wan->gw6 = In6{}; break; }
         if (!parse_ip6(v, wan->gw6) || wan->gw6.multicast()) return bad();
@@ -1196,7 +1201,7 @@ bool parse_args(int argc, char** argv, Config& c) {
             }
         if (!u.nat_ip) c.wan[i].nat_ip = u.ip;
         if (u.dhcp6 && u.gw6.zero()) c.wan[i].gw6_auto = true;
-        c.dyn = c.dyn || u.dhcp || u.dhcp6 || c.wan[i].gw6_auto;
+        c.dyn = c.dyn || u.dhcp || u.dhcp6 || c.wan[i].gw6_auto || u.ip6_auto;
     }
     if (c.idle_intr == Config::INTR_ON && !c.idle_sleep_us) {
         std::fprintf(stderr, "--idle-interrupt on with --idle-sleep 0: an lcore that never stops polling waits for nothing\n");
@@ -1233,11 +1238,11 @@ bool parse_args(int argc, char** argv, Config& c) {
     for (unsigned i = 0; i < c.nwan; i++) {
         const Uplink& u = c.wan[i];
         const bool has6 = !u.gw6.zero() || u.gw6_auto;
-        if (!c.v6 && (u.plen6 || has6)) {
+        if (!c.v6 && (u.plen6 || u.ip6_auto || has6)) {
             std::fprintf(stderr, "--wan-ip6, --wan-gw6 and --wan-dhcp6 need an IPv6 prefix on the LAN (--lan-ip6 or --lan-net)\n");
             return false;
         }
-        if (!has6 && u.plen6) {
+        if (!has6 && (u.plen6 || u.ip6_auto)) {
             std::fprintf(stderr, "uplink %s: an IPv6 address needs an IPv6 gateway\n", u.name.c_str());
             return false;
         }
@@ -1252,6 +1257,10 @@ bool parse_args(int argc, char** argv, Config& c) {
             return false;
         }
         if (u.gw6_auto) continue;
+        if (u.ip6_auto && !u.gw6.link_local()) {
+            std::fprintf(stderr, "uplink %s: with --wan-ip6 auto the gateway is link-local, or learnt too (--wan-gw6 auto)\n", u.name.c_str());
+            return false;
+        }
         if (!u.gw6.link_local() && !u.has6(u.gw6)) {
             std::fprintf(stderr, "--wan-gw6 must be link-local or inside the --wan-ip6 prefix\n");
             return false;

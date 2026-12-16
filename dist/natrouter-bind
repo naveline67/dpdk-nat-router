@@ -5,8 +5,14 @@
 #   natrouter-bind bind    [CONFIG]   bind them to vfio-pci (the service does this before each start)
 #   natrouter-bind release [CONFIG]   give them back to their kernel driver
 #   natrouter-bind status  [CONFIG]   show which driver holds each of them
+#   natrouter-bind own USER [CONFIG]  give USER the VFIO device of each of them
 #
 # CONFIG defaults to /etc/natrouter/natrouter.conf.
+#
+# "own" is for a router that does not run as root (the drop-in
+# natrouter-user.conf): a device on vfio-pci is driven through the character
+# device of its IOMMU group, /dev/vfio/N, which root alone may open until
+# this hands it to the user. Whoever opens it has every device of the group.
 #
 # "bind" refuses a device whose interface carries a default route of this
 # machine: binding it cuts the machine off the network. Where that is what
@@ -15,18 +21,28 @@
 # /etc/natrouter/environment.
 #
 # Variables: NATROUTER_ALLOW_DEFAULT_ROUTE (above), NATROUTER_DPDK_DRIVER
-# (default vfio-pci), NATROUTER_SYSFS (default /sys; for the tests).
+# (default vfio-pci), NATROUTER_SYSFS (default /sys) and NATROUTER_DEV
+# (default /dev), both for the tests.
 set -u
 export LC_ALL=C
 
 SYS=${NATROUTER_SYSFS:-/sys}
 DRIVER=${NATROUTER_DPDK_DRIVER:-vfio-pci}
 
-usage() { sed -n '2,18s/^# \{0,1\}//p' "$0"; }
+DEVDIR=${NATROUTER_DEV:-/dev}
+
+usage() { sed -n '2,25s/^# \{0,1\}//p' "$0"; }
 die() { echo "natrouter-bind: $*" >&2; exit 1; }
 
+OWNER=
 case "${1:-}" in
     bind|release|status) ACTION=$1 ;;
+    own)
+        ACTION=$1
+        OWNER=${2:-}
+        [ -n "$OWNER" ] || { usage >&2; exit 2; }
+        id -u "$OWNER" >/dev/null 2>&1 || die "own: there is no user $OWNER"
+        shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -111,6 +127,25 @@ for dev in $DEVS; do
             echo "$dev: ${cur:-no driver} -> $DRIVER"
         else
             echo "natrouter-bind: $dev: still on ${now:-no driver} after asking for $DRIVER (is the IOMMU on?)" >&2
+            rc=1
+        fi
+        ;;
+    own)
+        if [ "$cur" != "$DRIVER" ]; then
+            echo "natrouter-bind: $dev: on ${cur:-no driver}, not on $DRIVER: it has no VFIO device to give" >&2
+            rc=1
+            continue
+        fi
+        grp=
+        [ -e "$SYS/bus/pci/devices/$dev/iommu_group" ] && grp=$(basename "$(readlink -f "$SYS/bus/pci/devices/$dev/iommu_group")")
+        if [ -z "$grp" ] || [ ! -e "$DEVDIR/vfio/$grp" ]; then
+            echo "natrouter-bind: $dev: no IOMMU group device ($DEVDIR/vfio/${grp:-?}); without an IOMMU the router runs as root only" >&2
+            rc=1
+            continue
+        fi
+        if chown "$OWNER" "$DEVDIR/vfio/$grp" && chmod 600 "$DEVDIR/vfio/$grp"; then
+            echo "$dev: $DEVDIR/vfio/$grp is $OWNER's"
+        else
             rc=1
         fi
         ;;

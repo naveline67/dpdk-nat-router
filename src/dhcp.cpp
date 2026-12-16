@@ -205,6 +205,11 @@ void Worker::dyn_tick(uint64_t now) {
     if (!c.v6) return;
     const Uplink& u6 = c.wan[c.up6];
     if (u6.dhcp6) dhcp6_run();
+    if (d.ip6_until && now >= d.ip6_until) {
+        sh_.events.say("uplink %s: the prefix of its IPv6 address %s is no longer advertised, the address is gone", u6.name.c_str(),
+                       Ip6Text(u6.ip6).s);
+        wan6_set(In6{}, 0, 0);
+    }
     if (!u6.gw6_auto) return;
     // The gateway is the router that advertises itself: forgotten when it
     // has not done so for the lifetime it gave, asked for while unknown.
@@ -278,11 +283,16 @@ void Worker::status_update() {
                           Ip4Text(u.ip).s, __builtin_popcount(u.mask), Ip4Text(u.gw).s, LifeText(dyn_->v4[i].lease_s).s);
     }
     const Uplink& u6 = c.wan[c.up6];
-    if (c.v6 && (u6.dhcp6 || u6.gw6_auto)) {
-        char pfx[80] = "", gw[80];
+    if (c.v6 && (u6.dhcp6 || u6.gw6_auto || u6.ip6_auto)) {
+        char pfx[160] = "", gw[80];
         const Dhcp6& d = dyn_->v6;
         if (u6.dhcp6 && d.plen) std::snprintf(pfx, sizeof pfx, "prefix %s/%u (DHCPv6), ", Ip6Text(d.prefix).s, d.plen);
         else if (u6.dhcp6) std::snprintf(pfx, sizeof pfx, "no prefix yet (DHCPv6), ");
+        if (u6.ip6_auto) {
+            const size_t at = std::strlen(pfx);
+            if (u6.plen6) std::snprintf(pfx + at, sizeof pfx - at, "address %s (advertised prefix), ", Ip6Text(u6.ip6).s);
+            else std::snprintf(pfx + at, sizeof pfx - at, "no address yet (advertised prefix), ");
+        }
         if (u6.gw6.zero()) std::snprintf(gw, sizeof gw, "no IPv6 gateway yet");
         else std::snprintf(gw, sizeof gw, "IPv6 gateway %s", Ip6Text(u6.gw6).s);
         std::snprintf(sh_.status6, sizeof sh_.status6, "%s %s%s", u6.name.c_str(), pfx, gw);
@@ -722,10 +732,19 @@ void Worker::ra_in(rte_mbuf* m) {
     const Freed done{m};
     const unsigned up = m->vlan_tci;
     Pkt6 p;
-    if (!c.v6 || up != c.up6 || !c.wan[up].gw6_auto || !parse6(m, p) || p.l4_len < 16 || p.l4[ICMP_TYPE] != I6_RA) return;
+    if (!c.v6 || up != c.up6 || !(c.wan[up].gw6_auto || c.wan[up].ip6_auto) || !parse6(m, p) || p.l4_len < 16 ||
+        p.l4[ICMP_TYPE] != I6_RA)
+        return;
     const Uplink& u = c.wan[up];
     const In6 src = ld6(p.ip + V6_SRC);
     if (!src.link_local()) return;
+    if (!u.gw6_auto) {
+        // The gateway is given: only the address is to be made, from what
+        // that router advertises (any router of the link when the gateway
+        // was given by a global address, which no advertisement comes from).
+        if (!u.gw6.link_local() || u.gw6 == src) ra_prefix(p);
+        return;
+    }
     const uint16_t life = be16(p.l4 + 6);
     if (!life) {
         if (u.gw6 == src) {
@@ -735,6 +754,7 @@ void Worker::ra_in(rte_mbuf* m) {
         return;
     }
     if (!u.gw6.zero() && !(u.gw6 == src)) return;  // another router of the link: the one in use stays
+    if (u.ip6_auto) ra_prefix(p);
     for (unsigned o = 16; o + 8 <= p.l4_len;) {  // its link-layer address, when it gives it
         const unsigned len = p.l4[o + 1] * 8u;
         if (!len || o + len > p.l4_len) break;
@@ -749,6 +769,69 @@ void Worker::ra_in(rte_mbuf* m) {
     if (u.gw6.zero()) {
         sh_.events.say("uplink %s: IPv6 gateway %s, from its router advertisement", u.name.c_str(), Ip6Text(src).s);
         gw6_set(src);
+    }
+}
+
+// Writes the IPv6 address of the uplink that makes it from an advertised
+// prefix, or takes it away (plen 0).
+void Worker::wan6_set(const In6& ip, uint8_t plen, uint64_t until) {
+    Uplink& u = sh_.cfg.wan[sh_.cfg.up6];
+    dyn_->ip6_until = until;
+    if (u.plen6 == plen && u.ip6 == ip) return;
+    sh_.change(id, [&] {
+        u.ip6 = ip;
+        u.plen6 = plen;
+    });
+    sync();
+    status_update();
+}
+
+// The prefixes of a router advertisement that the uplink may make its
+// address from (RFC 4862, 5.5.3): a /64 with the "autonomous" flag, and the
+// address is that prefix followed by the interface identifier the
+// link-local address has, the one of the port's hardware address. The first
+// such prefix is taken and kept; another one is looked at when that one has
+// ended. With the "on-link" flag the hosts of the prefix are neighbours;
+// without it everything goes through the gateway.
+//
+// A lifetime is taken as the router gives it when it is longer than what is
+// left or than two hours; a shorter one cuts what is left to two hours and
+// no further, so that one forged advertisement does not take the address
+// away at once (the same paragraph of RFC 4862).
+//
+// Not done: the check that nobody else on the link has the address
+// (duplicate address detection). The identifier is the hardware address of
+// the port, which nobody else has unless it was copied from a box that is
+// still plugged in.
+void Worker::ra_prefix(const Pkt6& p) {
+    const Config& c = sh_.cfg;
+    const Uplink& u = c.wan[c.up6];
+    Dyn& d = *dyn_;
+    for (unsigned o = 16; o + 8 <= p.l4_len;) {
+        const unsigned len = p.l4[o + 1] * 8u;
+        if (!len || o + len > p.l4_len) break;
+        const uint8_t* x = p.l4 + o;
+        o += len;
+        if (x[0] != 3 || len != 32 || x[2] != 64 || !(x[3] & 0x40)) continue;
+        const uint32_t valid = be32(x + 4), pref = be32(x + 8);
+        In6 a;
+        std::memcpy(a.b, x + 16, 8);
+        std::memcpy(a.b + 8, sh_.ll6[u.port].b + 8, 8);
+        if (pref > valid || a.link_local() || a.multicast() || !(a.b[0] | a.b[1] | a.b[2] | a.b[3] | a.b[4] | a.b[5] | a.b[6] | a.b[7]))
+            continue;
+        if (c.on_lan6(a)) continue;  // a prefix of the LAN is not the uplink's as well
+        const uint8_t plen = x[3] & 0x80 ? 64 : 128;
+        if (u.plen6 && !in6_match(a, u.ip6, 64)) continue;  // it has one: that one stays
+        const uint64_t until = after(now_, valid), two_hours = now_ + 7200000;
+        if (!u.plen6) {
+            if (!valid) continue;
+            sh_.events.say("uplink %s: IPv6 address %s, from the prefix its router advertises, valid %s", u.name.c_str(),
+                           Ip6Text(a).s, LifeText(valid).s);
+            return wan6_set(a, plen, until);
+        }
+        if (until >= d.ip6_until || until >= two_hours) return wan6_set(a, plen, until);
+        if (d.ip6_until > two_hours) return wan6_set(a, plen, two_hours);
+        return;
     }
 }
 
