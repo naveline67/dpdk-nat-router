@@ -153,16 +153,16 @@ void Worker::lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic) {
 
 // The same for IPv6; ip6_in checked the source and the destination.
 void Worker::lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic) {
-    if (p.nh == IPPROTO_FRAGMENT) return drop(m, st.frag);
     Flow6 f;
-    if (!flow6_of(p, LAN, f, true)) return drop(m, st.unsupported);
+    if (!lan6_key(p, f)) return drop(m, st.unsupported);
     const In6 dst = ld6(p.ip + V6_DST);
     if (f.err && !(f.k.remote == dst)) return drop(m, st.unsupported);  // an error goes to the sender of what it quotes
-    const bool ports = f.k.proto != P_ICMP;
+    const bool ports = f.k.proto <= P_UDP;
     const unsigned owner = sh_.steer.owner6(f.k.inside, f.k.remote, ports ? f.k.inside_port : 0, ports ? f.k.remote_port : 0);
-    if (from_nic && !f.err && ports && sh_.steer.v6_nic[port_of(m, LAN)] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
+    if (from_nic && !is_ext6(p.ip[V6_NH]) && !f.err && ports && sh_.steer.v6_nic[port_of(m, LAN)] && (m->ol_flags & RTE_MBUF_F_RX_RSS_HASH) &&
         sh_.steer.queue_of(LAN, m->hash.rss) != owner)
         st.rss_mismatch++;
+    if (first6_) frags6_.first(*first6_, now_).owner = static_cast<uint8_t>(owner);
     if (owner != id) return pass(owner, m, LAN, from_nic);
     if (p.ip[V6_HLIM] <= 1) {
         icmp6_error(m, p, LAN, I6_TIME_EXCEEDED, 0);
@@ -176,6 +176,7 @@ void Worker::lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic) {
         if (!s) return;
         lan_touch(*s, p.l4);
     }
+    if (first6_) frag6_accepted();
     p.ip[V6_HLIM]--;
     st.lan_fwd++;
     m->vlan_tci = static_cast<uint16_t>(to);
@@ -189,8 +190,9 @@ static bool tcp_opens(uint8_t flags) { return (flags & (TCP_SYN | TCP_ACK)) == T
 // been read, at the end of this round (lan_retry). False when it has to be
 // judged now: the rings have been read, or there is no room. (Nor a first
 // fragment: what is remembered of its datagram is being written.)
-bool Worker::lan_later(rte_mbuf* m) {
-    if (lan_final_ || first_frag_ || nlheld_ >= LAN_HOLD) return false;
+bool Worker::lan_later(rte_mbuf* m, bool fragment6) {
+    if (lan_final_ || first_frag_ || first6_ || nlheld_ >= LAN_HOLD) return false;
+    lheld_from_[nlheld_] = fragment6 ? ring_from_ : UINT_MAX;
     lheld_[nlheld_++] = m;
     return true;
 }
@@ -281,6 +283,7 @@ void Worker::lan_note(const Flow6Key& k, uint8_t tcp_flags) {
     r.inside_port = ports ? k.remote_port : k.inside_port;  // echo: both halves under the identifier
     r.remote_port = ports ? k.inside_port : 0;
     r.proto = k.proto;
+    r.zero[0] = k.zero[0];  // protocol number for P_OTHER
     const unsigned peer = is_mapped(r.inside) ? sh_.steer.inside(v4_of(r.inside), ports ? r.inside_port : 0)
                                               : sh_.steer.owner6(r.inside, r.remote, ports ? r.inside_port : 0, ports ? r.remote_port : 0);
     if (peer == id) return lan_noted(r, tcp_flags);
@@ -351,8 +354,12 @@ void Worker::lan_retry(uint64_t now) {
     nlheld_ = 0;
     lan_final_ = true;
     for (unsigned i = 0; i < n; i++) {
-        if (rte_pktmbuf_mtod(go[i], rte_ether_hdr*)->ether_type == BE_IPV6) ip6_in(go[i], LAN);
-        else ip4_in(go[i], LAN);
+        if (rte_pktmbuf_mtod(go[i], rte_ether_hdr*)->ether_type == BE_IPV6) {
+            const bool fragment = lheld_from_[i] != UINT_MAX;
+            if (fragment) ring_from_ = lheld_from_[i];
+            ip6_in(go[i], LAN, fragment && ring_from_ == id);
+            ring_from_ = id;
+        } else ip4_in(go[i], LAN);
     }
     lan_final_ = false;
 }

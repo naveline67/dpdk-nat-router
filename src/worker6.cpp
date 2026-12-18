@@ -16,7 +16,6 @@ namespace {
 constexpr unsigned ETH = sizeof(rte_ether_hdr);
 constexpr rte_be16_t BE_IPV6 = RTE_BE16(RTE_ETHER_TYPE_IPV6);
 constexpr unsigned IPV6_MIN_MTU = 1280;
-constexpr uint16_t RA_LIFETIME_S = 1800;
 const In6 ALL_NODES{{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
 const rte_ether_addr ALL_NODES_MAC{{0x33, 0x33, 0, 0, 0, 1}};
 
@@ -40,14 +39,52 @@ bool Worker::parse6(rte_mbuf* m, Pkt6& p) const {
     return true;
 }
 
+// A quote can end before the original payload does. Never cross either boundary.
+template<class Byte>
+static bool walk6(Byte*& at, const uint8_t* end, uint8_t& nh, uint16_t& off, rte_be32_t& id) {
+    bool frag = false;
+    for (unsigned n = 0; is_ext6(nh); n++) {
+        if (n == 8 || end - at < 8) return false;
+        if (nh == X6_FRAGMENT) {
+            if (frag) return false;
+            frag = true;
+            off = rte_be_to_cpu_16(ld16(at + 2));
+            id = ld32(at + 4);
+            nh = at[0];
+            at += 8;
+            if (off & 0xfff8) break;  // not the first: what follows is the middle of something
+            continue;
+        }
+        if ((nh == X6_HOP && n) || (nh == X6_ROUTING && at[2] <= 1)) return false;
+        const unsigned len = (at[1] + 1u) * 8;
+        if (end - at < len) return false;
+        nh = at[0];
+        at += len;
+    }
+    return true;
+}
+
+// Keep the variable-length quote walk and its scratch space off the common path.
+struct Quote6 { const uint8_t* l4; uint8_t nh; };
+
+[[gnu::cold, gnu::noinline]]
+static Quote6 quoted6(const uint8_t* ip, unsigned available) {
+    const auto* l4 = ip + V6_HDR;
+    const auto* end = l4 + RTE_MIN(available, static_cast<unsigned>(rte_be_to_cpu_16(ld16(ip + V6_PLEN))));
+    uint8_t nh = ip[V6_NH];
+    uint16_t off = 0;
+    rte_be32_t fragment_id;
+    if (!walk6(l4, end, nh, off, fragment_id) || (off & 0xfff8) || end - l4 < 8) return {};
+    return {l4, nh};
+}
+
 // Extracts the flow a packet belongs to, always written from the inside
 // host's point of view. For an ICMPv6 error the flow is the one of the quoted
 // packet, which travelled in the opposite direction.
 //
 // p is what the packet carries behind its extension headers, when it has
-// some (ext6_in); a quoted packet is read without them, and one that has
-// some belongs to no flow.
-bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) const {
+// some (ext6_in). A quote must contain the start of the transport header.
+inline bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) const {
     std::memset(&f, 0, sizeof f);
     const uint8_t* ip = p.ip;
     const uint8_t* l4 = p.l4;
@@ -61,8 +98,10 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) con
             ip = l4 + 8;
             if ((ip[0] >> 4) != 6) return false;
             if (side == LAN && !(ld6(ip + V6_DST) == ld6(p.ip + V6_SRC))) return false;
-            l4 = ip + V6_HDR;
-            nh = ip[V6_NH];
+            const auto quote = quoted6(ip, p.l4_len - 8 - V6_HDR);
+            if (!quote.l4) return false;
+            l4 = quote.l4;
+            nh = quote.nh;
             from_inside = !from_inside;
             f.err = true;
             type = l4[ICMP_TYPE];  // read as one only when the quoted packet is ICMPv6 too
@@ -93,15 +132,15 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) con
         return true;
     default:
         // Anything else is followed by its two addresses and its number: ESP
-        // above all, whose two directions have nothing else in common. Not
-        // between LAN networks, and never an extension header taken for a
-        // protocol (one the walk stopped at, or one in a quoted packet).
-        if (between_lans || is_ext6(nh) || nh == IPPROTO_NONE) return false;
+        // above all, whose two directions have nothing else in common.
+        if (is_ext6(nh) || nh == IPPROTO_NONE) return false;
         f.k.proto = nh == X6_ESP ? P_ESP : P_OTHER;
         if (nh != X6_ESP) f.k.zero[0] = nh;
         return true;
     }
 }
+
+bool Worker::lan6_key(const Pkt6& p, Flow6& f) const { return flow6_of(p, LAN, f, true); }
 
 // A packet to an address of the router that is not ICMPv6: the answer of a
 // DHCPv6 server to the client (dhcp.cpp), or nothing the router listens to.
@@ -196,42 +235,27 @@ inline void Worker::fw6_flow(rte_mbuf* m, const Pkt6& p, Side side, bool from_ni
 // accepted the first. Nothing is reassembled. A packet with a fragment
 // header that is the whole of its datagram (offset 0, nothing to follow) is
 // not a fragment.
-void Worker::ext6_in(rte_mbuf* m, Pkt6& p, Side side, bool from_nic) {
-    const uint8_t* const end = p.l4 + p.l4_len;
-    uint8_t* at = p.l4;
-    uint8_t nh = p.nh;
-    bool frag = false;
-    uint16_t off = 0;  // of the fragment header: the offset in units of 8, then the "more" bit
+void Worker::ext6_in(rte_mbuf* m, Pkt6& p, Side side, bool from_nic, int to) {
+    const uint8_t* end = p.l4 + p.l4_len;
+    uint16_t off = 0;
     Frag6Key k{};
-    for (unsigned n = 0; is_ext6(nh); n++) {
-        if (n == 8 || at + 8 > end) return drop(m, st.unsupported);
-        if (nh == X6_FRAGMENT) {
-            if (frag) return drop(m, st.unsupported);
-            frag = true;
-            off = rte_be_to_cpu_16(ld16(at + 2));
-            k.id = ld32(at + 4);
-            nh = at[0];
-            at += 8;
-            if (off & 0xfff8) break;  // not the first: what follows is the middle of something
-            continue;
-        }
-        if ((nh == X6_HOP && n) || (nh == X6_ROUTING && at[2] <= 1)) return drop(m, st.unsupported);
-        const unsigned len = (at[1] + 1u) * 8;
-        if (at + len > end) return drop(m, st.unsupported);
-        nh = at[0];
-        at += len;
-    }
-    p.nh = nh;
-    p.l4 = at;
-    p.l4_len = static_cast<unsigned>(end - at);
-    if (!frag || !(off & 0xfff9)) return fw6_flow(m, p, side, from_nic, false);
+    if (!walk6(p.l4, end, p.nh, off, k.id)) return drop(m, st.unsupported);
+    p.l4_len = static_cast<unsigned>(end - p.l4);
+    auto judge = [&] {
+        if (to >= 0) lan6(m, p, static_cast<unsigned>(to), from_nic);
+        else fw6_flow(m, p, side, from_nic, false);
+    };
+    if (!(off & 0xfff9)) return judge();
+    // Read pending LAN flow notes before judging the first fragment. Defer
+    // the later pieces with it so the datagram stays in receive order.
+    if (to >= 0 && lan_later(m, true)) return;
     k.src = ld6(p.ip + V6_SRC);
     k.dst = ld6(p.ip + V6_DST);
     k.side = static_cast<uint8_t>(link_of(side, m->vlan_tci));
     if (off & 0xfff8) return frag6_later(m, p, k, side, from_nic);
     first6_ = &k;
     frag_from_ = ring_from_;  // who handed it over, when another worker did: the one to tell when it is accepted
-    fw6_flow(m, p, side, from_nic, false);
+    judge();
     first6_ = nullptr;
     if (unlikely(nfheld_)) frag6_release(k);  // the fragments that came before it go right behind it
 }
@@ -255,6 +279,16 @@ void Worker::frag6_later(rte_mbuf* m, const Pkt6& p, const Frag6Key& k, Side sid
     Frag6Entry* e = frags6_.find(k, now_);
     if (e && e->translated) {
         st.frag_fwd++;
+        if (side == LAN && sh_.cfg.lan_routing) {
+            const int to = sh_.cfg.lan_of6(k.dst);
+            if (to >= 0) {
+                if (p.ip[V6_HLIM] <= 1) return drop(m, st.ttl);
+                p.ip[V6_HLIM]--;
+                st.lan_fwd++;
+                m->vlan_tci = static_cast<uint16_t>(to);
+                return emit6(m, LAN, k.dst, true);
+            }
+        }
         return forward6(m, p, side);
     }
     if (e && e->owner != id) return pass(e->owner, m, side, from_nic);
@@ -326,6 +360,7 @@ void Worker::ip6_in(rte_mbuf* m, Side side, bool from_nic) {
         if (dst.link_local()) return drop(m, st.not_for_us);
         if (const int to = c.lan_of6(dst); to >= 0) {
             if (!c.lan_routing || static_cast<unsigned>(to) == m->vlan_tci || c.lan_ip6(dst)) return drop(m, st.not_for_us);
+            if (is_ext6(p.nh)) return ext6_in(m, p, LAN, from_nic, to);
             return lan6(m, p, static_cast<unsigned>(to), from_nic);
         }
         // With jumbo frames on the LAN: a packet longer than the WAN link
@@ -381,6 +416,13 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
     In6 src = ld6(p.ip + V6_SRC);
     const unsigned ni = m->vlan_tci;  // the network the message came in on
     const Net& net = net_of(m, side);
+    if (side == WAN && c.wan[ni].ip6_auto && !sh_.checking6.zero() && p.l4_len >= 24 &&
+        (type == I6_NA || (type == I6_NS && src.zero())) && ld6(p.l4 + 8) == sh_.checking6) {
+        const auto& sender = rte_pktmbuf_mtod(m, rte_ether_hdr*)->src_addr;
+        if (rte_is_valid_assigned_ether_addr(&sender) &&
+            (type == I6_NA || !rte_is_same_ether_addr(&sender, &sh_.mac[net.port])))
+            sh_.duplicate6.store(true);
+    }
     // The link-layer address option of the given type, when present.
     auto lladdr = [&p](unsigned from, uint8_t want) -> const uint8_t* {
         for (unsigned o = from; o + 8 <= p.l4_len;) {
@@ -505,23 +547,26 @@ void Worker::icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type,
 // Neighbour solicitation to the solicited-node multicast address of target,
 // on one network of that side; or to the target itself at the one station
 // `to` (the holder of an address someone else claims, neigh.hpp).
-void Worker::send_ns(Side side, unsigned net, const In6& target, const rte_ether_addr* to) {
+bool Worker::send_ns(Side side, unsigned net, const In6& target, const rte_ether_addr* to, bool dad) {
     In6 dst{{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, target.b[13], target.b[14], target.b[15]}};
     rte_ether_addr dmac{{0x33, 0x33, 0xff, target.b[13], target.b[14], target.b[15]}};
     if (to) { dst = target; dmac = *to; }
     const unsigned port = sh_.cfg.net(side, net).port;
     rte_mbuf* m;
-    uint8_t* ic = icmp6_new(m, side, net, sh_.ll6[port], dst, dmac, 32);
-    if (!ic) return;
+    uint8_t* ic = icmp6_new(m, side, net, dad ? In6{} : sh_.ll6[port], dst, dmac, dad ? 24 : 32);
+    if (!ic) return false;
     ic[ICMP_TYPE] = I6_NS;
     put(ic + 8, target);
-    ic[24] = 1;  // option: our link-layer address
-    ic[25] = 1;
-    std::memcpy(ic + 26, sh_.mac[port].addr_bytes, RTE_ETHER_ADDR_LEN);
-    icmp6_seal(ic, 32);
+    if (!dad) {
+        ic[24] = 1;  // option: our link-layer address
+        ic[25] = 1;
+        std::memcpy(ic + 26, sh_.mac[port].addr_bytes, RTE_ETHER_ADDR_LEN);
+    }
+    icmp6_seal(ic, dad ? 24 : 32);
     st.ns_tx++;
     nd_prio(m, side);
     tx(side, m);
+    return true;
 }
 
 void Worker::send_na(Side side, unsigned net, const In6& target, const In6& dst, const rte_ether_addr& dmac,
@@ -559,8 +604,17 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
     // Not a default router for the hosts while it has no prefix for them, or
     // no router of its own to send their packets to (a gateway still to be learnt).
     if (!net.plen6 || c.wan[c.up6].gw6.zero()) lifetime = 0;
-    bool dns = !c.ra_dns.zero() && net.plen6;
-    unsigned len = 16 + 8 + 8 + (net.plen6 ? 32 : 0) + (old ? 32 : 0) + (dns ? 24 : 0);
+    const auto& policy = c.dns6(ni);
+    const auto& servers = policy.uplink ? c.provider_dns : policy.servers;
+    auto count = [](const Dns6& list) {
+        unsigned n = 0;
+        while (n < list.size() && !list[n].zero()) n++;
+        return n;
+    };
+    const unsigned active = count(servers);
+    const unsigned gone = policy.uplink && now_ < c.withdraw_until ? count(c.withdrawn_dns) : 0;
+    unsigned len = 32 + (net.plen6 ? 32 : 0) + (old ? 32 : 0) +
+                   (active ? 8 + 16 * active : 0) + (gone ? 8 + 16 * gone : 0);
     rte_mbuf* m;
     uint8_t* ic = icmp6_new(m, LAN, ni, sh_.ll6[net.port], ALL_NODES, ALL_NODES_MAC, len);
     if (!ic) return;
@@ -599,12 +653,16 @@ void Worker::send_ra(unsigned ni, uint16_t lifetime) {
         else prefix(net.ip6, net.plen6, left(net.valid6_ms, 2592000), left(net.pref6_ms, 604800));
     }
     if (old) prefix(net.old6, net.old_plen6, left(net.old6_until_ms, 7200), 0);
-    if (dns) {
-        o[0] = 25;  // recursive DNS server (RFC 8106)
-        o[1] = 3;
-        put<uint32_t>(o + 4, rte_cpu_to_be_32(dns_life));
-        put(o + 8, c.ra_dns);
-    }
+    auto rdnss = [&](const Dns6& list, unsigned n, uint32_t seconds) {
+        if (!n) return;
+        o[0] = 25;
+        o[1] = static_cast<uint8_t>(1 + 2 * n);
+        put<uint32_t>(o + 4, rte_cpu_to_be_32(seconds));
+        std::memcpy(o + 8, list.data(), 16 * n);
+        o += 8 + 16 * n;
+    };
+    rdnss(c.withdrawn_dns, gone, 0);
+    rdnss(servers, active, !net.plen6 ? 0 : policy.uplink ? left(c.dns_until, dns_life) : dns_life);
     icmp6_seal(ic, len);
     st.ra_tx++;
     tx(LAN, m);

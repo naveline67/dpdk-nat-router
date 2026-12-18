@@ -20,6 +20,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 
@@ -39,14 +40,14 @@ constexpr uint8_t TOS_CONTROL = 0xc0;  // DSCP CS6, network control: what a rout
 // DHCP: the fixed part of a message, then the magic cookie, then the options.
 constexpr unsigned BOOTP = 236, BOOTP_MIN = 300;
 constexpr uint32_t COOKIE = 0x63825363;
-enum : uint8_t { DISCOVER = 1, OFFER = 2, REQUEST = 3, ACK = 5, NAK = 6, RELEASE = 7 };
+enum : uint8_t { DISCOVER = 1, OFFER = 2, REQUEST = 3, DECLINE = 4, ACK = 5, NAK = 6, RELEASE = 7 };
 enum : uint8_t { O_MASK = 1, O_ROUTER = 3, O_DNS = 6, O_REQUESTED = 50, O_LEASE = 51, O_TYPE = 53, O_SERVER = 54, O_PARAMS = 55,
                  O_T1 = 58, O_T2 = 59, O_CLIENT_ID = 61, O_AUTH = 90 };
 constexpr uint64_t FOREVER = UINT64_MAX;
 
 // DHCPv6.
 enum : uint8_t { D6_SOLICIT = 1, D6_ADVERTISE = 2, D6_REQUEST = 3, D6_RENEW = 5, D6_REBIND = 6, D6_REPLY = 7, D6_RELEASE = 8 };
-enum : uint16_t { O6_CLIENTID = 1, O6_SERVERID = 2, O6_ORO = 6, O6_ELAPSED = 8, O6_STATUS = 13, O6_IA_PD = 25,
+enum : uint16_t { O6_CLIENTID = 1, O6_SERVERID = 2, O6_ORO = 6, O6_ELAPSED = 8, O6_STATUS = 13, O6_DNS = 23, O6_IA_PD = 25,
                   O6_IAPREFIX = 26 };
 constexpr uint32_t IAID = 1;  // the one prefix asked for
 const In6 ALL_DHCP_SERVERS{{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2}};
@@ -215,6 +216,19 @@ void Worker::dyn_tick(uint64_t now) {
     if (!c.v6) return;
     const Uplink& u6 = c.wan[c.up6];
     if (u6.dhcp6) dhcp6_run();
+    if (d.dad_end && now >= d.dad_end) {
+        const In6 a = sh_.checking6;
+        sh_.change(id, [&] { sh_.checking6 = {}; });
+        sync();
+        d.dad_end = 0;
+        if (sh_.duplicate6.load())
+            sh_.events.say("uplink %s: duplicate IPv6 address %s, not used", u6.name.c_str(), Ip6Text(a).s);
+        else if (now < d.dad_valid && sh_.link_state[u6.port].load() != 2 && !c.on_lan6(a)) {
+            sh_.events.say("uplink %s: IPv6 address %s, from the prefix its router advertises, valid %s", u6.name.c_str(),
+                           Ip6Text(a).s, LifeText(left_s(now, d.dad_valid)).s);
+            wan6_set(a, d.dad_plen, d.dad_valid);
+        }
+    }
     if (d.ip6_until && now >= d.ip6_until) {
         sh_.events.say("uplink %s: the prefix of its IPv6 address %s is no longer advertised, the address is gone", u6.name.c_str(),
                        Ip6Text(u6.ip6).s);
@@ -351,9 +365,51 @@ void Worker::wan4_set(unsigned up, rte_be32_t ip, rte_be32_t mask, rte_be32_t gw
 
 void Worker::dhcp4_start(unsigned up, uint64_t delay_ms) {
     Dhcp4& d = dyn_->v4[up];
+    sh_.checking4[up].store(0);
     d.state = Dhcp4::INIT;
     d.next = now_ + delay_ms;
     d.tries = 0;
+}
+
+// A tentative lease stays out of the configuration, lease file and NAT tables.
+// T1 and T2 are absolute deadlines. Both are zero for an unconfirmed saved lease.
+void Worker::dhcp4_check(unsigned up, const Lease4& lease, uint64_t t1, uint64_t t2) {
+    Dhcp4& d = dyn_->v4[up];
+    d.pending = lease;
+    d.pending_t1 = t1;
+    d.pending_t2 = t2;
+    if (lease.addr == d.addr) return dhcp4_bind(up);  // renewal
+    d.state = Dhcp4::PROBING;
+    d.next = now_ + 1000;
+    sh_.checking4[up].store(lease.addr);
+    if (!send_arp_req(WAN, up, lease.addr, nullptr, true)) dhcp4_start(up, 1000);
+}
+
+void Worker::dhcp4_bind(unsigned up) {
+    const Uplink& u = sh_.cfg.wan[up];
+    Dhcp4& d = dyn_->v4[up];
+    const Lease4& s = d.pending;
+    const bool changed = u.ip != s.addr || u.mask != s.mask || u.gw != s.gw;
+    d.addr = s.addr;
+    d.mask = s.mask;
+    d.gw = s.gw;
+    d.server = s.server;
+    d.lease_s = s.lease_s;
+    d.end = s.end;
+    d.t1 = d.pending_t1;
+    d.t2 = d.pending_t2;
+    std::memcpy(d.dns, s.dns, sizeof d.dns);
+    d.state = Dhcp4::BOUND;
+    if (changed && d.t1)
+        sh_.events.say("uplink %s: address %s/%d, gateway %s, by DHCP from %s, lease %s", u.name.c_str(), Ip4Text(s.addr).s,
+                       __builtin_popcount(s.mask), Ip4Text(s.gw).s, Ip4Text(s.server).s, LifeText(s.lease_s).s);
+    else if (!d.t1)
+        sh_.events.say("uplink %s: no DHCP server answers for %s/%d, gateway %s, the lease of the last run: used for what is "
+                       "left of it, %s", u.name.c_str(), Ip4Text(s.addr).s, __builtin_popcount(s.mask),
+                       Ip4Text(s.gw).s, LifeText(left_s(now_, s.end)).s);
+    if (changed) wan4_set(up, s.addr, s.mask, s.gw);
+    else status_update();
+    if (!d.t1) dhcp4_start(up, 0);
 }
 
 // The timers of one uplink.
@@ -386,6 +442,21 @@ void Worker::dhcp4_run(unsigned up) {
     // 4, 8, 16, 32 and then 64 seconds between two tries, a second more or less.
     auto backoff = [this](unsigned tries) { return (4000ull << RTE_MIN(tries, 4u)) - 1000 + rnd() % 2001; };
     switch (d.state) {
+    case Dhcp4::PROBING: {
+        const Lease4& s = d.pending;
+        if (now_ < d.next) return;
+        if (sh_.checking4[up].exchange(0) != s.addr) {
+            sh_.events.say("uplink %s: DHCP address %s already in use, declining", u.name.c_str(), Ip4Text(s.addr).s);
+            dhcp4_send(up, DECLINE);
+            status_update();
+            return dhcp4_start(up, 10000);
+        }
+        if (now_ >= s.end) {
+            status_update();
+            return dhcp4_start(up, 0);
+        }
+        return dhcp4_bind(up);
+    }
     case Dhcp4::OFF:
         return;
     case Dhcp4::INIT:
@@ -464,21 +535,8 @@ void Worker::dhcp4_saved(unsigned up) {
     bool usable = s.addr && s.gw && s.gw != s.addr && now_ < s.end;
     for (unsigned i = 0; i < c.nlan; i++)
         if (((c.lan[i].ip ^ s.addr) & c.lan[i].mask & s.mask) == 0) usable = false;
-    if (usable) {
-        d.addr = s.addr;
-        d.mask = s.mask;
-        d.gw = s.gw;
-        d.server = s.server;
-        d.lease_s = s.lease_s;
-        d.end = s.end;
-        std::memcpy(d.dns, s.dns, sizeof d.dns);
-        sh_.events.say("uplink %s: no DHCP server answers for %s/%d, gateway %s, the lease of the last run: used for what is "
-                       "left of it, %s", c.wan[up].name.c_str(), Ip4Text(s.addr).s, __builtin_popcount(s.mask),
-                       Ip4Text(s.gw).s, LifeText(left_s(now_, s.end)).s);
-        wan4_set(up, s.addr, s.mask, s.gw);
-    } else {
-        status_update();
-    }
+    if (usable) return dhcp4_check(up, s, 0, 0);
+    status_update();
     dhcp4_start(up, 0);
 }
 
@@ -490,7 +548,7 @@ bool Worker::dhcp4_send(unsigned up, uint8_t type) {
     const Uplink& u = sh_.cfg.wan[up];
     Dhcp4& d = dyn_->v4[up];
     const rte_ether_addr& mac = sh_.mac[u.port];
-    const bool release = type == RELEASE;
+    const bool release = type == RELEASE, decline = type == DECLINE;
     const bool renew = !release && d.state == Dhcp4::RENEWING, rebind = !release && d.state == Dhcp4::REBINDING;
     rte_ether_addr dmac;
     std::memset(&dmac, 0xff, sizeof dmac);
@@ -521,8 +579,12 @@ bool Worker::dhcp4_send(unsigned up, uint8_t type) {
     }
     if (type == DISCOVER && d.addr) add(O_REQUESTED, &d.addr, 4);  // the address it has: the same again, if possible
     if (type == REQUEST && (d.state == Dhcp4::REQUESTING || d.state == Dhcp4::REBOOT)) add(O_REQUESTED, &d.offer, 4);
+    if (decline) {
+        add(O_REQUESTED, &d.pending.addr, 4);
+        add(O_SERVER, &d.pending.server, 4);
+    }
     if (release || (type == REQUEST && d.state == Dhcp4::REQUESTING)) add(O_SERVER, &d.server, 4);
-    if (!release && !given(u.dhcp_opts, O_PARAMS)) {
+    if (!release && !decline && !given(u.dhcp_opts, O_PARAMS)) {
         static const uint8_t want[] = {O_MASK, O_ROUTER, O_DNS, 15, 28, O_LEASE, O_T1, O_T2};
         add(O_PARAMS, want, sizeof want);
     }
@@ -530,7 +592,7 @@ bool Worker::dhcp4_send(unsigned up, uint8_t type) {
     // (RFC 2131, table 5), and the proof of who it is when the provider
     // wants one in every message (RFC 3118).
     for (const DhcpOpt& o : u.dhcp_opts)
-        if (!release || o.code == O_CLIENT_ID || o.code == O_AUTH) add(static_cast<uint8_t>(o.code), o.data.data(), o.data.size());
+        if ((!release && !decline) || o.code == O_CLIENT_ID || o.code == O_AUTH) add(static_cast<uint8_t>(o.code), o.data.data(), o.data.size());
     opt[n++] = 255;
 
     const unsigned bootp = RTE_MAX(BOOTP + 4 + n, BOOTP_MIN), len = ETH + 20 + 8 + bootp;
@@ -563,7 +625,7 @@ bool Worker::dhcp4_send(unsigned up, uint8_t type) {
     b[1] = 1;  // Ethernet
     b[2] = RTE_ETHER_ADDR_LEN;
     w32(b + 4, d.xid);
-    w16(b + 8, static_cast<uint16_t>(RTE_MIN((now_ - d.since) / 1000, uint64_t{65535})));
+    if (!decline) w16(b + 8, static_cast<uint16_t>(RTE_MIN((now_ - d.since) / 1000, uint64_t{65535})));
     put(b + 12, sip);  // ciaddr: the address in use, when renewing it
     std::memcpy(b + 28, mac.addr_bytes, RTE_ETHER_ADDR_LEN);
     w32(b + BOOTP, COOKIE);
@@ -680,22 +742,8 @@ void Worker::dhcp4_in(rte_mbuf* m) {
         t1 = lease / 2;
         t2 = static_cast<uint32_t>(lease * 7ull / 8);
     }
-    const bool first = d.addr != yi || d.mask != mask || d.gw != gw;
-    d.addr = yi;
-    d.mask = mask;
-    d.gw = gw;
-    d.lease_s = lease;
-    std::memcpy(d.dns, dns, sizeof d.dns);
-    if (server) d.server = server;
-    d.t1 = after(now_, lease == UINT32_MAX ? lease : t1);
-    d.t2 = after(now_, lease == UINT32_MAX ? lease : t2);
-    d.end = after(now_, lease);
-    d.state = Dhcp4::BOUND;
-    if (first)
-        sh_.events.say("uplink %s: address %s/%d, gateway %s, by DHCP from %s, lease %s", u.name.c_str(), Ip4Text(yi).s,
-                       __builtin_popcount(mask), Ip4Text(gw).s, Ip4Text(d.server).s, LifeText(lease).s);
-    if (u.ip != yi || u.mask != mask || u.gw != gw) wan4_set(up, yi, mask, gw);
-    else status_update();
+    const Lease4 accepted{yi, mask, gw, server ? server : d.server, lease, after(now_, lease), {dns[0], dns[1], dns[2]}};
+    dhcp4_check(up, accepted, after(now_, lease == UINT32_MAX ? lease : t1), after(now_, lease == UINT32_MAX ? lease : t2));
 }
 
 // ---- IPv6: the gateway -------------------------------------------------------
@@ -823,11 +871,6 @@ void Worker::wan6_set(const In6& ip, uint8_t plen, uint64_t until) {
 // left or than two hours; a shorter one cuts what is left to two hours and
 // no further, so that one forged advertisement does not take the address
 // away at once (the same paragraph of RFC 4862).
-//
-// Not done: the check that nobody else on the link has the address
-// (duplicate address detection). The identifier is the hardware address of
-// the port, which nobody else has unless it was copied from a box that is
-// still plugged in.
 void Worker::ra_prefix(const Pkt6& p) {
     const Config& c = sh_.cfg;
     const Uplink& u = c.wan[c.up6];
@@ -849,10 +892,26 @@ void Worker::ra_prefix(const Pkt6& p) {
         if (u.plen6 && !in6_match(a, u.ip6, 64)) continue;  // it has one: that one stays
         const uint64_t until = after(now_, valid), two_hours = now_ + 7200000;
         if (!u.plen6) {
+            if (d.dad_end) {
+                if (a == sh_.checking6) d.dad_valid = until;
+                continue;
+            }
             if (!valid) continue;
-            sh_.events.say("uplink %s: IPv6 address %s, from the prefix its router advertises, valid %s", u.name.c_str(),
-                           Ip6Text(a).s, LifeText(valid).s);
-            return wan6_set(a, plen, until);
+            // RFC 4862 DAD: one NS from :: without a source MAC option.
+            sh_.change(id, [&] {
+                sh_.duplicate6.store(false);
+                sh_.checking6 = a;
+            });
+            sync();
+            if (!send_ns(WAN, c.up6, a, nullptr, true)) {
+                sh_.change(id, [&] { sh_.checking6 = {}; });
+                sync();
+                return;
+            }
+            d.dad_end = now_ + 1000;
+            d.dad_valid = until;
+            d.dad_plen = plen;
+            return;
         }
         if (until >= d.ip6_until || until >= two_hours) return wan6_set(a, plen, until);
         if (d.ip6_until > two_hours) return wan6_set(a, plen, two_hours);
@@ -865,7 +924,7 @@ void Worker::ra_prefix(const Pkt6& p) {
 // Gives the LAN networks that take their prefix from the provider the /64
 // each has in the delegated prefix, with the router at ::1, or takes it away
 // (plen 0). A network whose number does not fit in the prefix gets none.
-void Worker::pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s) {
+void Worker::pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s, Dns6 dns) {
     Config& c = sh_.cfg;
     bool moved = false, refresh = false;
     // RAs give lifetimes in whole seconds. Refresh before the last advertised
@@ -874,6 +933,18 @@ void Worker::pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t v
         return end < old_end || (end > old_end && old_end <= next_ra_ + 1000 && end > now_);
     };
     sh_.change(id, [&] {
+        if (dns != c.provider_dns) {
+            // Withdraw only addresses absent from the replacement list.
+            c.withdrawn_dns = {};
+            unsigned count = 0;
+            for (const auto& a : c.provider_dns)
+                if (!a.zero() && std::find(dns.begin(), dns.end(), a) == dns.end())
+                    c.withdrawn_dns[count++] = a;
+            c.withdraw_until = now_ + RA_LIFETIME_S * 1000ull;
+            c.provider_dns = dns;
+            for (unsigned i = 0; i < c.nlan; i++) refresh |= c.dns6(i).uplink;
+        }
+        c.dns_until = after(now_, valid_s);
         for (unsigned i = 0; i < c.nlan; i++) {
             Net& n = c.lan[i];
             if (!n.pd) continue;
@@ -1098,7 +1169,7 @@ void Worker::dhcp6_send(uint8_t type) {
     add(O6_ELAPSED, el, 2);
     if (type != D6_RELEASE && !given(u.dhcp6_opts, O6_ORO)) {  // a RELEASE asks for nothing
         uint8_t want[4];
-        w16(want, 23);  // DNS servers
+        w16(want, O6_DNS);  // DNS servers
         w16(want + 2, 24);  // search list
         add(O6_ORO, want, sizeof want);
     }
@@ -1177,6 +1248,7 @@ void Worker::dhcp6_in(rte_mbuf* m) {
     const uint8_t* server = nullptr;
     unsigned server_len = 0, status = 0, ia_status = 0;
     uint32_t t1 = 0, t2 = 0, pref = 0, valid = 0;
+    Dns6 dns{};
     In6 prefix{};
     uint8_t plen = 0;
     for (unsigned o = 4; o + 4 <= blen;) {
@@ -1186,7 +1258,13 @@ void Worker::dhcp6_in(rte_mbuf* m) {
         if (code == O6_CLIENTID) mine = len == duid_len && std::memcmp(v, duid, len) == 0;
         else if (code == O6_SERVERID && len >= 1 && len <= sizeof d.server_id) { server = v; server_len = len; }
         else if (code == O6_STATUS && len >= 2) status = be16(v);
-        else if (code == O6_IA_PD && len >= 12 && be32(v) == IAID) {
+        else if (code == O6_DNS && len % 16 == 0 && dns.front().zero()) {
+            unsigned n = 0;
+            for (unsigned j = 0; j < len && n < dns.size(); j += 16) {
+                const In6 a = ld6(v + j);
+                if (!a.zero() && !a.multicast() && !a.link_local()) dns[n++] = a;
+            }
+        } else if (code == O6_IA_PD && len >= 12 && be32(v) == IAID) {
             t1 = be32(v + 4);
             t2 = be32(v + 8);
             for (unsigned q = 12; q + 4 <= len;) {  // the options inside: the prefix, or why there is none
@@ -1282,7 +1360,7 @@ void Worker::dhcp6_in(rte_mbuf* m) {
     if (first)
         sh_.events.say("uplink %s: IPv6 prefix %s/%u delegated by DHCPv6, valid %s, preferred %s", u.name.c_str(),
                        Ip6Text(prefix).s, plen, LifeText(valid).s, LifeText(pref).s);
-    pd_set(prefix, plen, pref, valid);
+    pd_set(prefix, plen, pref, valid, dns);
 }
 
 // ---- from one run to the next ----------------------------------------------

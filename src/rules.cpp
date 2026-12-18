@@ -223,7 +223,6 @@ bool Firewall::parse(const char* text, Item& it, std::string& err, const FwNames
     }
     if (r.ports && r.proto == P_ICMP) { err = "icmp has no ports"; return false; }
     if (r.ports && r.proto == P_ESP) { err = "esp has no ports"; return false; }
-    if (r.proto == P_ESP && it.dir == FW_LAN) { err = "esp is not followed between LAN networks"; return false; }
     r.extra = r.net[0] >= 0 || r.net[1] >= 0 || r.up >= 0 || timed || limited;
     if (!timed) r.days = 0;
     it.text.clear();

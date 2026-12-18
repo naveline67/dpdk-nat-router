@@ -121,6 +121,10 @@ wan-gw 203.0.113.1
 # uplink from outside is answered with):
 #wan-ip6 auto
 #ra-dns 2001:db8::53
+# Or use DHCPv6 option 23 with wan-dhcp6 on and override individual LANs.
+#ra-dns uplink
+#ra-dns lan fd00::53,fd00::54
+#ra-dns vlan20 none
 
 # Shaping, in Mbit/s. Needs the extra lcore.
 shape-up 90

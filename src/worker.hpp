@@ -23,6 +23,7 @@ struct rte_ring;
 struct rte_mempool;
 
 namespace nr {
+constexpr uint16_t RA_LIFETIME_S = 1800;
 
 constexpr unsigned MAX_WORKERS = 32, BURST = 32;
 // The shaper's place among the lcores that wait for an interrupt (Shared::wait), after the workers'.
@@ -134,6 +135,10 @@ struct Shared {
     std::atomic<uint8_t> up_why[MAX_WAN]{};              // why an uplink is not (UpWhy)
     std::atomic<bool> link_down[MAX_PORTS]{};            // per port, written by the main lcore
     std::atomic<uint32_t> probe_rx[MAX_WAN]{};           // sequence number of the last answer to a probe, plus one
+    // Worker 0 arms these before transmission. Any receive queue can see a conflict.
+    std::atomic<rte_be32_t> checking4[MAX_WAN]{};
+    In6 checking6{};  // published through change()
+    std::atomic<bool> duplicate6{};
     // What the echo request of the round carries and its answer must bring
     // back: a number nobody outside can guess, new for each request (worker
     // 0 writes it before it sends). 0 = nothing is awaited. Without it one
@@ -373,7 +378,7 @@ private:
     [[gnu::always_inline]] inline bool parse(rte_mbuf* m, Pkt& p) const;
     bool flow_of(const Pkt& p, Side side, unsigned net, Flow& f) const;
     void arp_in(rte_mbuf* m, Side side);
-    void send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_ether_addr* to = nullptr);
+    bool send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_ether_addr* to = nullptr, bool probe = false);
     void resync();
     void wait_out(uint32_t seq);  // a change is being written: wait at the top of the loop
     // Gives a frame the router sends for itself on an uplink the priority asked for (-1 = none of its own).
@@ -390,6 +395,8 @@ private:
     void dhcp4_in(rte_mbuf* m);
     void dhcp4_run(unsigned up);
     bool dhcp4_send(unsigned up, uint8_t type);
+    void dhcp4_bind(unsigned up);
+    void dhcp4_check(unsigned up, const Lease4& lease, uint64_t t1, uint64_t t2);
     void dhcp4_start(unsigned up, uint64_t delay_ms);
     void dhcp4_saved(unsigned up);
     void wan4_set(unsigned up, rte_be32_t ip, rte_be32_t mask, rte_be32_t gw);
@@ -398,7 +405,7 @@ private:
     void dhcp6_send(uint8_t type);
     void dhcp6_start(uint64_t delay_ms);
     void dhcp6_saved();
-    void pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s);
+    void pd_set(const In6& prefix, uint8_t plen, uint32_t pref_s, uint32_t valid_s, Dns6 dns = {});
     void pd_old(const In6& prefix, uint8_t plen);
     Leases leases_now() const;
     void ra_in(rte_mbuf* m);
@@ -499,7 +506,7 @@ private:
     void lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic);
     void lan6(rte_mbuf* m, const Pkt6& p, unsigned to, bool from_nic);
     Session6* lan_flow(rte_mbuf* m, const Flow6Key& k, const uint8_t* l4);
-    bool lan_later(rte_mbuf* m);                 // kept until this round has read the rings; false: judge it now
+    bool lan_later(rte_mbuf* m, bool fragment6 = false);                 // kept until this round has read the rings; false: judge it now
     Verdict lan_verdict(const In6& from, uint16_t from_port, const In6& to, uint16_t to_port, Proto pr, FwCtx x, bool report);
     Verdict lan_quiet(const In6& from, uint16_t from_port, const In6& to, uint16_t to_port, Proto pr);
     void lan_touch(Session6& s, const uint8_t* l4);
@@ -545,11 +552,12 @@ private:
     bool mine6(const Net& n, const In6& a) const { return a == sh_.ll6[n.port] || (n.plen6 && a == n.ip6); }
     bool parse6(rte_mbuf* m, Pkt6& p) const;
     // between_lans: the packet goes from one LAN host to another, which may answer an echo as well as send one.
-    bool flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans = false) const;
+    bool lan6_key(const Pkt6& p, Flow6& f) const;
+    [[gnu::always_inline]] inline bool flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans = false) const;
     void ip6_in(rte_mbuf* m, Side side, bool from_nic = false);
     [[gnu::always_inline]] inline void fw6_flow(rte_mbuf* m, const Pkt6& p, Side side, bool from_nic, const bool plain);
     // Extension headers and fragments at the firewall: rare, and out of ip6_in.
-    [[gnu::cold, gnu::noinline]] void ext6_in(rte_mbuf* m, Pkt6& p, Side side, bool from_nic);
+    [[gnu::cold, gnu::noinline]] void ext6_in(rte_mbuf* m, Pkt6& p, Side side, bool from_nic, int to = -1);
     void frag6_accepted();
     void frag6_later(rte_mbuf* m, const Pkt6& p, const Frag6Key& k, Side side, bool from_nic);
     void frag6_release(const Frag6Key& k);
@@ -563,7 +571,7 @@ private:
     void icmp6_error(rte_mbuf* orig, const Pkt6& p, Side side, uint8_t type, uint32_t param);
     uint8_t* icmp6_new(rte_mbuf*& m, Side side, unsigned net, const In6& src, const In6& dst, const rte_ether_addr& dmac,
                        unsigned icmp_len);
-    void send_ns(Side side, unsigned net, const In6& target, const rte_ether_addr* to = nullptr);
+    bool send_ns(Side side, unsigned net, const In6& target, const rte_ether_addr* to = nullptr, bool dad = false);
     void send_na(Side side, unsigned net, const In6& target, const In6& dst, const rte_ether_addr& dmac, bool solicited);
     void send_ra(unsigned net, uint16_t router_lifetime_s);
     void emit6(rte_mbuf* m, Side side, const In6& next_hop, bool local = false);
@@ -603,6 +611,7 @@ private:
     uint64_t pm_ann_next_ = 0;
     Watch watch_[MAX_WAN];
     rte_mbuf* lheld_[LAN_HOLD];
+    unsigned lheld_from_[LAN_HOLD];  // who needs the note for a first IPv6 fragment
     unsigned nlheld_ = 0;
     bool lan_final_ = false;             // lan_retry is judging the held packets: none is held a second time
     FwBucket lim_[FW_MAX_LIMITS];        // the buckets of the rules with a limit, as this worker counts them

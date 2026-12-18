@@ -1,11 +1,11 @@
 # Alert rules for a Prometheus server that receives the router's metrics
-# (docs/MANUAL.md, "Telemetry"). They watch the two ways a NAT worker runs out of
-# room for new flows. Name this file under rule_files: in prometheus.yml and
-# reload the server; `promtool check rules` verifies it.
+# (docs/MANUAL.md, "Telemetry"). Watch NAT resources per worker and DHCP
+# capacity per network. Add this file under rule_files in prometheus.yml.
+# Validate with promtool check rules before reloading.
 #
 # A worker has its own pool of public ports for each protocol (and each
 # uplink) and its own session table: one can be full while the others are
-# not, hence the worker in every alert.
+# not, hence the worker in the NAT alerts.
 groups:
   - name: natrouter
     rules:
@@ -44,3 +44,12 @@ groups:
             Less than a tenth of the worker's public {{ $labels.protocol }} ports on uplink
             {{ $labels.uplink }} is free ({{ $value }} ports) for 5 minutes. At 0 new inside
             endpoints are refused (no_port).
+
+      - alert: NatRouterDhcpPoolNearlyFull
+        expr: natrouter_dhcp_leases{job="natrouter"} / (natrouter_dhcp_leases_limit{job="natrouter"} > 0) >= 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "natrouter {{ $labels.instance }} DHCP pool on {{ $labels.network }} is nearly full"
+          description: "At least 90% of DHCP capacity has been leased for five minutes. Check active leases and reservations before expanding the range."

@@ -1204,7 +1204,7 @@ static void test_nd() {
     h.in(0, mk_rs(h, WAN, 0x99));  // the WAN side is never advertised to
     CHECK(h.out.empty());
     // Periodic advertisements come from worker 0 only: three quick ones, then one per interval.
-    h.sh.cfg.ra_dns = IP6("2001:db8::53");
+    h.sh.cfg.ra_dns.servers[0] = IP6("2001:db8::53");
     h.advance(5000);
     h.w[1]->tick(h.now); h.w[0]->tick(h.now); h.w[0]->tick(h.now); h.pump();
     CHECK(h.out.size() == 1);
@@ -2983,10 +2983,17 @@ static void test_fw6_ext() {
         CHECK(h.out.size() == 1 && h.sessions6() == 2 && h.total().frag_fwd == 0);
         h.clear();
         // An error that quotes the flow passes when it has headers itself.
-        h.in(0, with_ext(mk_err6(h, WAN, 0x99, IP6("2001:db8:ffff::1"), A6, I6_TOO_BIG, mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500)),
+        h.in(0, with_ext(mk_err6(h, WAN, 0x99, IP6("2001:db8:ffff::1"), A6, I6_TOO_BIG, with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_HOP, X6_DSTOPTS})),
                          {X6_DSTOPTS}));
         CHECK(h.out.size() == 1 && h.out[0].port == LANP && h.total().icmp_err == 1);
         h.clear();
+        auto* bad_quote = with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_DSTOPTS});
+        l6h(bad_quote)[1] = 255;
+        h.in(0, mk_err6(h, WAN, 0x99, R6a, A6, I6_TOO_BIG, bad_quote));
+        auto* later = with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_FRAGMENT});
+        l6h(later)[3] = 8;
+        h.in(0, mk_err6(h, WAN, 0x99, R6a, A6, I6_TOO_BIG, later));
+        CHECK(h.out.empty() && h.total().icmp_err == 1);
         // Time Exceeded quotes the packet from its fixed header on, headers included.
         rte_mbuf* low = with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, R6a, 4500), {X6_DSTOPTS});
         iph(low)[V6_HLIM] = 1;
@@ -3176,7 +3183,7 @@ static void test_fw6_ext() {
         CHECK(h.out.size() == 1);
         std::string e;
         Firewall fw;
-        CHECK(!fw.add("in allow esp to any port 500", e) && !fw.add("lan allow esp", e) && fw.add("in allow esp", e));
+        CHECK(!fw.add("in allow esp to any port 500", e) && fw.add("lan allow esp", e) && fw.add("in allow esp", e));
     }
     {   // A LAN station's share of a worker's IPv6 sessions: by its hardware
         // address, whatever addresses of the prefix it sends from.
@@ -6372,6 +6379,8 @@ static bool lease4(Harness& h, unsigned u, rte_be32_t addr, rte_be32_t mask, rte
     h.clear();
     to_worker(h, 0, u, mk_dhcp(h, u, ACK, req[0].xid, addr, gw, o, false));
     h.step();
+    h.clear();
+    jump(h, 1000);
     h.sh.neigh.learn(1 + u, gw, Harness::gw_mac(u), h.now, true);
     h.clear();
     return h.sh.cfg.wan[u].ip == addr && h.sh.cfg.wan[u].nat_ip == addr && h.sh.cfg.wan[u].gw == gw;
@@ -6412,6 +6421,27 @@ static unsigned nat_round(Harness& h, rte_be32_t pub, unsigned flows, uint16_t f
 }
 
 static void test_dhcp4() {
+    {   // A conflict on another receive queue prevents publication and starts a ten-second hold.
+        Harness h(2, false, 1024, 65535, true, dhcp_wan);
+        jump(h, 100);
+        const auto xid = h.w[0]->dhcp4(0).xid;
+        const auto opts = lease_opts(MASK22, SRV, 3600);
+        to_worker(h, 0, 0, mk_dhcp(h, 0, OFFER, xid, LEASED, SRV, opts, true), true);
+        h.step();
+        to_worker(h, 0, 0, mk_dhcp(h, 0, ACK, xid, LEASED, SRV, opts, true), true);
+        h.step();
+        h.clear();
+        to_worker(h, 1, 0, mk_arp(LEASED, LEASED, 0x77), true);
+        jump(h, 1000);
+        auto decline = sent4(h, 4);
+        CHECK(!h.sh.cfg.wan[0].ip && !h.sh.leases.v4[0].addr && decline.size() == 1 && !decline[0].sip &&
+              opt_is(decline[0].opt, 50, ip_bytes(LEASED)) && opt_is(decline[0].opt, 54, ip_bytes(SRV)));
+        h.clear();
+        jump(h, 9900);
+        CHECK(sent4(h, DISCOVER).empty());
+        jump(h, 100);
+        CHECK(sent4(h, DISCOVER).size() == 1);
+    }
     {   // The whole life of a lease, on four workers.
         Harness h(4, false, 1024, 65535, true, dhcp_wan);
         const Config& c = h.sh.cfg;
@@ -6479,6 +6509,10 @@ static void test_dhcp4() {
         to_worker(h, 2, 0, mk_dhcp(h, 0, ACK, xid, LEASED, SRV, lease, false));
         CHECK(h.total().handoff == ho + 2 && !c.wan[0].ip);
         h.step();
+        CHECK(!c.wan[0].ip && !h.sh.leases.v4[0].addr && h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
+              !ld32(&arph(h.out[0].m)->arp_data.arp_sip) && ld32(&arph(h.out[0].m)->arp_data.arp_tip) == LEASED);
+        h.clear();
+        jump(h, 1000);
         CHECK(c.wan[0].ip == LEASED && c.wan[0].mask == MASK22 && c.wan[0].gw == SRV && c.wan[0].nat_ip == LEASED);
         CHECK(h.w[0]->dhcp4(0).state == Dhcp4::BOUND && h.w[0]->dhcp4(0).lease_s == 3600 && h.sh.addr_gen[0] == 1);
         CHECK(has_event(h.events(), "uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 3600 s"));
@@ -6574,6 +6608,8 @@ static void test_dhcp4() {
         h.clear();
         nic_wan(h, 0, mk_dhcp(h, 0, ACK, disc[0].xid, NEW, SRV2, lease2, true), true);
         h.step();
+        h.clear();
+        jump(h, 1000);
         const uint64_t t3 = h.now;
         CHECK(c.wan[0].ip == NEW && c.wan[0].mask == MASK24 && c.wan[0].gw == SRV2 && h.sh.addr_gen[0] == 3);
         CHECK(has_event(h.events(), "uplink wan: address 100.70.1.9/24, gateway 100.70.1.1, by DHCP from 100.70.1.1, lease 3600 s"));
@@ -6814,14 +6850,15 @@ static std::vector<Icmp6Seen> sent_icmp6(Harness& h, uint16_t port, uint8_t type
 }
 // The router advertisements sent to the LAN, with their prefix options (each
 // points at its type byte).
-struct RaSeen { int tci; uint16_t life; std::vector<const uint8_t*> prefixes; };
+struct RaSeen { int tci; uint16_t life; std::vector<const uint8_t*> prefixes, dns; };
 static std::vector<RaSeen> sent_ra(Harness& h) {
     std::vector<RaSeen> v;
     for (const Icmp6Seen& s : sent_icmp6(h, 0, I6_RA)) {
-        RaSeen r{s.tci, g16(l6h(s.m) + 6), {}};
+        RaSeen r{s.tci, g16(l6h(s.m) + 6), {}, {}};
         const uint8_t* l4 = l6h(s.m);
         for (unsigned q = 16; q + 8 <= plen6(s.m) && l4[q + 1]; q += l4[q + 1] * 8u)
             if (l4[q] == 3) r.prefixes.push_back(l4 + q);
+            else if (l4[q] == 25) r.dns.push_back(l4 + q);
         v.push_back(r);
     }
     return v;
@@ -6906,8 +6943,25 @@ static void pd_static(Config& c) {
 }
 
 static void test_dhcp6_pd() {
+    {   // Global defaults, a network override, and invalid DNS settings.
+        Config c;
+        auto settings = [&](const char* value) {
+            return conf(c, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "fd00:10::1/64",
+                            "--wan-ip", "203.0.113.2/24", "--wan-gw", "203.0.113.1", "--wan-gw6", "fe80::1",
+                            "--ra-dns", "fd00::53", "--ra-dns", value});
+        };
+        CHECK(settings("lan none") && c.dns6(0).servers[0].zero() && c.ra_dns.servers[0] == IP6("fd00::53"));
+        CHECK(!settings("uplink"));  // no provider DHCPv6 client
+        CHECK(!settings("missing fd00::53"));
+        CHECK(!settings("lan ff02::1"));
+        CHECK(!settings("fd00::1,fd00::2,fd00::3,fd00::4"));
+    }
     {   // Address by DHCP, then the prefix, then the gateway from its advertisement; two LAN networks.
-        Harness h(2, false, 1024, 65535, true, pd_conf);
+        Harness h(2, false, 1024, 65535, true, [](Config& cfg) {
+            must(conf(cfg, {"--lan-ip", "192.168.10.1/24", "--lan-ip6", "pd", "--lan-net", "20=192.168.20.1/24,pd:a1",
+                       "--max-sessions", "4096", "--wan-ip", "dhcp", "--wan-dhcp6", "on",
+                       "--ra-dns", "uplink", "--ra-dns", "vlan20 fd00::53,fd00::54"}), "pd_dns");
+        });
         const Config& c = h.sh.cfg;
         const rte_ether_addr rmac = h.sh.mac[1];
         const In6 ll = h.sh.ll6[1];
@@ -6984,7 +7038,9 @@ static void test_dhcp6_pd() {
               rq[0].pfx && rq[0].plen == 56 && rq[0].prefix == P56 && h.w[0]->dhcp6().state == Dhcp6::REQUEST);
         h.clear();
         const uint64_t t_bound = h.now;
-        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, offer));
+        Bytes with_dns = offer;
+        o6(with_dns, 23, Bytes(R6a.b, R6a.b + 16));
+        h.in(0, mk_dhcp6(h, REPLY, rq[0].xid, duid, with_dns));
         h.step();
         CHECK(h.w[0]->dhcp6().state == Dhcp6::BOUND && h.w[0]->dhcp6().plen == 56 && h.w[0]->dhcp6().prefix == P56);
         // Each LAN network has its /64 of the prefix, the router at ::1 ...
@@ -7000,6 +7056,8 @@ static void test_dhcp6_pd() {
         auto ra = sent_ra(h);
         CHECK(ra.size() == 2 && h.out.size() == 2);
         if (ra.size() != 2) return;
+        CHECK(ra[0].dns.size() == 1 && g32(ra[0].dns[0] + 4) == 1200 && ld6(ra[0].dns[0] + 8) == R6a);
+        CHECK(ra[1].dns.size() == 1 && ra[1].dns[0][1] == 5 && ld6(ra[1].dns[0] + 24) == IP6("fd00::54"));
         CHECK(ra[0].tci == -1 && ra[0].life == 0 && ra[0].prefixes.size() == 1 && pfx_is(ra[0].prefixes[0], P56, 1200, 600));
         CHECK(ra[1].tci == 20 && ra[1].life == 0 && ra[1].prefixes.size() == 1 &&
               pfx_is(ra[1].prefixes[0], IP6("2a01:cb00:1234:56a1::"), 1200, 600));
@@ -7062,8 +7120,14 @@ static void test_dhcp6_pd() {
               rn[0].xid != rq[0].xid);
         h.clear();
         h.events();
-        h.in(0, mk_dhcp6(h, REPLY, rn[0].xid, duid, offer));
+        Bytes changed = offer;
+        o6(changed, 23, Bytes(R6b.b, R6b.b + 16));
+        h.in(0, mk_dhcp6(h, REPLY, rn[0].xid, duid, changed));
         h.step();
+        ra = sent_ra(h);
+        CHECK(ra.size() == 2 && ra[0].dns.size() == 2 && g32(ra[0].dns[0] + 4) == 0 && ld6(ra[0].dns[0] + 8) == R6a &&
+              g32(ra[0].dns[1] + 4) == 1200 && ld6(ra[0].dns[1] + 8) == R6b && ra[1].dns.size() == 1);
+        h.clear();
         const uint64_t t_bound2 = h.now;
         CHECK(h.w[0]->dhcp6().state == Dhcp6::BOUND && h.events().empty() && h.out.empty() &&
               c.lan[0].ip6 == IP6("2a01:cb00:1234:5600::1") && !c.lan[0].old6_until_ms);
@@ -7392,6 +7456,8 @@ static void test_provider_box() {
         const uint64_t t0 = h.now;
         nic_wan(h, 0, mk_dhcp(h, 0, ACK, disc[0].xid, LEASED, SRV, lease, true), true);
         h.step();
+        h.clear();
+        jump(h, 1000);
         CHECK(c.wan[0].ip == LEASED);
         // ARP is the router's own too: the request for the gateway, and its answer to one.
         CHECK(h.out.size() == 1 && tag_of(h.out[0]) == OWN && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
@@ -7527,11 +7593,13 @@ static void test_saved_leases() {
         // The server still has it, and it need not be the one that gave it.
         nic_wan(h, 0, mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, true), true);
         h.step();
+        h.clear();
+        jump(h, 1000);
         CHECK(c.wan[0].ip == LEASED && c.wan[0].mask == MASK22 && c.wan[0].gw == SRV && c.wan[0].nat_ip == LEASED);
         CHECK(h.w[0]->dhcp4(0).state == Dhcp4::BOUND && !h.w[0]->dhcp4(0).saved.addr && h.w[0]->dhcp4(0).server == SRV);
         CHECK(has_event(h.events(), "uplink wan: address 100.64.3.7/22, gateway 100.64.0.1, by DHCP from 100.64.0.1, lease 3600 s"));
         // What the file is to have now: the lease as renewed.
-        CHECK(h.sh.lease_gen.load() == 1 && h.sh.leases.v4[0] == (Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 3600000, {IP4(9, 9, 9, 9), 0, 0}}));
+        CHECK(h.sh.lease_gen.load() == 1 && h.sh.leases.v4[0] == (Lease4{LEASED, MASK22, SRV, SRV, 3600, h.now + 3599000, {IP4(9, 9, 9, 9), 0, 0}}));
         h.clear();
         h.in(1, gw_arp(h, 0));
         CHECK(nat_round(h, LEASED, 20, 7000) == 20);
@@ -7584,10 +7652,10 @@ static void test_saved_leases() {
         }
         CHECK(at == (std::vector<uint64_t>{100, 2100, 5100, 9100}) && !c.wan[0].ip && h.w[0]->dhcp4(0).state == Dhcp4::REBOOT);
         h.events();
-        run_for(h, 300);
+        run_for(h, 1300);
         CHECK(c.wan[0].ip == LEASED && c.wan[0].mask == MASK22 && c.wan[0].gw == SRV && c.wan[0].nat_ip == LEASED && h.sh.addr_gen[0] == 1);
         CHECK(has_event(h.events(), "uplink wan: no DHCP server answers for 100.64.3.7/22, gateway 100.64.0.1, the lease of the "
-                                    "last run: used for what is left of it, 86 s"));
+                                    "last run: used for what is left of it, 85 s"));
         CHECK(std::string(h.sh.status4[0]) == "wan 100.64.3.7/22 gateway 100.64.0.1 (DHCP, lease 3600 s)");
         // An address is asked for from the start meanwhile, naming that one; the gateway is asked for.
         auto disc = sent4(h, DISCOVER);
@@ -7627,7 +7695,7 @@ static void test_saved_leases() {
         CHECK(req.size() == 1 && req[0].secs == 0 && h.w[0]->dhcp4(0).state == Dhcp4::REBOOT);
         run_for(h, 12000);
         CHECK(!c.wan[0].ip && sent4(h, DISCOVER).empty());
-        run_for(h, 1500);
+        run_for(h, 2500);
         CHECK(c.wan[0].ip == LEASED && sent4(h, DISCOVER).size() == 1);
     }
     {   // Leases that cannot be used: one that has run out, one that this configuration cannot take.
@@ -7821,6 +7889,8 @@ static void test_saved_leases() {
         h.clear();
         nic_wan(h, 0, mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, true), true);
         h.step();
+        h.clear();
+        jump(h, 1000);
         h.in(1, gw_arp(h, 0));
         h.clear();
         run_for(h, 200);
@@ -7861,6 +7931,8 @@ static void test_release() {
         h.clear();
         nic_wan(h, 0, mk_dhcp(h, 0, ACK, disc[0].xid, LEASED, SRV, lease, true), true);
         h.step();
+        h.clear();
+        jump(h, 1000);
         h.in(1, gw_arp(h, 0));
         h.clear();
         run_for(h, 300);
@@ -7944,6 +8016,8 @@ static void test_release() {
         h.step();
         nic_wan(h, 0, mk_dhcp(h, 0, ACK, disc[0].xid, LEASED, SRV, lease, true), true);
         h.step();
+        h.clear();
+        jump(h, 1000);
         CHECK(c.wan[0].ip == LEASED);
         h.clear();
         h.events();
@@ -8156,8 +8230,12 @@ static void test_wan_ip6_auto() {
         h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, P, 0xc0, 86400, 14400));
         h.step();
         const In6 mine = made(h, P);
+        auto ns = sent_icmp6(h, 1, I6_NS);
+        CHECK(!c.wan[0].plen6 && ns.size() == 1 && src6(ns[0].m).zero() && dst6(ns[0].m) == solicited_node(mine) &&
+              plen6(ns[0].m) == 24 && ld6(l6h(ns[0].m) + 8) == mine);
+        jump(h, 1000);
         CHECK(c.wan[0].plen6 == 64 && c.wan[0].ip6 == mine && !mine.link_local() &&
-              has_event(h.events(), "from the prefix its router advertises, valid 86400 s"));
+              has_event(h.events(), "from the prefix its router advertises, valid 86399 s"));
         h.clear();
         // The address answers: a ping from outside, and the router's question about who has it.
         h.in(0, by(h, 0, mk_echo6(h, WAN, 0x99, R6a, mine, I6_ECHO_REQ, 3)));
@@ -8196,6 +8274,7 @@ static void test_wan_ip6_auto() {
         // Then the next prefix is taken. Without the on-link flag the address alone: its prefix is reached by the gateway.
         h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 1800, Q, 0x40, 86400, 14400));
         h.step();
+        jump(h, 1000);
         CHECK(c.wan[0].plen6 == 128 && c.wan[0].ip6 == made(h, Q) && c.wan[0].gw6 == PGW);
     }
     {   // A gateway that is given: its advertisements only.
@@ -8207,6 +8286,17 @@ static void test_wan_ip6_auto() {
         CHECK(c.wan[0].plen6 == 0);
         h.in(1, mk_wan_ra_pfx(h, 0x99, PGW, 0, P, 0xc0, 86400, 14400));  // (no default router: nobody asked that of it)
         h.step();
+        h.in(1, by(h, 0, mk_na(h, WAN, 0x58, made(h, P), h.sh.ll6[1], made(h, P))));
+        jump(h, 1000);
+        CHECK(!c.wan[0].plen6 && has_event(h.events(), "duplicate IPv6 address"));
+        h.in(1, mk_wan_ra_pfx(h, 0x99, PGW, 0, P, 0xc0, 86400, 14400));
+        h.step();
+        h.in(1, by(h, 0, mk_ns(h, WAN, 0x58, In6{}, made(h, P), false)));
+        jump(h, 1000);
+        CHECK(!c.wan[0].plen6 && has_event(h.events(), "duplicate IPv6 address"));
+        h.in(1, mk_wan_ra_pfx(h, 0x99, PGW, 0, P, 0xc0, 86400, 14400));
+        h.step();
+        jump(h, 1000);
         CHECK(c.wan[0].plen6 == 64 && c.wan[0].ip6 == made(h, P) && c.wan[0].gw6 == PGW);
     }
     // The settings.
@@ -9002,12 +9092,21 @@ static void test_lan_routing() {
         h.clear();
         h.in(0, from_lan(h, 1, mk_err6(h, LAN, 0x35, C6, A6, I6_UNREACH, mk_udp6(h, LAN, 0x25, A6, 7000, C6, 53))));
         CHECK(h.out.empty() && h.total().filtered == 1);
-        // Fragments and other protocols are not carried between the networks.
-        uint8_t fr[16] = {IPPROTO_UDP};
-        h.in(0, mk_ip6(h, LAN, 0x25, A6, C6, IPPROTO_FRAGMENT, fr, sizeof fr));
-        CHECK(h.out.empty() && h.total().frag == 1);
-        h.in(0, mk_ip6(h, LAN, 0x25, A6, C6, 47, fr, sizeof fr));
-        CHECK(h.out.empty() && h.total().unsupported == 1);
+        h.in(0, with_ext(mk_udp6(h, LAN, 0x25, A6, 5000, C6, 53), {X6_DSTOPTS}));
+        CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 1));
+        h.clear();
+        auto fragments = cut6(h, LAN, 0x25, A6, 5020, C6, 53, 3000, 123);
+        h.in(0, fragments[1]);
+        h.in(0, fragments[0]);
+        h.in(0, fragments[2]);
+        CHECK(h.out.size() == 3 && h.total().frag_fwd == 3);
+        for (auto& frame : h.out) CHECK(to_lan(h, frame, 1));
+        h.clear();
+        uint8_t spi[16] = {};
+        h.in(0, mk_ip6(h, LAN, 0x25, A6, C6, X6_ESP, spi, sizeof spi));
+        h.in(0, from_lan(h, 1, mk_ip6(h, LAN, 0x35, C6, A6, X6_ESP, spi, sizeof spi)));
+        CHECK(h.out.size() == 2 && to_lan(h, h.out[0], 1) && to_lan(h, h.out[1], 0));
+        h.clear();
         // The router's own address on the other network: answered by the router.
         h.in(0, mk_echo6(h, LAN, 0x25, A6, IOT6, I6_ECHO_REQ, 3));
         CHECK(h.out.size() == 1 && to_lan(h, h.out[0], 0) && src6(h.out[0].m) == IOT6 && l6h(h.out[0].m)[0] == I6_ECHO_REP);
@@ -9154,6 +9253,25 @@ static void test_lan_rules() {
         add_rule(c, "lan deny from net guest");
         c.fw_log_rate = 3;
     };
+    {   // The WAN firewall setting does not disable LAN rules or fragment tracking.
+        Harness h(4, false, 1024, 65535, true, [](Config& c) {
+            routed(c);
+            c.fw6 = false;
+            add_rule(c, "lan deny esp from net iot");
+            add_rule(c, "lan deny udp from net iot");
+        });
+        routed_learn(h);
+        uint8_t spi[16] = {};
+        h.in(1, from_lan(h, 1, mk_ip6(h, LAN, 0x35, C6, A6, X6_ESP, spi, sizeof spi)));
+        h.in(1, from_lan(h, 1, with_ext(mk_udp6(h, LAN, 0x35, C6, 53, A6, 5000), {X6_DSTOPTS})));
+        for (auto* m : cut6(h, LAN, 0x35, C6, 53, A6, 5000, 3000, 99)) h.in(1, from_lan(h, 1, m));
+        CHECK(h.out.empty() && h.total().fw_lan == 3 && !h.lan_halves());
+        for (auto* m : cut6(h, LAN, 0x25, A6, 5000, C6, 53, 3000, 100)) h.in(1, m);
+        CHECK(h.out.size() == 3 && h.lan_halves() == 2 && mismatches(h) == 0);
+        h.clear();
+        for (auto* m : cut6(h, LAN, 0x35, C6, 53, A6, 5000, 3000, 101)) h.in(1, from_lan(h, 1, m));
+        CHECK(h.out.size() == 3 && h.total().frag_fwd == 6 && mismatches(h) == 0);
+    }
     // The next packet of the flow A:sp -> C:dp whose two directions come to two workers.
     auto split_port = [](Harness& h, rte_be32_t a, rte_be32_t c, uint16_t dp, uint16_t from) {
         uint16_t sp = from;
@@ -10301,6 +10419,8 @@ static void test_dhcp_answers() {
         CHECK(d.state == Dhcp4::REQUESTING && !c.wan[0].ip && h.total().dhcp_stray == 4 && h.events().empty());
         say(mk_dhcp(h, 0, ACK, req[0].xid, LEASED, SRV, lease, true));
         h.step();
+        h.clear();
+        jump(h, 1000);
         CHECK(d.state == Dhcp4::BOUND && c.wan[0].ip == LEASED && h.total().dhcp_stray == 4);
         h.sh.neigh.learn(1, SRV, Harness::gw_mac(0), h.now, true);
         h.clear();
