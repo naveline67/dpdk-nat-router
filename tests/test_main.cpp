@@ -10647,6 +10647,31 @@ static void test_host_share() {
     }
 }
 
+// The first slot and a displaced neighbour follow the same refresh and expiry rules.
+static void test_neigh_lookup() {
+    NeighTable table;
+    rte_be32_t seen[NeighTable::SLOTS]{};
+    rte_be32_t a = 0, b = 0;
+    for (rte_be32_t ip = 1; ip <= NeighTable::SLOTS + 1; ++ip) {
+        auto& slot = seen[neigh_hash(ip) % NeighTable::SLOTS];
+        if (slot) { a = slot; b = ip; break; }
+        slot = ip;
+    }
+    constexpr uint64_t start = 10000;
+    table.learn(LAN, a, MAC(1), start, true);
+    table.learn(LAN, b, MAC(2), start, true);
+    for (auto ip : {a, b}) {
+        rte_ether_addr mac{};
+        bool want = true;
+        const auto expected = MAC(ip == a ? 1 : 2);
+        const auto refresh = start + NeighTable::REFRESH_MS;
+        CHECK(table.lookup(LAN, ip, mac, refresh, want) && !want && same_mac(mac, expected));
+        CHECK(table.lookup(LAN, ip, mac, refresh + 1, want) && want && same_mac(mac, expected));
+        CHECK(table.lookup(LAN, ip, mac, refresh + 2, want) && !want);
+        CHECK(!table.lookup(LAN, ip, mac, start + NeighTable::MAX_AGE_MS, want) && want);
+    }
+}
+
 // The tables hash under a key nobody outside has: which keys fall together
 // depends on it, and it is new at every start.
 // An address that has a neighbour entry does not change hands on one frame.
@@ -13329,6 +13354,7 @@ int main(int argc, char** cmd) {
     test_wan_ip6_auto();
     test_lan_share();
     test_keyed_hash();
+    test_neigh_lookup();
     test_neigh_claim();
     test_tag_table();
     test_secret_options();

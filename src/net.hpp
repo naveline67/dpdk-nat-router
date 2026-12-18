@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <emmintrin.h>
 
 #include <rte_byteorder.h>
 #include <rte_cksum.h>
@@ -53,7 +54,12 @@ static inline uint32_t ld32(const void* p) { return ld<uint32_t>(p); }
 
 struct In6 {
     uint8_t b[16];
-    bool operator==(const In6&) const = default;
+    // Compare all 16 bytes at once, including for unaligned addresses.
+    bool operator==(const In6& other) const {
+        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+        const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(other.b));
+        return _mm_movemask_epi8(_mm_cmpeq_epi8(a, c)) == 0xffff;
+    }
     bool zero() const { return *this == In6{}; }
     bool multicast() const { return b[0] == 0xff; }
     bool link_local() const { return b[0] == 0xfe && (b[1] & 0xc0) == 0x80; }

@@ -43,34 +43,19 @@ public:
     // the IPv4 one out of line when code was added elsewhere in the program
     // (37 instructions per packet, seen with "bench 3 instr").
     [[gnu::always_inline]] bool lookup(unsigned s, const Addr& ip, rte_ether_addr& mac, uint64_t now, bool& want_req) {
-        Entry e{};
-        bool found = false;
-        uint32_t sn;
-        do {
-            sn = rte_seqlock_read_begin(&lock_);
-            found = false;
-            for (unsigned i = 0; i < PROBE; i++) {
-                const Entry& c = tab_[s][(hash(ip) + i) % SLOTS];
-                if (c.state != EMPTY && c.ip == ip) { e = c; found = true; break; }
+        // A fresh hit in the first slot needs only the MAC. On a
+        // collision, refresh or concurrent write, take a full snapshot.
+        const Entry& first = tab_[s][hash(ip) % SLOTS];
+        const uint32_t seq = rte_seqlock_read_begin(&lock_);
+        if (first.state == VALID && first.ip == ip && static_cast<int64_t>(now - first.confirmed) <= REFRESH_MS) {
+            const rte_ether_addr addr = first.mac;
+            if (!rte_seqlock_read_retry(&lock_, seq)) {
+                mac = addr;
+                want_req = false;
+                return true;
             }
-        } while (rte_seqlock_read_retry(&lock_, sn));
-
-        int64_t age = static_cast<int64_t>(now - e.confirmed);
-        bool valid = found && e.state == VALID && age < MAX_AGE_MS;
-        want_req = false;
-        if ((!valid || age > REFRESH_MS) &&
-            (!found || static_cast<int64_t>(now - e.last_req) >= REQ_GAP_MS)) {
-            rte_seqlock_write_lock(&lock_);
-            bool fresh = false;
-            Entry& w = slot(s, ip, fresh);
-            if (fresh || static_cast<int64_t>(now - w.last_req) >= REQ_GAP_MS) {
-                w.last_req = now;
-                want_req = true;
-            }
-            rte_seqlock_write_unlock(&lock_);
         }
-        if (valid) mac = e.mac;
-        return valid;
+        return lookup_slow(s, ip, mac, now, want_req);
     }
 
     // Records ip -> mac. With create == false only an existing entry is updated.
@@ -185,6 +170,35 @@ private:
         }
         return nullptr;
     }
+    [[gnu::noinline]] bool lookup_slow(unsigned s, const Addr& ip, rte_ether_addr& mac, uint64_t now, bool& want_req) {
+        Entry e{};
+        bool found;
+        uint32_t sn;
+        do {
+            sn = rte_seqlock_read_begin(&lock_);
+            const Entry* hit = find(s, ip);
+            found = hit != nullptr;
+            if (found) e = *hit;
+        } while (rte_seqlock_read_retry(&lock_, sn));
+
+        int64_t age = static_cast<int64_t>(now - e.confirmed);
+        bool valid = found && e.state == VALID && age < MAX_AGE_MS;
+        want_req = false;
+        if ((!valid || age > REFRESH_MS) &&
+            (!found || static_cast<int64_t>(now - e.last_req) >= REQ_GAP_MS)) {
+            rte_seqlock_write_lock(&lock_);
+            bool fresh = false;
+            Entry& w = slot(s, ip, fresh);
+            if (fresh || static_cast<int64_t>(now - w.last_req) >= REQ_GAP_MS) {
+                w.last_req = now;
+                want_req = true;
+            }
+            rte_seqlock_write_unlock(&lock_);
+        }
+        if (valid) mac = e.mac;
+        return valid;
+    }
+
     // Finds or creates the entry for ip (write lock held). A new entry takes
     // an empty slot, or replaces the least recently confirmed one in the window.
     Entry& slot(unsigned s, const Addr& ip, bool& fresh) {
