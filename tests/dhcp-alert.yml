@@ -1,0 +1,29 @@
+rule_files:
+  - ../dist/prometheus/natrouter-alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'natrouter_dhcp_leases{job="natrouter",instance="home",network="lan"}'
+        values: '8 9+0x5'
+      - series: 'natrouter_dhcp_leases_limit{job="natrouter",instance="home",network="lan"}'
+        values: '10+0x6'
+      - series: 'natrouter_dhcp_leases{job="natrouter",instance="home",network="iot"}'
+        values: '8+0x6'
+      - series: 'natrouter_dhcp_leases_limit{job="natrouter",instance="home",network="iot"}'
+        values: '10+0x6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: NatRouterDhcpPoolNearlyFull
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: NatRouterDhcpPoolNearlyFull
+        exp_alerts:
+          - exp_labels:
+              job: natrouter
+              instance: home
+              network: lan
+              severity: warning
+            exp_annotations:
+              summary: "natrouter home DHCP pool on lan is nearly full"
+              description: "At least 90% of DHCP capacity has been leased for five minutes. Check active leases and reservations before expanding the range."

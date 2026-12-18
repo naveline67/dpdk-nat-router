@@ -219,11 +219,11 @@ static void usage(const char* prog) {
         "                          20=192.168.20.1/24,pd:20\n"
         "  --wan-gw6 ADDR|auto     IPv6 next hop on the WAN, link-local or inside the WAN prefix; auto = the\n"
         "                          router that advertises itself there (the default with --wan-dhcp6)\n"
-        "  --wan-ip6 ADDR/LEN      router address on the WAN (optional: link-local only without it)\n"
+        "  --wan-ip6 ADDR/LEN|auto router address on the WAN (auto checks for duplicates before use)\n"
         "  --ip6-firewall on|off   on (default): inbound packets only for flows opened from the LAN\n"
         "  --ra on|off             router advertisements on the LAN (default on)\n"
         "  --ra-interval S         seconds between advertisements (default 200)\n"
-        "  --ra-dns ADDR           recursive DNS server announced in the advertisements\n"
+        "  --ra-dns \"[NET] ADDR[,ADDR...]|uplink|none\"   IPv6 DNS in LAN advertisements\n"
         "  --help                  this text\n",
         prog);
 }
@@ -867,7 +867,35 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
         c.ra_interval_s = s;
         break;
     }
-    case RADNS: if (!parse_ip6(v, c.ra_dns)) return bad(); break;
+    case RADNS: {
+        const auto t = words(v);
+        if (t.empty() || t.size() > 2) return bad();
+        RaDns* dst = &c.ra_dns;
+        if (t.size() == 2) {
+            unsigned i = 0;
+            while (i < c.nlan && c.lan[i].name != t.front()) i++;
+            if (i == c.nlan) return bad("unknown LAN network");
+            dst = &c.lan_dns6[i];
+        }
+        RaDns d;
+        d.configured = true;
+        const auto& list = t.back();
+        d.uplink = list == "uplink";
+        if (!d.uplink && list != "none") {
+            size_t pos = 0;
+            unsigned n = 0;
+            do {
+                const auto end = list.find(',', pos);
+                if (n == d.servers.size()) return bad();
+                auto& a = d.servers[n++];
+                if (!parse_ip6(list.substr(pos, end - pos).c_str(), a) || a.zero() || a.multicast()) return bad();
+                if (end == std::string::npos) break;
+                pos = end + 1;
+            } while (true);
+        }
+        *dst = d;
+        break;
+    }
     case WORKERS: {
         uint32_t n;
         if (!parse_u32(v, n) || n < 1 || n > 255) return bad();
@@ -1270,6 +1298,11 @@ bool parse_args(int argc, char** argv, Config& c) {
         std::fprintf(stderr, "an IPv6 prefix on the LAN needs --wan-gw6\n");
         return false;
     }
+    for (unsigned i = 0; i < c.nlan; i++)
+        if (c.dns6(i).uplink && !c.wan[c.up6].dhcp6) {
+            std::fprintf(stderr, "--ra-dns uplink needs --wan-dhcp6 on\n");
+            return false;
+        }
     if (pd && !c.wan[c.up6].dhcp6) {
         std::fprintf(stderr, "a LAN network takes its prefix from the provider (pd): the uplink needs --wan-dhcp6 on (dhcp6=on)\n");
         return false;

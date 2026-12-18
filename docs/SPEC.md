@@ -575,9 +575,11 @@ What is carried, and what is not:
 - IPv4 fragments: the first fragment is judged like a whole packet, the
   later ones follow it as they do through the NAT (section 4,
   "Fragments").
-- Not carried: other protocols (`unsupported`), IPv6 fragments and
-  packets with extension headers (`frag`, `unsupported`), as through the
-  IPv6 firewall. Multicast and broadcast stay on their network.
+- IPv6 uses the same bounded header walk and fragment table as the
+  uplink firewall. The LAN rules judge the first fragment after pending
+  flow notes have been read. Later fragments follow the accepted first
+  one to the destination LAN. ESP and other protocols use the two
+  addresses and protocol number. Multicast and broadcast stay on their network.
 - An address of the router on another network is the router: a ping to
   it is answered, nothing is forwarded. The network and broadcast
   addresses of another network are dropped (`not_for_us`).
@@ -715,8 +717,7 @@ a card; speed (the benchmark has no flow between LAN networks); hosts
 that are separate machines.
 
 Not built: routing only between some of the networks (the rules do
-that); static routes to networks behind a LAN host; redirects; IPv6
-fragments and extension headers; multicast between networks (mDNS, SSDP:
+that); static routes to networks behind a LAN host; redirects; multicast between networks (mDNS, SSDP:
 a printer or a television on another network is not found by name).
 
 ### Several uplinks, and networks on any port
@@ -1112,6 +1113,16 @@ through the REBIND at T2 instead of the RENEW at T1: later, with the
 same lease. Whether any provider does that is not known here; the two
 servers of the tests do not.
 
+**Checking an IPv4 lease.** Worker 0 holds a new address in
+`Dhcp4::pending` and sends one broadcast ARP request from 0.0.0.0.
+A claim or a simultaneous probe by another station on any receive queue
+of that uplink clears the candidate in `Shared::checking4`. After one
+second the client either installs the lease or broadcasts DHCPDECLINE
+with the server and requested address and waits ten seconds before
+starting again. The lease clock runs from the ACK. A restored address
+also goes through the check, even when the server is silent. Renewing
+an address already in use skips it.
+
 **How a setting changes under running workers.** The packet path reads
 the address, mask and gateway of an uplink, its public address, the
 table of who owns which public port (`steer.pub`), the IPv6 gateway and
@@ -1231,10 +1242,13 @@ when `wan-mac` is set).
   `Shared::change`, and is not kept in the lease file: the next
   advertisement gives it again.
 
-Not done: the question to the link whether the address is free
-(duplicate address detection). The address comes from the port's own MAC
-address, and a second machine with it on the uplink would be a larger
-trouble than this. Not built either: an address by DHCPv6 (IA_NA), and
+The address stays tentative during duplicate address detection. Worker 0
+sends a neighbour solicitation from `::` to the solicited-node group
+without a source link-layer option. A neighbour advertisement for the
+target or another station probing it during the next second cancels
+the address. The next prefix advertisement can start a fresh check.
+
+Still open are an address by DHCPv6 (IA_NA) and
 an address cut from the delegated prefix, which is what a box does when
 its provider advertises no prefix on the link. Which of the three Orange
 wants is not known here; the public guides suggest the link-local
@@ -1415,10 +1429,7 @@ Verified, and not:
   DHCPv6 servers other than the test's (relays, several servers
   answering, a server that changes T1 and T2 at each renewal) have not
   been tried.
-- Not built: PPPoE; an IPv6 address for the uplink itself (IA_NA or
-  autoconfiguration: the router's own traffic to the Internet has none,
-  which matters only for a ping to its WAN side); the detection of an
-  address already in use (an ARP probe before taking a lease);
+- Not built: PPPoE; DHCPv6 IA_NA;
   Reconfigure (DHCPv6) and FORCERENEW, which need a key from the server
   and the Reconfigure Accept option the client does not send; rapid
   commit. Of the leases kept from one run to the next: the IPv6
@@ -1657,11 +1668,11 @@ still present multiple identities. DHCP provides no proof of identity.
   there). Clients other than busybox's and the tests' own: Windows,
   Android, iOS, a printer, a PXE boot. A network with a second DHCP
   server. A range of thousands of addresses (the search for a free one
-  is linear, and the copy for the main lcore is the whole list). The
-  dashboard has no panel for it.
+  is linear, and the copy for the main lcore is the whole list).
+  The dashboard displays active leases divided by capacity per network.
+  The Prometheus alert fires at 90% for five minutes.
 - Not built: a relay or requests from one; BOOTP; DHCPv6 for the hosts
-  (addresses or DNS servers: the advertisements carry no DNS server
-  either); a DNS resolver or cache in the router, and with it names for
+  (addresses or DNS servers); a DNS resolver or cache in the router, and with it names for
   the hosts it gave addresses to; classless static routes (option 121)
   as a ready-made key, though `opt=121=hex:...` sends it; different
   options for different hosts; a change of the reserved hosts while the
@@ -3400,8 +3411,11 @@ changes only in its hop limit.
   source-routed detour). An authentication header and the newer ones
   are not walked: the packet is then a flow of that protocol number, as
   above, which is the honest reading of something the router cannot see
-  into. An ICMPv6 error that quotes a packet with extension headers is
-  dropped: the flow of the quoted packet is not looked for behind them.
+  into. For an ICMPv6 error the same walk stops at the shorter of the
+  quote and the original packet length. It must reach eight bytes of
+  upper-layer data. A non-initial fragment cannot identify the flow.
+  Packet Too Big messages can therefore reach the sender of a known
+  flow even when its packet carried extension headers.
   A packet without any takes none of this: one test of its next header
   (`is_ext6`), and the function behind it is out of line and cold.
 - **Fragments** (since 2026-12-16) go as the IPv4 ones do ("Fragments",
@@ -3419,10 +3433,9 @@ changes only in its hop limit.
   fragment by its addresses alone, so about three in four change worker
   once, as for IPv4; `handoff` grows with them and with nothing else of
   this.
-- With the firewall on, still dropped on purpose: all of the above
-  between two LAN networks (extension headers, fragments and other
-  protocols are followed between the LAN and the uplink only; section
-  8, item 12). With the firewall off everything routable is forwarded.
+- Between LAN networks the `lan` rules apply independently of the
+  uplink firewall setting. With that firewall off all routable traffic
+  between a LAN and the uplink passes.
 - Dropped always: packets from the LAN whose source is outside the LAN
   prefix (which includes link-local sources), packets from the WAN whose
   source is inside it or whose destination is outside it, multicast other
@@ -3533,7 +3546,13 @@ Router advertisements (LAN only, `--ra off` disables them):
 - Content: this router as default router (lifetime 1800 s), hop limit 64,
   the MTU of the LAN link (`lan-mtu`, 1500 by default), the prefix of the network as on-link and, when it is a /64, usable for
   address autoconfiguration (valid 30 days, preferred 7 days), and the DNS
-  server given with `--ra-dns` (RFC 8106).
+  servers selected by `--ra-dns` (RFC 8106). A named network overrides
+  the default. With `uplink`, the accepted DHCPv6 prefix reply supplies
+  up to three unicast servers from option 23. Link-local addresses stay
+  on the uplink. A changed list triggers an immediate advertisement
+  with lifetime zero for removed addresses. The lifetime of the others
+  is at most 1800 seconds and ends by the delegation deadline. Provider
+  DNS is learned afresh after restart.
 - Sent by worker 0: three in the first 32 seconds, then one every
   `--ra-interval` seconds (default 200). A router solicitation is answered
   at once by the worker that received it, at most once per second on each
@@ -4060,6 +4079,19 @@ prefixes (two-port live test, item 1 below; no IPv6 from the Internet, see
 item 3). VLAN tags have only been through the loopback test: no live
 traffic through the router.
 
+**2026-12-18, address configuration and connectivity.** The simulated
+NIC tests cover RDNSS replacement and withdrawal, IPv6 duplicate address
+detection, DHCPDECLINE after an ARP conflict, Packet Too Big messages
+with extension headers in the quote, and IPv6 fragments and ESP under LAN
+rules. The DHCP pool alert has a two-network test in
+`tests/dhcp-alert.yml` for `promtool test rules`. These changes have
+not been tested on the X710 or with a live provider.
+
+At 1000 flows, `bench 3 instr` measured 990.8 / 820.1 / 972.3 / 984.4
+instructions per UDP packet (IPv4 out/in and IPv6 out/in), compared with
+986.8 / 822.1 / 966.3 / 981.4 at 269aa27. The corresponding TCP numbers
+were 999.8 / 818.1 / 999.3 / 1004.4 and 995.8 / 820.1 / 991.3 / 999.4.
+
 Not built yet, in the order I would do them:
 
 1. **A load test above 1 Gbit/s, and a second machine.** Both X710 ports
@@ -4142,13 +4174,7 @@ Not built yet, in the order I would do them:
    and ESP from outside under a rule: passed, the entry of that day
    above; the Internet side stays untested); the uplink's address by
    DHCPv6 (IA_NA), or cut from the delegated prefix, once a provider is
-   seen to want one of them; the question whether the made address is
-   free (duplicate address detection); the same extension headers,
-   fragments and protocols between two LAN networks, where they are
-   still dropped; an ICMPv6 error about a packet that had extension
-   headers, dropped today because the quoted flow is not looked for
-   behind them (the price: path MTU discovery fails for such a packet,
-   which a host answers by sending smaller ones after a while); ESP
+   seen to want one of them; ESP
    through the IPv4 NAT, which nobody asked for (IPsec over IPv4 goes in
    UDP port 4500 behind a NAT, and that works).
 4. **Several public addresses**, port parity. (A limit of sessions and
@@ -4249,8 +4275,7 @@ Not built yet, in the order I would do them:
    is usually wanted for; the changes written back to a file, or the
    file read again on a signal; other settings through the socket
    (timeouts, the shaper's rates, `portmap`); multicast between LAN
-   networks for discovery (an mDNS and SSDP relay); IPv6 fragments and
-   extension headers between LAN networks; what a rule or a flow
+   networks for discovery (an mDNS and SSDP relay); what a rule or a flow
    between LAN networks costs per packet, which needs them in the
    benchmark; a group for the socket instead of root alone.
 13. **One subnet on several ports, what remains** (built 2026-12-13, on
@@ -4274,11 +4299,8 @@ Not built yet, in the order I would do them:
    provider's box no longer answering them: phones, a Windows machine, a
    printer, each seen to get and to renew a lease, and the leases
    surviving a restart of the service (`lan-dhcp-leases` in
-   `/var/lib/natrouter`). Then, in the order I would take them: a panel
-   and an alert for a range that is nearly full; the DNS servers for
-   IPv6 hosts (the RDNSS option of the advertisements), which belongs
-   with this even though it is not DHCP; names for the hosts, which
-   needs a small DNS answerer in the router; the reserved hosts and the
+   `/var/lib/natrouter`). Still open are names for the hosts, which
+   need a small DNS answerer in the router; the reserved hosts and the
    leases through the control socket; a relay.
 15. **VLAN tags and the NIC, what remains** (removal built 2026-12-14,
    section 3). First a tagged frame through the router on the X710 with

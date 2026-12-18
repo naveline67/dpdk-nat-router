@@ -52,6 +52,7 @@ struct Dhcp4 {
         REBOOT,      // REQUEST sent for the address of the last run (`saved`)
         SELECTING,   // DISCOVER sent, waiting for an offer
         REQUESTING,  // REQUEST sent for the address offered
+        PROBING,     // ARP check of pending before publishing the lease
         BOUND,
         RENEWING,    // from T1: REQUEST to the server that gave the lease
         REBINDING,   // from T2: REQUEST to anyone
@@ -75,6 +76,8 @@ struct Dhcp4 {
     // The lease of the last run, read from the lease file, until the server
     // has confirmed or refused it, or nobody answered and it is taken into
     // use as it is (addr 0 = none, or dealt with).
+    Lease4 pending;
+    uint64_t pending_t1 = 0, pending_t2 = 0;
     Lease4 saved;
 };
 
@@ -119,6 +122,8 @@ struct Dyn {
     unsigned rs_sent = 0;
     rte_ether_addr gateway_mac{};
     uint64_t gw6_until = 0;       // the gateway learnt is good until then: the lifetime its advertisement gave
+    uint64_t dad_end = 0, dad_valid = 0;
+    uint8_t dad_plen = 0;
     uint64_t ip6_until = 0;       // the address made from the advertised prefix (Uplink::ip6_auto) is valid until then; 0 = none
     uint64_t next = 0;            // when the timers are looked at again
     uint32_t rng = 0;             // for the waits (Worker::rnd), which nobody needs to be unable to guess

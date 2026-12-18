@@ -107,5 +107,6 @@ the way to run without any ("Hugepages" in [docs/MANUAL.md](docs/MANUAL.md)).
   another machine.
 - [docs/SPEC.md](docs/SPEC.md): the design, why it is that way, what is
   verified and how, and what is left to build.
+- [Feature checklist](docs/TODO.md) with suggested priorities and dependencies.
 - [natrouter.conf.example](natrouter.conf.example): a configuration to
   start from. `build/natrouter -- --help` lists every setting.

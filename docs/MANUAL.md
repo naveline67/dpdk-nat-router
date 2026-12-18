@@ -720,7 +720,7 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   | `--lan-ip6 pd[:N]`, `--lan-net 20=192.168.20.1/24,pd:N` | this LAN network takes the /64 number N (hexadecimal, default 0) of the delegated prefix, the router at `::1`. Each network its own number |
   | `--wan-pd-hint LEN` (`pd-hint=`) | the length asked for, 48 to 64, or 0 to name none (default 56) |
   | `--wan-gw6 auto` (`gw6=auto`) | the IPv6 gateway is the router of the uplink that advertises itself. The default with `--wan-dhcp6`; a `--wan-gw6 ADDR` is used as given |
-  | `--wan-ip6 auto` (`ip6=auto`) | an IPv6 address for the uplink itself, made from the /64 prefix its gateway advertises and the port's MAC address (autoconfiguration; no check that the address is free). The router forwards without one; it is for pings of the uplink from outside. With `--wan-gw6 ADDR` the gateway must be given by its link-local address. Seen on an X710 behind a home router; never in the place of a provider's box |
+  | `--wan-ip6 auto` (`ip6=auto`) | an IPv6 address for the uplink itself, made from the /64 prefix its gateway advertises and the port's MAC address (autoconfiguration with a one-second duplicate address check). The router forwards without one; it is for pings of the uplink from outside. With `--wan-gw6 ADDR` the gateway must be given by its link-local address. Seen on an X710 behind a home router; never in the place of a provider's box |
   | `--wan-mac AA:BB:CC:DD:EE:FF` (`mac=`) | the MAC address of the uplink's port, instead of the card's own |
   | `--wan-dhcp-option CODE=VALUE` (`opt=`) | an option the DHCP client sends as given; several times for several options. VALUE is `str:TEXT`, `hex:BYTES` or `file:PATH` (the value is the first line of that file, written the same way), or several of them joined by commas |
   | `--wan-dhcp6-option CODE=VALUE` (`opt6=`) | the same for DHCPv6 |
@@ -759,6 +759,11 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
     answer for each other: the lease is then renewed a little later, by
     the request to everyone); many of them are someone answering in the
     provider's place (SPEC, section 3, "Addresses from the provider").
+  - Before using a new or restored IPv4 lease the router sends one ARP
+    probe and waits one second. A conflict triggers DHCPDECLINE and a
+    ten-second wait before another request. Same-address renewals skip
+    the probe. With `--wan-ip6 auto` the router checks the tentative
+    address by neighbour solicitation and logs any duplicate.
   - Until the address is there, and again if the lease runs out, nothing
     is forwarded by that uplink (`no_addr` among the drops); with several
     uplinks its hosts use the others meanwhile. When the provider gives
@@ -937,9 +942,12 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   pass: above, the guests reach the Internet only, the main network
   reaches everything, and the IoT network reaches one port of one host
   of the main network. Without `lan` rules every host reaches every
-  other. Carried: TCP, UDP, ping and the ICMP errors about them, IPv4
-  fragments. Not carried: other protocols, IPv6 fragments, multicast (so
-  no discovery by name, mDNS or SSDP, across networks). Traffic between
+  other. IPv4 carries TCP, UDP, ping, related errors and fragments.
+  IPv6 also carries ESP and other protocols. The router reads past IPv6
+  extension headers and applies the rules to the first fragment. The
+  remaining fragments follow that decision. For example, `--fw "lan deny
+  esp from net iot"` blocks new ESP flows from IoT. Multicast stays on
+  each network, including mDNS and SSDP. Traffic between
   LAN networks is never shaped. The statistics get a `between LAN
   networks:` line: packets forwarded, flows (each counted on the two
   workers that see it), and the notes the workers sent each other about
@@ -980,6 +988,19 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   the router advertisements. `--ip6-firewall off` forwards inbound packets
   without requiring a flow opened from the LAN; `--ra off` stops the
   advertisements.
+
+  Use `--ra-dns` to announce up to three IPv6 DNS servers in the RDNSS
+  option. A setting without a network name applies to every IPv6 LAN
+  unless overridden. Define the network before its override.
+
+  ```sh
+      --ra-dns uplink --ra-dns "lan fd00::53,fd00::54" --ra-dns "guests none"
+  ```
+
+  `uplink` uses DNS option 23 from the provider's DHCPv6 prefix replies
+  and requires `--wan-dhcp6 on`. Changes trigger an immediate advertisement
+  that withdraws removed servers. After restart the router waits for a
+  fresh reply before announcing provider DNS. The default is no DNS.
 - What the IPv6 firewall lets through (since 2026-12-16; SPEC, section 4,
   "IPv6: forwarding and firewall"): TCP, UDP and pings of the LAN hosts
   as before; also ESP and any other protocol, each as a flow between two
@@ -987,6 +1008,8 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   past to the protocol they carry (a routing header of type 0, hop-by-hop
   options out of their place and a chain that does not fit in the packet
   are refused); and fragments, the first of which must hold the ports.
+  Packet Too Big and other ICMPv6 errors can quote packets with extension
+  headers when the quote identifies an existing flow.
   From outside nothing begins without a rule:
 
   ```sh
@@ -1187,15 +1210,16 @@ above).
 `dist/grafana/natrouter-dashboard.json` is a Grafana dashboard over these
 series: RSS mismatches, links, throughput by port, packets by worker, drops
 by reason, hand-offs, sessions, NIC errors, buffers, shaper, free public
-ports, new flows refused, uplinks, how busy each lcore is. Import it
-(Dashboards, New, Import) and pick the Prometheus data source, or let
-Grafana load it from a directory (`dist/grafana/provisioning-example.yaml`).
+ports, new flows refused, uplinks, how busy each lcore is, and DHCP pool
+occupancy by network. Import it (Dashboards, New, Import) and pick the
+Prometheus data source, or let Grafana load it from a directory
+(`dist/grafana/provisioning-example.yaml`).
 
-`dist/prometheus/natrouter-alerts.yml` has three alert rules for the
-Prometheus server, on the two ways a worker runs out of room for new
-flows: packets dropped for want of a public port (`no_port`), packets
-dropped because the session table is full (`no_session`), and a pool with
-less than a tenth of its ports free for 5 minutes. Name the file under
+`dist/prometheus/natrouter-alerts.yml` covers dropped packets for
+`no_port` and `no_session`, a worker with less than a tenth of its public
+ports free for five minutes, and `NatRouterDhcpPoolNearlyFull`. The latter
+fires when active leases reach 90% of a network's capacity for five
+minutes. Capacity includes reservations. Name the file under
 `rule_files:` in `prometheus.yml` and reload the server; `promtool check
 rules` verifies it.
 

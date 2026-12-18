@@ -83,7 +83,7 @@ uint32_t flow_hash6(const uint8_t* ip) {
 
 Worker::Worker(unsigned id_, Shared& sh, int socket)
     : nat(id_, sh.cfg, sh.steer, socket), fw6(id_, sh.cfg, socket), lan(id_, sh.cfg, socket, true), id(id_), sh_(sh),
-      frags6_(sh.cfg.v6 && sh.cfg.fw6), ring_from_(id_), frag_from_(id_) {
+      frags6_(sh.cfg.v6 && (sh.cfg.fw6 || sh.cfg.lan_routing)), ring_from_(id_), frag_from_(id_) {
     if (id == 0 && !sh.cfg.portmap.empty()) pm_ann_left_ = 10;
     for (Side s : {LAN, WAN})
         for (unsigned i = 0; i < sh.cfg.nets(s); i++)
@@ -477,6 +477,16 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
         return drop(m, st.bad_ip);
     rte_be32_t sip = ld32(&arp->arp_data.arp_sip), tip = ld32(&arp->arp_data.arp_tip);
     const Net& net = net_of(m, side);
+    if (side == WAN && c.wan[m->vlan_tci].dhcp &&
+        (arp->arp_opcode == RTE_BE16(RTE_ARP_OP_REQUEST) || arp->arp_opcode == RTE_BE16(RTE_ARP_OP_REPLY)) &&
+        rte_is_valid_assigned_ether_addr(&eth->src_addr) &&
+        rte_is_same_ether_addr(&eth->src_addr, &arp->arp_data.arp_sha) &&
+        !rte_is_same_ether_addr(&eth->src_addr, &mac_of(m, side))) {
+        // A claim of the address, or another station probing it at the same time.
+        rte_be32_t claim = sip ? sip : (arp->arp_opcode == RTE_BE16(RTE_ARP_OP_REQUEST) ? tip : 0);
+        if (claim && sh_.checking4[m->vlan_tci].load() == claim)
+            sh_.checking4[m->vlan_tci].compare_exchange_strong(claim, 0);
+    }
     // (An uplink without an address yet, tip 0: nothing is ours.)
     bool ours = tip && (tip == net.ip || (side == WAN && tip == c.wan[m->vlan_tci].nat_ip));
     // Learn only from senders inside the subnet of the network the frame came
@@ -511,12 +521,12 @@ void Worker::arp_in(rte_mbuf* m, Side side) {
 
 // Asks for `target` on one network of that side: everyone, or the one
 // station `to` (the holder of an address someone else claims, neigh.hpp).
-void Worker::send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_ether_addr* to) {
+bool Worker::send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_ether_addr* to, bool probe) {
     rte_mbuf* m = rte_pktmbuf_alloc(sh_.pool);
-    if (!m) return;
+    if (!m) return false;
     m->vlan_tci = static_cast<uint16_t>(net);
     auto* data = reinterpret_cast<uint8_t*>(rte_pktmbuf_append(m, 60));  // minimum Ethernet frame
-    if (!data) return rte_pktmbuf_free(m);
+    if (!data) { rte_pktmbuf_free(m); return false; }
     std::memset(data, 0, 60);
     auto* eth = reinterpret_cast<rte_ether_hdr*>(data);
     auto* arp = reinterpret_cast<rte_arp_hdr*>(eth + 1);
@@ -530,11 +540,12 @@ void Worker::send_arp_req(Side side, unsigned net, rte_be32_t target, const rte_
     arp->arp_plen = 4;
     arp->arp_opcode = RTE_BE16(RTE_ARP_OP_REQUEST);
     arp->arp_data.arp_sha = mac_of(m, side);
-    put(&arp->arp_data.arp_sip, sh_.cfg.net(side, net).ip);
+    put(&arp->arp_data.arp_sip, probe ? 0u : sh_.cfg.net(side, net).ip);
     put(&arp->arp_data.arp_tip, target);
     st.arp_req_tx++;
     nd_prio(m, side);
     tx(side, m);
+    return true;
 }
 
 void Worker::ip4_in(rte_mbuf* m, Side side, bool from_nic) {

@@ -4,6 +4,7 @@
 
 #include <rte_config.h>
 
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +22,12 @@ struct Tag {
     bool dscp = false;
     bool carries(uint16_t v, uint16_t o) const { return vid == v && outer == o; }
     unsigned bytes() const { return (vid ? 4u : 0u) + (outer ? 4u : 0u); }
+};
+
+using Dns6 = std::array<In6, 3>;
+struct RaDns {
+    bool configured = false, uplink = false;
+    Dns6 servers{};
 };
 
 // What the router has on one link: its addresses there, the tag of the link
@@ -247,7 +254,13 @@ struct Config {
     bool fw6 = true;                    // stateful firewall: inbound only for flows opened from the LAN
     bool ra = true;                     // send router advertisements on the LAN
     uint32_t ra_interval_s = 200;
-    In6 ra_dns{};                       // recursive DNS server announced in the RA; zero = none
+    RaDns ra_dns, lan_dns6[MAX_LAN];
+    Dns6 provider_dns{}, withdrawn_dns{};
+    uint64_t dns_until = 0, withdraw_until = 0;
+    const RaDns& dns6(unsigned i) const {
+        const auto& local = lan_dns6[i];
+        return local.configured ? local : ra_dns;
+    }
     // Where the leases of the uplinks are kept from one run to the next
     // (lease.hpp). Empty = they are not: every start asks from the beginning.
     std::string lease_file;
