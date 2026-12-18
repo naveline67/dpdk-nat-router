@@ -1105,16 +1105,28 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   | `net NAME` instead of an address | the hosts of that LAN network: after `from` in an `out` rule, after `to` in an `in` rule, after either in a `lan` rule |
   | `via UPLINK` | only flows that leave or arrive by that uplink (`wan` when there is one). Not in a `lan` rule |
   | `time [DAYS] [HH:MM-HH:MM]` | only at these times. Days: `mon` ... `sun`, a range (`mon-fri`), a list (`sat,sun`); none = every day. Hours that pass midnight belong to the day they begin on. The machine's local time |
-  | `limit N/s`, `N/m`, `N/h` `[burst B]` | on `allow` rules: the rule lets that many new flows through, B at once (default N), and does not match beyond, so the rules after it decide. **Counted by each worker for itself**: with four workers up to four times N pass. For a forward and the DMZ host it counts packets |
+  | `limit N/s`, `N/m`, `N/h` `[burst B]` | on `allow` rules: the rule lets that many new flows through, B at once (default N), and does not match beyond, so the rules after it decide. All workers share one bucket, including both address families. For a forward and the DMZ host it counts packets |
+  | `per-source` after the rate and optional burst | give each source address its own bucket across workers. For example, `limit 6/m burst 2 per-source` allows two immediately, then one every ten seconds per source |
   | `log` | each packet the rule decides is a line of the router's output (the journal, as a service): `fw: in deny tcp 203.0.113.9:51234 -> 192.168.10.5:22 (rule 3)`. At most `--fw-log-rate` lines a second from each worker (default 20); the rest is counted as `log lines lost` |
 
   A rule that names a network or an uplink comes after the line that
   defines it. When a rule with `time` begins, the flows it refuses are
   ended, within about a second.
-- Forwards, the DMZ host and the rules changed while the router runs.
-  With `--control-socket PATH` the router listens on a Unix socket, for
-  root only, and `natrouter ctl` talks to it (`-s PATH` when it is not
-  `/run/natrouter/control`, the path the service has a directory for):
+  A per-source rule has space for 1,024 sources in 256 groups of four.
+  When a group fills, a new source falls through to the next rule. Follow
+  a limited allow with a matching deny to block excess traffic. A slot can
+  be reused once its bucket is full and idle for at least one minute.
+
+### Live configuration
+
+  Enable `control-socket /run/natrouter/control`. For another path use
+  `natrouter ctl -s PATH`. The socket belongs to the router user (0600).
+  Optional `control-group GROUP` grants the group all commands (0660).
+  The router user must be able to set this group, and clients need search
+  permission on the parent directories. Keep the directory writable only
+  by the administrator and router user. For the packaged systemd service,
+  add `SupplementaryGroups=netadmin` in a `[Service]` drop-in if the router
+  user needs membership in the group named by `control-group netadmin`.
 
   ```sh
   natrouter ctl fw list                          # the rules, numbered
@@ -1128,20 +1140,55 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   natrouter ctl dmz 192.168.10.9                 # or: dmz off, dmz show
   natrouter ctl stats                            # the statistics, here instead of in the router's output
   natrouter ctl leases                           # the leases of the DHCP server of the LAN (lan-dhcp)
+  natrouter ctl set udp-timeout 90
+  natrouter ctl set shape-down 95@wan
+  natrouter ctl set portmap 192.168.10.0/24
+  natrouter ctl reservation list
+  natrouter ctl reservation add 02:00:00:00:00:05 192.168.10.5 printer
+  natrouter ctl lease revoke 192.168.10.5
+  natrouter ctl reservation del 192.168.10.5
+  natrouter ctl save
+  natrouter ctl reload
   natrouter ctl help
   ```
 
   It exits with 0 when the router took the command, 1 when it refused it
   (with the reason), 2 when no router answers. A command is checked as
   the configuration is at start, and a refused one changes nothing.
-  **A change lasts until the router stops: the configuration file is not
-  written.** Put there what should stay. After a change the flows that
-  the new rules refuse are ended within about a second (counted as
+  Within about a second the router ends flows refused by the new rules
+  (counted as
   `sessions ended by a change of the rules`). A new forward also retires
   any mapping and sessions that used its public port or its inside
   endpoint. Making a host the DMZ host retires its dynamic mappings.
-  Other settings cannot be changed this way (SPEC, section 4, "Rules
-  and forwards that change while the router runs").
+
+  **Saving and reloading.** Set `control-state /var/lib/natrouter/policy`
+  to enable `ctl save`. It atomically replaces a private file containing
+  the complete firewall, forwards and DMZ, including deletions. A missing
+  file leaves the startup policy in place. A malformed snapshot stops
+  startup. A valid snapshot replaces only those three parts at startup.
+
+  `ctl reload` rereads the original configuration files with command-line
+  options in their original order, ignoring the snapshot. It replaces the
+  live policy, timeout settings, port mapping policy, existing shaper rates
+  and DHCP reservations together. Invalid input, a busy reservation or a
+  change requiring restart leaves the active configuration intact. Run
+  `ctl save` after reload to update an existing snapshot. Keep permanent
+  changes to other settings in the startup configuration.
+
+  **Runtime settings.** `set` accepts `udp-timeout`, `udp-unanswered-timeout`,
+  `udp-dns-timeout`, `tcp-est-timeout`, `tcp-trans-timeout`, `tcp-closed-timeout`
+  and `icmp-timeout` in seconds. Use `shape-up` or `shape-down` in Mbit/s,
+  optionally followed by `@UPLINK` (default first). Starting or stopping a
+  shaper or editing an `uplink` line requires restart. `set portmap` replaces
+  the allowlist with `on`, `off` or one LAN address or prefix. Disallowed
+  hosts lose their pins. Existing sessions follow normal expiry.
+
+  **DHCP.** A reservation uses the syntax of `lan-dhcp-host`. A conflicting
+  lease, offer or quarantined address blocks the change. Revoking a lease
+  removes the server record immediately. It leaves the reservation intact
+  and cannot force a client to stop using the address. Disconnect or
+  reconfigure the client before reassigning it.
+
 - `build/natrouter -- --help` lists every setting.
 
 **Before binding a NIC to DPDK, check it is not the one the machine is

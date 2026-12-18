@@ -67,6 +67,7 @@ lan-net 20:dscp=192.168.78.1/24,fd00:78::1/64 name=iot
 lan-net 30=192.168.79.1/24 name=guest
 lan-routing on
 control-socket $CTL
+control-state $TMP/policy
 fw lan deny from net guest to net lan log     # the guests open nothing towards the main network
 fw lan deny tcp from net iot to net lan port 2223
 CONF
@@ -386,7 +387,7 @@ refused "lan: ping to the far host refused on that uplink" ip netns exec nr-lan 
 ctl_ok "fw del 4" fw del 4
 check   "lan: ping to the far host passes again"          ip netns exec nr-lan ping -c 2 -W 2 100.64.9.9
 
-# A limit: 3 new connections a minute on each of the 4 workers, the rest refused by the rule after it.
+# A limit: 3 new connections a minute across all 4 workers, the rest refused by the rule after it.
 ctl_ok "fw add: a limit" fw add out allow tcp to 100.64.9.9 port 8080 limit 3/m log
 ctl_ok "fw add: what the limit lets through no more" fw add out deny tcp to 100.64.9.9 port 8080
 N=$(ip netns exec nr-lan python3 -c "
@@ -401,8 +402,8 @@ t = [threading.Thread(target=one) for _ in range(40)]
 for x in t: x.start()
 for x in t: x.join()
 print(len(got))")
-if [ "${N:-0}" -ge 3 ] && [ "$N" -le 13 ]; then ok "of 40 connections at once, $N pass (3 for each worker that saw some)"
-else fail "of 40 connections at once, ${N:-none} pass (expected 3 to 12)"; fi
+if [ "${N:-0}" -eq 3 ]; then ok "of 40 connections at once, $N pass (3 across all workers)"
+else fail "of 40 connections at once, ${N:-none} pass (expected 3)"; fi
 sleep 0.3
 in_log "an allow rule with log reports what it lets through" '^fw: out allow tcp 192\.168\.77\.10:[0-9]+ -> 100\.64\.9\.9:8080 \(rule 4\)'
 ctl_ok "fw del 5" fw del 5
@@ -483,6 +484,25 @@ WAIT=$((END - $(date +%s) + 2))
 [ $WAIT -gt 0 ] && { echo "  ...   waiting $WAIT s for the rule by time to end"; sleep $WAIT; }
 check "past its minutes the rule refuses nothing, without a command" ip netns exec nr-lan ping -c 2 -W 2 198.51.100.1
 
+ctl_ok "set a timeout" set udp-timeout 80
+ctl_ok "restrict port mappings" set portmap 192.168.77.10
+refused "port mappings outside the LAN" ctl set portmap 10.1.1.1
+refused "do not add a shaper core" ctl set shape-up 10
+echo "dmz-host 192.168.77.11" >>"$TMP/router.conf"
+ctl_ok "reload configuration" reload
+expect "reloaded DMZ" "dmz 192.168.77.11" ctl dmz show
+echo "fw bad rule" >>"$TMP/router.conf"
+refused "invalid reload" ctl reload
+expect "DMZ unchanged on error" "dmz 192.168.77.11" ctl dmz show
+sed -i '/^dmz-host /d; /^fw bad rule/d' "$TMP/router.conf"
+echo "workers 1" >>"$TMP/router.conf"
+refused "worker count requires restart" ctl reload
+sed -i '/^workers 1/d' "$TMP/router.conf"
+ctl_ok "change DMZ before saving" dmz 192.168.77.10
+ctl_ok "save forward" forward add tcp:8333:192.168.77.10:33
+ctl_ok "save source limit" fw add in allow tcp limit 1/m per-source
+ctl_ok "save the policy" save
+expect "saved file is private" "600" stat -c %a "$TMP/policy"
 kill -USR1 "$ROUTER_PID"; sleep 0.5
 stop_router
 echo "-- router statistics --"; grep -A7 '^workers rx' "$TMP/router.log" | tail -8
@@ -497,7 +517,13 @@ echo "== lan-routing off, a socket left by a run that died, priority from DSCP o
 python3 -c "
 import socket
 s = socket.socket(socket.AF_UNIX); s.bind('$CTL')"       # bound and never removed
-WAN_VLAN=832 start_router --lan-routing off --wan-vlan 832:dscp
+WAN_VLAN=832 start_router --lan-routing off --wan-vlan 832:dscp --control-group "$(id -gn)"
+expect "group control" "660" stat -c %a "$CTL"
+expect "DMZ restored" "dmz 192.168.77.10" ctl dmz show
+expect "forward restored" "tcp:8333:192.168.77.10:33" ctl forward list
+check "source limit restored" bash -c "'$BIN' ctl -s '$CTL' fw list | grep -q 'limit 1/m per-source'"
+ctl_ok "reload original with command-line options" reload
+expect "startup file has no DMZ" "dmz off" ctl dmz show
 in_log "router says the networks are not routed to each other" '^the 3 LAN networks are not routed to each other'
 in_log "and that the priority on the uplink comes from DSCP" '^WAN network 198\.51\.100\.2/24: VLAN 832, priority from DSCP$'
 check   "the router started over the dead socket, and answers on it" ctl fw list

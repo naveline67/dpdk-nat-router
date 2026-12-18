@@ -71,24 +71,50 @@ void Worker::fw_log(FwDir d, Proto pr, const In6& src, uint16_t sport, const In6
 // Worker 0, when the main lcore asks (Shared::ctl_ask): puts the rules and
 // forwards of the control socket in place of the ones in use, which it leaves
 // to the main lcore in exchange, and has every worker look at its sessions
-// again. Exchanging the two sets moves pointers: nothing is allocated or
-// freed here.
+// again. Prepare DHCP lease changes before pausing other workers and
+// publish the lease list after releasing them.
 void Worker::rules_apply() {
     sh_.ctl_ask.store(false);
     RuleSet* r = sh_.rules_new.exchange(nullptr);
     const bool again = sh_.review_ask.exchange(false);
     if (!r && !again) return;
+    // Only worker 0 touches the server. Check its current leases, never
+    // the (possibly older) list published to the control socket.
+    if (r && r->revoke && !dhcpd_revoke(r->revoke)) r->error = "no lease for that address";
+    if (r && r->settings && !dhcpd_update(*r->settings))
+        r->error = "reservation conflicts with an active lease, offer or quarantine";
+    const bool accepted = r && r->error.empty();
     sh_.change(id, [&] {
-        if (r) {
+        if (accepted && r->settings) {
+            Config& c = sh_.cfg;
+            Config& next = *r->settings;
+            static_cast<Timeouts&>(c) = next;
+            for (unsigned i = 0; i < c.nlan; i++)
+                c.dhcp_srv[i].hosts.swap(next.dhcp_srv[i].hosts);
+            if (c.portmap != next.portmap) {
+                c.portmap.swap(next.portmap);
+                sh_.portmap_gen++;
+                pm_ann_left_ = c.portmap.empty() ? 0 : 10;
+                pm_ann_next_ = now_;
+            }
+            c.portmap_all = next.portmap_all;
+            rte_spinlock_lock(&sh_.rate_lock);
+            for (unsigned u = 0; u < c.nwan; u++)
+                for (unsigned s = 0; s < 2; s++) c.wan[u].shape_bps[s] = next.wan[u].shape_bps[s];
+            sh_.rates_changed.store(true);
+            rte_spinlock_unlock(&sh_.rate_lock);
+        }
+        if (accepted && r->policy) {
             const auto& old = sh_.cfg.snat;
             if (old.dmz != r->snat.dmz || old.dmz_up != r->snat.dmz_up || old.fwd != r->snat.fwd) sh_.snat_gen++;
             std::swap(sh_.cfg.fw, r->fw);
             std::swap(sh_.cfg.snat, r->snat);
             sh_.rules_gen++;
         }
-        sh_.review_gen++;
+        if (again || (accepted && r->policy)) sh_.review_gen++;
     });
     sync();
+    if (accepted && r->settings && dhcpd_ && dhcpd_->dirty) dhcpd_publish();
     if (r) sh_.rules_done.fetch_add(1);
 }
 

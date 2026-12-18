@@ -155,10 +155,19 @@ rte_mbuf* FqCodel::dequeue(uint64_t now) {
 }
 
 Shaper::Shaper(uint64_t rate_bps, uint32_t overhead)
-    : rate_Bps_(rate_bps / 8 ? rate_bps / 8 : 1), overhead_(overhead) {
+    : rate_Bps_(0), overhead_(overhead), tokens_(0) {
+    set_rate(rate_bps);
+    tokens_ = burst_;
+}
+
+void Shaper::set_rate(uint64_t rate_bps) {
+    const uint64_t bytes = std::max<uint64_t>(1, rate_bps / 8);
+    if (bytes == rate_Bps_) return;
+    rate_Bps_ = bytes;
+    last_ns_ = 0;
     burst_ = static_cast<int64_t>(rate_Bps_ / 250);  // 4 ms of traffic
     if (burst_ < 3200) burst_ = 3200;
-    tokens_ = burst_;
+    tokens_ = std::min(tokens_, burst_);
 }
 
 unsigned Shaper::dequeue_burst(rte_mbuf** out, unsigned max, uint64_t now) {
@@ -207,6 +216,14 @@ void shaper_loop(Shared& sh, Shaper* shapers[][2], uint16_t txq) {
     uint64_t slept = 0, next_stats = 0;
     while (!sh.stop.load(std::memory_order_relaxed)) {
         uint64_t now = clock_ns();
+        if (unlikely(sh.rates_changed.load(std::memory_order_acquire))) {
+            rte_spinlock_lock(&sh.rate_lock);
+            for (unsigned u = 0; u < nwan; u++)
+                for (unsigned s = 0; s < 2; s++)
+                    if (shapers[u][s]) shapers[u][s]->set_rate(sh.cfg.wan[u].shape_bps[s]);
+            sh.rates_changed.store(false);
+            rte_spinlock_unlock(&sh.rate_lock);
+        }
         sh.shaper_alive_ms.store(now / 1000000, std::memory_order_relaxed);
         unsigned work = 0;
         for (int side = 0; side < 2; side++) {

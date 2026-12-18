@@ -726,12 +726,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     Config& cfg = g_sh.cfg;
+    std::vector<std::string> startup(argv + n, argv + argc);
     if (!parse_args(argc - n, argv + n, cfg)) {
         rte_eal_cleanup();
         return 1;
     }
     hide_secret_args();  // a credential given as an argument is no longer in what `ps` shows
 
+    if (!cfg.control_state.empty()) {
+        std::string text, err;
+        bool missing;
+        if (leases_read(cfg.control_state, text, missing, POLICY_MAX + 1)) {
+            if (text.size() > POLICY_MAX || !restore_policy(cfg, text, err)) die("invalid control-state file");
+        } else if (!missing) die("cannot read control-state file");
+    }
     std::vector<unsigned> lcores;
     unsigned lc;
     RTE_LCORE_FOREACH_WORKER(lc) lcores.push_back(lc);
@@ -1063,13 +1071,22 @@ int main(int argc, char** argv) {
     Control control;
     if (!cfg.control_socket.empty()) {
         std::string err;
-        if (!control.open(cfg.control_socket, err)) {
+        if (!control.open(cfg.control_socket, err, cfg.control_group)) {
             std::fprintf(stderr, "control-socket %s: %s\n", cfg.control_socket.c_str(), err.c_str());
             die("the control socket cannot be opened");
         }
         std::printf("control socket %s (natrouter ctl -s %s help)\n", cfg.control_socket.c_str(), cfg.control_socket.c_str());
     }
     ControlHooks hooks;
+    hooks.reload = [&](Config& next) {
+        auto words = startup;
+        std::vector<char*> args;
+        for (auto& s : words) args.push_back(s.data());
+        args.push_back(nullptr);
+        const bool ok = parse_args(static_cast<int>(words.size()), args.data(), next, &cfg);
+        hide_secret_args();
+        return ok;
+    };
     hooks.apply = [](RuleSet& next) {
         // Worker 0 takes the set at its next round and says when every
         // worker runs with it. A router whose workers do not go round (it is

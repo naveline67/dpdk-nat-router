@@ -219,6 +219,85 @@ void Worker::dhcpd_free(DhcpdPool& p, uint32_t ref) {
     l.end = 0;
 }
 
+bool Worker::dhcpd_revoke(rte_be32_t ip) {
+    if (!dhcpd_) return false;
+    for (auto& p : dhcpd_->pool) {
+        const auto& hosts = sh_.cfg.dhcp_srv[p.net].hosts;
+        uint32_t ref = DHCPD_NONE;
+        const uint32_t addr = rte_be_to_cpu_32(ip);
+        if (addr >= p.first && addr <= p.last) ref = addr - p.first;
+        for (uint32_t i = 0; i < hosts.size(); i++)
+            if (hosts[i].ip == ip) ref = DhcpdPool::FIXED | i;
+        if (ref == DHCPD_NONE || p.at(ref).state != DhcpdLease::BOUND) continue;
+        dhcpd_free(p, ref);
+        p.full_until = 0;
+        dhcpd_publish();
+        return true;
+    }
+    return false;
+}
+
+// Only worker 0 uses the reservations and their lease indices. Stage all
+// networks first. Unrelated leases, probes and declines stay in place.
+bool Worker::dhcpd_update(Config& next) {
+    if (!dhcpd_) return true;
+    auto busy = [this](const DhcpdLease& l) {
+        return l.state == DhcpdLease::PROBING || (l.state != DhcpdLease::FREE && l.end > now_);
+    };
+    std::vector<DhcpdLease> fixed[MAX_LAN];
+    bool changed[MAX_LAN]{};
+    for (auto& p : dhcpd_->pool) {
+        const auto& old = sh_.cfg.dhcp_srv[p.net].hosts;
+        const auto& hosts = next.dhcp_srv[p.net].hosts;
+        auto same = [](const DhcpHost& a, const DhcpHost& b) {
+            return a.ip == b.ip && rte_is_same_ether_addr(&a.mac, &b.mac);
+        };
+        if (std::equal(old.begin(), old.end(), hosts.begin(), hosts.end(), [&](const auto& a, const auto& b) {
+                return same(a, b) && a.name == b.name;
+            })) continue;
+        changed[p.net] = true;
+        for (size_t i = 0; i < old.size(); i++)
+            if (busy(p.fixed[i]) && std::none_of(hosts.begin(), hosts.end(), [&](const auto& h) { return same(old[i], h); }))
+                return false;
+        for (const auto& h : hosts) {
+            auto& l = fixed[p.net].emplace_back();
+            const auto it = std::find_if(old.begin(), old.end(), [&](const auto& a) { return same(a, h); });
+            if (it != old.end()) l = p.fixed[it - old.begin()];
+            else {
+                const uint32_t addr = rte_be_to_cpu_32(h.ip);
+                if (addr >= p.first && addr <= p.last && busy(p.range[addr - p.first])) return false;
+                const auto m = p.by_mac.find(station(h.mac));
+                if (m != p.by_mac.end() && busy(p.at(m->second))) return false;
+            }
+            l.fixed = true;
+            l.mac = h.mac;
+            l.name = h.name;
+        }
+    }
+    for (auto& p : dhcpd_->pool) {
+        if (!changed[p.net]) continue;
+        auto& s = sh_.cfg.dhcp_srv[p.net];
+        auto mark = [&](rte_be32_t ip, bool reserve) {
+            const uint32_t addr = rte_be_to_cpu_32(ip);
+            if (addr < p.first || addr > p.last) return;
+            if (reserve) dhcpd_free(p, addr - p.first);
+            p.range[addr - p.first].fixed = reserve;
+        };
+        for (const auto& h : s.hosts) mark(h.ip, false);
+        for (const auto& h : next.dhcp_srv[p.net].hosts) {
+            mark(h.ip, true);
+            const auto it = p.by_mac.find(station(h.mac));
+            if (it != p.by_mac.end()) dhcpd_free(p, it->second);
+        }
+        for (auto ip : s.routers) mark(ip, true);
+        p.fixed.swap(fixed[p.net]);
+        p.full_until = 0;
+        dhcpd_->dirty = true;
+    }
+    // The configuration vectors follow at the worker barrier before publication.
+    return true;
+}
+
 // The lease this host has or is being offered: NONE when it has none. A host
 // of the configuration has the one of its address, and nothing else.
 uint32_t Worker::dhcpd_find(DhcpdPool& p, const DhcpdReq& r) {

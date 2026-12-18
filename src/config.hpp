@@ -142,6 +142,7 @@ struct DhcpServer {
 
 // A range of IPv4 addresses.
 struct Prefix4 {
+    bool operator==(const Prefix4&) const = default;
     rte_be32_t ip = 0, mask = 0;
     bool has(rte_be32_t a) const { return ((a ^ ip) & mask) == 0; }
 };
@@ -170,7 +171,19 @@ struct Port {
     Side side = LAN;
 };
 
-struct Config {
+struct Timeouts {
+    uint32_t udp_timeout_s = 120;
+    // Two kinds of UDP flow are forgotten sooner (nat.hpp, idle_timeout_ms).
+    // Neither is ever kept longer than udp_timeout_s.
+    uint32_t udp_unanswered_timeout_s = 30;  // packets seen in one direction only
+    uint32_t udp_dns_timeout_s = 10;         // the remote port is 53
+    uint32_t tcp_est_timeout_s = 7440;
+    uint32_t tcp_trans_timeout_s = 240;
+    uint32_t tcp_closed_timeout_s = 10;
+    uint32_t icmp_timeout_s = 60;
+};
+
+struct Config : Timeouts {
     Config() { lan[0].name = "lan"; }
     Port ports[MAX_PORTS] = {{0, LAN}, {1, WAN}};  // built from the networks: build_ports()
     unsigned nports = 2;
@@ -197,15 +210,6 @@ struct Config {
     uint32_t mbufs = 0;                 // packet buffers in the pool; 0 = as many as the workers and the shaper call for
     uint16_t nat_port_first = 1024, nat_port_last = 65535;
     bool eif = false;                   // endpoint-independent filtering (full cone)
-    uint32_t udp_timeout_s = 120;
-    // Two kinds of UDP flow are forgotten sooner (nat.hpp, idle_timeout_ms).
-    // Neither is ever kept longer than udp_timeout_s.
-    uint32_t udp_unanswered_timeout_s = 30;  // packets seen in one direction only
-    uint32_t udp_dns_timeout_s = 10;         // the remote port is 53
-    uint32_t tcp_est_timeout_s = 7440;
-    uint32_t tcp_trans_timeout_s = 240;
-    uint32_t tcp_closed_timeout_s = 10;
-    uint32_t icmp_timeout_s = 60;
     uint32_t max_sessions = 1u << 18;   // per worker
     // The most one LAN host may hold of a worker's session table and of each
     // of its pools of public ports, in percent (nat.hpp, HostUse). 100 = no
@@ -245,7 +249,9 @@ struct Config {
     uint32_t fw_log_rate = 20;
     // Unix socket on which forwards, the DMZ host and rules are changed while
     // the router runs (control.hpp). Empty = none.
-    std::string control_socket;
+    std::string control_socket, control_group, control_state;
+    // File settings that require a restart, in startup order (including EAL).
+    std::vector<std::pair<std::string, std::string>> fixed_settings;
 
     // IPv6: forwarded, never translated. Enabled by --lan-ip6. It leaves by
     // one uplink, the one that has an IPv6 gateway.
@@ -430,7 +436,11 @@ bool check_static(const Config& c, const StaticNat& snat, std::string& err);
 // --config FILE, whose lines are the same settings under the same names.
 // Settings apply in the order they are read. Returns false and prints the
 // problem on error.
-bool parse_args(int argc, char** argv, Config& cfg);
+bool parse_args(int argc, char** argv, Config& cfg, const Config* running = nullptr);
+bool live_setting(Config& next, const std::string& key, const std::string& value, std::string& err);
+bool restore_policy(Config& c, const std::string& text, std::string& err);
+bool check_dhcp_servers(Config& c, std::string& err);
+bool parse_dhcp_host(const char* v, Config& c, std::string& err);
 
 // Writes over, in the arguments the last parse_args read, the values that
 // are credentials (the authentication option of DHCP, 90, and of DHCPv6,

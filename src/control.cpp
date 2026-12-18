@@ -1,4 +1,6 @@
 #include "control.hpp"
+#include "lease.hpp"
+#include <grp.h>
 
 #include <arpa/inet.h>
 #include <poll.h>
@@ -20,7 +22,7 @@ namespace nr {
 namespace {
 const char* HELP =
     "fw list                         the firewall rules, numbered in the order they are judged in\n"
-    "fw add RULE                     a rule at the end of the list (the syntax of fw-rule)\n"
+    "fw add RULE                     a rule at the end of the list (the syntax of fw)\n"
     "fw insert N RULE                a rule before rule N\n"
     "fw del N                        rule N away\n"
     "fw flush                        every rule away\n"
@@ -31,7 +33,11 @@ const char* HELP =
     "leases                          the leases the DHCP server gave the LAN hosts (lan-dhcp): network, address,\n"
     "                                MAC address, host name, and how long the lease still runs\n"
     "stats                           the statistics, as the router prints them\n"
-    "A change lasts until the router stops: the configuration file is not written.\n";
+    "set SETTING VALUE               UDP, TCP or ICMP timeout, shape-up/down MBIT[@UPLINK], portmap on|off|CIDR\n"
+    "reservation list | add MAC ADDR [NAME] | del ADDR\n"
+    "lease revoke ADDR               forget a DHCP lease on the server\n"
+    "save                            save rules, forwards and DMZ to control-state\n"
+    "reload                          reread startup settings, ignoring the saved snapshot\n";
 
 std::string fail(const std::string& why) { return "error: " + why + "\n"; }
 
@@ -59,6 +65,33 @@ bool split_uplink(const Config& c, std::string& v, unsigned& up, std::string& er
 
 std::string on_uplink(const Config& c, unsigned up) { return c.nwan > 1 ? "@" + c.wan[up].name : std::string(); }
 
+std::string forward_text(const Config& c, const Forward& f) {
+    std::string out = std::string(f.proto == P_TCP ? "tcp:" : "udp:") + std::to_string(f.pub_first);
+    if (f.pub_last != f.pub_first) out += "-" + std::to_string(f.pub_last);
+    return out + ":" + ip4(f.host) + ":" + std::to_string(f.in_first) + on_uplink(c, f.up);
+}
+
+// Avoid copying addresses and prefixes being updated by the provider clients.
+void copy_networks(const Config& c, Config& next) {
+    next.nlan = c.nlan;
+    next.nwan = c.nwan;
+    for (unsigned i = 0; i < c.nlan; i++) {
+        next.lan[i].name = c.lan[i].name;
+        next.lan[i].ip = c.lan[i].ip;
+        next.lan[i].mask = c.lan[i].mask;
+        next.dhcp_srv[i] = c.dhcp_srv[i];
+    }
+    for (unsigned i = 0; i < c.nwan; i++) {
+        next.wan[i].name = c.wan[i].name;
+        next.wan[i].set = c.wan[i].set;
+        next.wan[i].dhcp = c.wan[i].dhcp;
+        for (unsigned s = 0; s < 2; s++) next.wan[i].shape_bps[s] = c.wan[i].shape_bps[s];
+    }
+    static_cast<Timeouts&>(next) = c;
+    next.portmap = c.portmap;
+    next.portmap_all = c.portmap_all;
+}
+
 bool parse_ports(const std::string& s, uint16_t& lo, uint16_t& hi) {
     char* end = nullptr;
     const unsigned long a = std::strtoul(s.c_str(), &end, 10);
@@ -79,6 +112,7 @@ bool parse_ports(const std::string& s, uint16_t& lo, uint16_t& hi) {
 std::string control_exec(Shared& sh, const std::string& line, const ControlHooks& hooks, bool* changed) {
     const Config& c = sh.cfg;
     if (changed) *changed = false;
+    if (line.find('\0') != std::string::npos) return fail("invalid command");
     std::vector<std::string> w;
     std::istringstream in(line);
     for (std::string t; in >> t;) w.push_back(t);
@@ -94,12 +128,83 @@ std::string control_exec(Shared& sh, const std::string& line, const ControlHooks
         std::string err;
         if (!check_static(c, next.snat, err)) return fail(err);
         if (!hooks.apply || !hooks.apply(next)) return fail("the workers did not take the change: nothing was changed");
+        if (!next.error.empty()) return fail(next.error);
         if (changed) *changed = true;
         return note + "ok\n";
     };
 
     if (w[0] == "help") return std::string(HELP) + "ok\n";
     if (w[0] == "stats" && w.size() == 1) return (hooks.stats ? hooks.stats() : std::string()) + "ok\n";
+
+    if (w[0] == "save" && w.size() == 1) {
+        if (c.control_state.empty()) return fail("configure control-state first");
+        std::string text = "natrouter-policy 1\n", err;
+        for (const auto& it : c.fw.list()) text += "fw " + it.text + "\n";
+        for (const auto& f : c.snat.fwd) text += "forward " + forward_text(c, f) + "\n";
+        if (c.snat.dmz) text += "dmz-host " + ip4(c.snat.dmz) + on_uplink(c, c.snat.dmz_up) + "\n";
+        text += "end\n";
+        Config check;
+        copy_networks(c, check);
+        if (text.size() > POLICY_MAX || !restore_policy(check, text, err)) return fail("cannot serialize policy");
+        if (!leases_write(c.control_state, text, err)) return fail(err);
+        return "ok\n";
+    }
+
+    if (w[0] == "reservation" && w.size() == 2 && w[1] == "list") {
+        std::string out;
+        for (unsigned i = 0; i < c.nlan; i++)
+            for (const auto& h : c.dhcp_srv[i].hosts) {
+                char mac[RTE_ETHER_ADDR_FMT_SIZE];
+                rte_ether_format_addr(mac, sizeof mac, &h.mac);
+                out += c.lan[i].name + " " + mac + " " + ip4(h.ip) + (h.name.empty() ? "" : " " + h.name) + "\n";
+            }
+        return out + "ok\n";
+    }
+    if (w[0] == "lease" && w.size() == 3 && w[1] == "revoke") {
+        RuleSet next;
+        next.policy = false;
+        if (inet_pton(AF_INET, w[2].c_str(), &next.revoke) != 1 || !next.revoke) return fail("lease revoke ADDR");
+        return commit(next);
+    }
+    if (w[0] == "set" || w[0] == "reservation" || w[0] == "reload") {
+        Config candidate;
+        RuleSet next;
+        next.settings = &candidate;
+        next.policy = w[0] == "reload";
+        std::string err;
+        if (next.policy) {
+            if (w.size() != 1 || !hooks.reload || !hooks.reload(candidate))
+                return fail("configuration invalid or change requires restart (see router log)");
+            if (candidate.nwan != c.nwan || candidate.nlan != c.nlan) return fail("network change requires restart");
+            next.fw = std::move(candidate.fw);
+            next.snat = std::move(candidate.snat);
+        } else {
+            copy_networks(c, candidate);
+            if (w[0] == "set") {
+                if (w.size() != 3) return fail("set SETTING VALUE");
+                if (!live_setting(candidate, w[1], w[2], err)) return fail(err);
+            } else {
+                if (w.size() >= 4 && w[1] == "add") {
+                    if (!parse_dhcp_host(rest(2).c_str(), candidate, err)) return fail(err);
+                } else if (w.size() == 3 && w[1] == "del") {
+                    rte_be32_t ip;
+                    if (inet_pton(AF_INET, w[2].c_str(), &ip) != 1 || c.lan_of(ip) < 0) return fail("expected a LAN address");
+                    auto& hosts = candidate.dhcp_srv[c.lan_of(ip)].hosts;
+                    auto it = std::find_if(hosts.begin(), hosts.end(), [ip](const auto& h) { return h.ip == ip; });
+                    if (it == hosts.end()) return fail("no such reservation");
+                    hosts.erase(it);
+                } else return fail("reservation list | add MAC ADDR [NAME] | del ADDR");
+                if (!check_dhcp_servers(candidate, err)) return fail(err);
+            }
+        }
+        for (unsigned u = 0; u < c.nwan; u++) {
+            if (c.wan[u].name != candidate.wan[u].name) return fail("changing uplinks requires restart");
+            for (unsigned s = 0; s < 2; s++)
+                if (!!candidate.wan[u].shape_bps[s] != !!c.wan[u].shape_bps[s])
+                    return fail("starting or stopping a shaper requires restart");
+        }
+        return commit(next);
+    }
 
     if (w[0] == "leases" && w.size() == 1) {
         if (!c.dhcpd) return fail("no LAN network has a DHCP server (lan-dhcp)");
@@ -166,11 +271,7 @@ std::string control_exec(Shared& sh, const std::string& line, const ControlHooks
     if (w[0] == "forward" && w.size() >= 2) {
         if (w[1] == "list" && w.size() == 2) {
             std::string out;
-            for (const Forward& f : c.snat.fwd) {
-                out += std::string(f.proto == P_TCP ? "tcp:" : "udp:") + std::to_string(f.pub_first);
-                if (f.pub_last != f.pub_first) out += "-" + std::to_string(f.pub_last);
-                out += ":" + ip4(f.host) + ":" + std::to_string(f.in_first) + on_uplink(c, f.up) + "\n";
-            }
+            for (const Forward& f : c.snat.fwd) out += forward_text(c, f) + "\n";
             return out + "ok\n";
         }
         if ((w[1] != "add" && w[1] != "del") || w.size() != 3) return fail("forward list | forward add SPEC[@UPLINK] | forward del PROTO:PUBLIC[-LAST][@UPLINK]");
@@ -216,7 +317,13 @@ std::string control_exec(Shared& sh, const std::string& line, const ControlHooks
     return fail("unknown command (try: help)");
 }
 
-bool Control::open(const std::string& path, std::string& err) {
+bool Control::open(const std::string& path, std::string& err, const std::string& group) {
+    gid_t gid = 0;
+    if (!group.empty()) {
+        auto* entry = getgrnam(group.c_str());
+        if (!entry) { err = "unknown control-group " + group; return false; }
+        gid = entry->gr_gid;
+    }
     sockaddr_un sa{};
     sa.sun_family = AF_UNIX;
     if (path.empty() || path.size() >= sizeof sa.sun_path) { err = "the path is empty or too long"; return false; }
@@ -235,12 +342,13 @@ bool Control::open(const std::string& path, std::string& err) {
     }
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) { err = std::strerror(errno); return false; }
-    // Only the user the router runs as may talk to it: the mode is set by the mask, before the socket exists.
+    // Bind privately before granting the selected group access.
     const mode_t old = umask(0177);
     const int rc = bind(fd, reinterpret_cast<const sockaddr*>(&sa), sizeof sa);
     const int bind_errno = errno;
     umask(old);
-    if (rc != 0 || listen(fd, 8) != 0) {
+    if (rc != 0 || (!group.empty() && (chown(path.c_str(), static_cast<uid_t>(-1), gid) != 0 ||
+                                        chmod(path.c_str(), 0660) != 0)) || listen(fd, 8) != 0) {
         err = std::strerror(rc != 0 ? bind_errno : errno);
         ::close(fd);
         if (rc == 0) unlink(path.c_str());

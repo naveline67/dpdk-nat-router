@@ -14,17 +14,17 @@ keep ordinary TCP and UDP on the worker selected by RSS and verify
 - [x] Handle IPv6 extension headers, fragments and protocols such as ESP between LAN networks under the same firewall rules as unfragmented traffic.
 - [x] Show DHCP pool occupancy per network in Grafana and alert when a pool is nearly full.
 
-## Next — firewall and live configuration
+## Firewall and live configuration
 
-- [ ] Enforce a single rate limit across workers for a firewall rule.
-- [ ] Add per-source rate limits with bounded memory and expiry.
-- [ ] Persist live rule, forward and DMZ changes across restarts.
-- [ ] Reload configuration atomically and keep the active configuration if validation fails.
-- [ ] Let an administrator grant control socket access to a Unix group.
-- [ ] Change timeouts, shaper rates and port mapping policy through `natrouter ctl`.
-- [ ] Add and remove DHCP reservations and revoke leases through `natrouter ctl`. Lease listing already works.
+- [x] Enforce a single rate limit across workers for a firewall rule.
+- [x] Add per-source rate limits with bounded memory and expiry.
+- [x] Persist live rule, forward and DMZ changes across restarts.
+- [x] Reload configuration atomically and keep the active configuration if validation fails.
+- [x] Let an administrator grant control socket access to a Unix group.
+- [x] Change timeouts, shaper rates and port mapping policy through `natrouter ctl`.
+- [x] Add and remove DHCP reservations and revoke leases through `natrouter ctl`.
 
-## LAN services and discovery
+## Next — LAN services and discovery
 
 - [ ] Resolve local hostnames from DHCP leases and reservations, and expire stale records.
 - [ ] Relay mDNS and SSDP between explicitly selected LAN networks.

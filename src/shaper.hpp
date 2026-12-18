@@ -60,6 +60,7 @@ private:
 class Shaper {
 public:
     Shaper(uint64_t rate_bps, uint32_t overhead);
+    void set_rate(uint64_t rate_bps);
     void enqueue(rte_mbuf* m, uint64_t now_ns) { q.enqueue(m, now_ns); }
     unsigned dequeue_burst(rte_mbuf** out, unsigned max, uint64_t now_ns);
 

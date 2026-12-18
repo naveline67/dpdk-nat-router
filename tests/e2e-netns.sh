@@ -662,7 +662,8 @@ stop_router
 echo "-- router statistics --"; grep -A6 '^workers rx' "$TMP/router.log" | tail -6
 
 echo "== 4 workers + shaper, both directions limited to 20 Mbit/s =="
-start_router --shape-down 20 --shape-up 20
+start_router --shape-down 35 --shape-up 20 --control-socket "$TMP/control"
+check "retune the live download shaper to 20 Mbit/s" "$BIN" ctl -s "$TMP/control" set shape-down 20@wan
 first_packet " (shaped)"
 check "ping through shaper" ip netns exec nr-lan ping -c 4 -W 2 100.64.9.9
 WAKES=$(lcore_wakeups)

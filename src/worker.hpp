@@ -67,6 +67,12 @@ constexpr uint16_t FRAG_NOTE_TYPE = 0x88B6;
 struct RuleSet {
     Firewall fw;
     StaticNat snat;
+    // The main lcore owns the candidate until rules_done. Worker 0
+    // returns a refusal here if an address has become busy.
+    Config* settings = nullptr;
+    rte_be32_t revoke = 0;
+    std::string error{};
+    bool policy = true;
 };
 
 // A packet that a rule with `log` decided, for the main lcore to print: a
@@ -191,6 +197,7 @@ struct Shared {
     std::atomic<bool> review_ask{false};
     std::atomic<bool> ctl_ask{false};             // one of the two above is set: all worker 0 reads per round
     std::atomic<uint32_t> rules_done{0};          // moves when worker 0 has put a set in place
+    uint32_t portmap_gen = 0;
     uint32_t rules_gen = 0, snat_gen = 0, review_gen = 0;       // written inside change(): new rules; sessions to look at again
     // The minute of the week in local time, 0 = Monday 00:00, for the rules
     // with hours. Written by the main lcore, read when such a rule is judged.
@@ -221,8 +228,10 @@ struct Shared {
     std::atomic<bool> stop{false};
     uint64_t start_ms = 0;          // immutable once the workers start
     uint64_t portmap_epoch_ms = 0;  // reset inside change() when a public address changes
-    // When the shaper lcore last went round its loop (clock_ms), for the
-    // watchdog of the main lcore.
+    // The shaper reads rates under this lock only after a live update.
+    rte_spinlock_t rate_lock = RTE_SPINLOCK_INITIALIZER;
+    std::atomic<bool> rates_changed{false};
+    // Last shaper round (clock_ms), for the watchdog of the main lcore.
     std::atomic<uint64_t> shaper_alive_ms{0};
     // The time the shaper lcore slept because it had nothing to send (idle.hpp), in nanoseconds.
     std::atomic<uint64_t> shaper_sleep_ns{0};
@@ -417,6 +426,8 @@ private:
     // The DHCP server of the LAN networks (dhcpd.cpp)
     struct DhcpdReq;
     void dhcpd_make();
+    bool dhcpd_update(Config& next);
+    bool dhcpd_revoke(rte_be32_t ip);
     bool dhcpd_wants(rte_mbuf* m);       // a frame sent to everyone on a LAN network: a request to the server?
     // The same for a packet sent to an address of the router. Out of line:
     // ip4_in is the path of every packet, and must not grow by what only this needs.
@@ -494,7 +505,7 @@ private:
         FwCtx x;
         x.tow = static_cast<uint16_t>(sh_.tow.load(std::memory_order_relaxed));
         x.now_ms = now_;
-        x.lim = lim_;
+        x.count = true;
         return x;
     }
     bool fw_judge(FwDir d, Proto pr, rte_be32_t src, rte_be16_t sport, rte_be32_t dst, rte_be16_t dport, unsigned up, int net);
@@ -614,10 +625,10 @@ private:
     unsigned lheld_from_[LAN_HOLD];  // who needs the note for a first IPv6 fragment
     unsigned nlheld_ = 0;
     bool lan_final_ = false;             // lan_retry is judging the held packets: none is held a second time
-    FwBucket lim_[FW_MAX_LIMITS];        // the buckets of the rules with a limit, as this worker counts them
     uint64_t log_window_ = 0;            // rate limit of the packets reported for the rules with `log`
     uint32_t log_count_ = 0;
-    uint32_t rules_seen_ = 0, snat_seen_ = 0, review_seen_ = 0;  // Shared::rules_gen and review_gen this worker is in line with
+    uint32_t portmap_seen_ = 0;
+    uint32_t snat_seen_ = 0, review_seen_ = 0;  // Shared::snat_gen and review_gen this worker is in line with
     uint64_t review_tick_ = 0;
     uint32_t gen_ = 0;                   // Shared::gen this worker is in line with
     uint32_t addr_seen_[MAX_WAN] = {};   // Shared::addr_gen its port pools were built for

@@ -3108,7 +3108,7 @@ listening port.
 
 ```
 --fw "out|in|lan allow|deny [tcp|udp|icmp|esp|all] [from WHO [port N[-M]]] [to WHO [port N[-M]]]
-      [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]"
+      [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B] [per-source]] [log]"
 WHO = ADDR[/LEN] | any | net NAME
 ```
 
@@ -3190,13 +3190,13 @@ section 8):
   connections, new UDP exchanges, each new `ping` command), except for a
   forward and the DMZ host, whose every packet is judged: there it is a
   limit of packets.
-- **A limit is per worker.** Each worker has its own count (a token
-  bucket), since a count shared between workers would be written by
-  all of them on the packet path. From the WAN, and from one LAN host,
-  the flows spread over the workers by their ports, so `limit 6/m` lets
-  through up to 6 a minute on each worker, 24 with four. Seen from one
-  remote host trying one port it is less regular: it depends on which
-  workers its source ports fall on.
+- All workers and both family lists share a rule's token bucket. A
+  matching limited rule locks only its bucket group. Worker timestamps
+  can arrive out of order, so the refill clock never moves backwards.
+  Session review consumes no tokens. With `per-source` the family and
+  source address identify a bucket. A keyed hash selects four slots out
+  of 1,024. A full group falls through for an unknown source. A slot
+  expires lazily after at least 60 seconds idle and complete refill.
 - `log`: each packet the rule decides, allowed or refused, is reported
   as a line of the router's output:
   `fw: in deny tcp 203.0.113.9:51234 -> 192.168.10.5:22 (rule 3)`, with
@@ -3220,7 +3220,7 @@ the week, the buckets, the log queue and its rate; `tests/e2e-lan.sh`
 for a rule by network, one by uplink, one by time (refusing inside its
 minutes, another one silent outside its hours, and the first one ending
 by itself with the minute), a limit of 3 a minute (of 40 connections at
-once 12 pass: 3 on each of the 4 workers) and the log lines of a `deny`
+once 3 pass across the 4 workers) and the log lines of a `deny`
 and of an `allow` rule. Not verified: a change of summer time; a rule by
 uplink with two uplinks outside the unit tests.
 
@@ -3238,6 +3238,9 @@ one command and prints the answer:
 fw list | fw add RULE | fw insert N RULE | fw del N | fw flush
 forward list | forward add SPEC[@UPLINK] | forward del tcp|udp|both:PUBLIC[-LAST][@UPLINK]
 dmz show | dmz ADDR[@UPLINK] | dmz off
+set SETTING VALUE | reload | save
+reservation list | reservation add MAC ADDR [NAME] | reservation del ADDR
+leases | lease revoke ADDR
 stats | help
 ```
 
@@ -3253,16 +3256,20 @@ stats | help
   that is not a host of a LAN network, a public port another forward
   has, UDP port 68 of an uplink that takes its address by DHCP, a
   network or an uplink nobody has. A refused command changes nothing.
-- **A change lasts until the router stops.** The configuration file is
-  not written: what should stay goes into the file as well.
+- `save` atomically replaces `control-state` with the full rule list,
+  forwards and DMZ. Startup validates this snapshot before replacing
+  the configured policy. `reload` parses the original startup sources
+  again, bypassing the snapshot. Startup-only settings must match in
+  order and value. See [Live configuration](MANUAL.md#live-configuration)
+  for supported settings and persistence.
 - The protocol is one line in, lines out, the last one `ok` or `error:
   ...`, one command per connection, so `socat` or a few lines of any
   language do as well as `natrouter ctl`. The newline must arrive within
   250 ms and fit within 4096 bytes including the command. An incomplete
   command changes nothing.
-- Who may: the socket is created for its owner only (mode 0600), and the
-  router runs as root. There is no other check: whoever can write to
-  the socket can open the firewall.
+- The socket starts at 0600. With `control-group`, the router sets the
+  socket group and mode 0660 before listening. Anyone with write access
+  can open the firewall.
 - A socket file left by a router that died is replaced at start. One
   that another process still answers on is a start error, as is a path
   that holds something else than a socket.
@@ -3279,9 +3286,12 @@ How a change is made (amendment 22):
   is between two rounds of its loop and has said so. Exchanging two
   sets moves a few pointers; nothing is allocated or freed by a worker,
   and the old set goes back to the main lcore, which frees it.
-- No worker reads the rules while they are exchanged, and none needs a
-  lock or an atomic to read them afterwards: the packet path is the one
-  of before.
+- The same barrier publishes timeouts, port mapping policy, rates and
+  DHCP reservations. Worker 0 checks live leases before committing and
+  preserves unrelated offers, declines and leases. Each worker removes
+  pins outside the new policy. The shaper takes a synchronized copy of
+  changed rates between bursts and keeps its queues. Only rules with
+  limits synchronize token consumption.
 - The main lcore waits for worker 0 to say it is done (2 s at most; a
   router whose workers do not go round answers `error`), then answers
   the caller. The change is printed in the router's output (`control:
@@ -3339,13 +3349,12 @@ Verified:
   exit statuses; `stats`; the socket's mode, its removal at stop, and a
   start over a dead socket.
 
-Not verified, not built: the service with the socket (the unit has the
-directory, `tests/systemd-test.sh` does not use it); anything on the
-X710; changes to anything but rules, forwards and the DMZ host
-(uplinks, timeouts, shaper rates still need a restart); writing the
-changes back to a file; reading the rules again from the file on a
-signal; a group or a second user for the socket; several commands in
-one change (two `fw add` are two reviews).
+The TAP suites also exercise the socket group mode, saving and restoring
+policy across a restart, valid and rejected reloads, shaper retuning and
+live DHCP changes. `tests/systemd-test.sh` exercises the group socket,
+policy save and reload under the service restrictions on TAP devices.
+X710 validation of the live commands remains open. Separate commands
+still commit separately.
 
 ### IPv6: forwarding and firewall
 
@@ -3629,10 +3638,9 @@ gives them (section 3, "Addresses from the provider").
 - A value that is not valid stops the start; in a file the message names
   the file and the line. Numbers are checked strictly (`30s` is refused,
   it used to be read as 30), and so is an argument that is not an option.
-- The file is read at start only. Forwards, the DMZ host and the rules
-  can be changed afterwards through the control socket (section 4,
-  "Rules and forwards that change while the router runs"); the file is
-  not written by it, and every other setting still means a restart.
+- `ctl reload` rereads the file and applies the supported changes together
+  (section 4, "Rules and forwards that change while the router runs").
+  `ctl save` writes a separate policy file. Both leave the startup file intact.
 - Two settings size the packet buffers: `lan-mtu` (how long a frame is)
   and `mbufs` (how many buffers); section 3, "Jumbo frames on the LAN".
 - One kind of value is a credential: the authentication option a provider
@@ -4266,18 +4274,8 @@ Not built yet, in the order I would do them:
    added and removed, a rule with `log`), then two LAN networks on VLANs
    with `lan-routing`, which is also the first run of VLAN tags through
    the router on the card; `rss_mismatch` must stay 0 and `handoff` must
-   not grow with TCP or UDP between the networks. Then, in the order I
-   would take them:
-   the service with the socket in `tests/systemd-test.sh`; a limit that
-   is one count for the router and not one per worker (it needs a count
-   the workers share, or the main lcore dealing out shares); a limit per
-   source address, which is what a limit on a port open to the Internet
-   is usually wanted for; the changes written back to a file, or the
-   file read again on a signal; other settings through the socket
-   (timeouts, the shaper's rates, `portmap`); multicast between LAN
-   networks for discovery (an mDNS and SSDP relay); what a rule or a flow
-   between LAN networks costs per packet, which needs them in the
-   benchmark; a group for the socket instead of root alone.
+   not grow with TCP or UDP between the networks. Other work includes
+   mDNS and SSDP relay and benchmarking rules and inter-LAN flows.
 13. **One subnet on several ports, what remains** (built 2026-12-13, on
    TAP devices only). First a run on a card with three ports or more,
    both LAN ports in one VLAN of a real switch: `rss_mismatch` 0 with
@@ -4300,8 +4298,7 @@ Not built yet, in the order I would do them:
    printer, each seen to get and to renew a lease, and the leases
    surviving a restart of the service (`lan-dhcp-leases` in
    `/var/lib/natrouter`). Still open are names for the hosts, which
-   need a small DNS answerer in the router; the reserved hosts and the
-   leases through the control socket; a relay.
+   need a small DNS answerer in the router, and a relay.
 15. **VLAN tags and the NIC, what remains** (removal built 2026-12-14,
    section 3). First a tagged frame through the router on the X710 with
    the card removing the tag: the home switch does not carry a VLAN

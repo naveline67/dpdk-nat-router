@@ -12,8 +12,9 @@ box your provider gave you.
 - **IPv6** forwarded untranslated behind a stateful firewall, with router
   advertisements for the LAN.
 - **Firewall rules** for both, first match decides: by address, port, LAN
-  network, uplink or time of day, with rate limits and logging. Rules,
-  forwards and the DMZ host can be changed while it runs (`natrouter ctl`).
+  network, uplink or time of day, with router-wide or per-source limits and logging.
+  `natrouter ctl` can save rules, forwards and the DMZ host, reload configuration,
+  adjust rates, timeouts and port mapping policy, and manage DHCP reservations.
 - **Traffic shaping** with FQ-CoDel, on a core of its own.
 - **VLANs**: tagged ports, priorities (fixed or from DSCP), stacked tags,
   several LAN networks, routed to each other or kept apart.

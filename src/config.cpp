@@ -12,6 +12,7 @@
 #include <cstring>
 #include <strings.h>
 #include <fstream>
+#include <sstream>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -169,7 +170,7 @@ static void usage(const char* prog) {
         "  --fw RULE               firewall rule, first match decides (may be repeated):\n"
         "                          out|in|lan allow|deny [tcp|udp|icmp|all]\n"
         "                          [from ADDR[/LEN]|net NAME [port N[-M]]] [to ADDR[/LEN]|net NAME [port N[-M]]]\n"
-        "                          [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]\n"
+        "                          [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B] [per-source]] [log]\n"
         "                          e.g. \"out deny tcp to any port 25\", \"lan deny from net vlan20 to net lan\",\n"
         "                          \"out deny from 192.168.10.50 time mon-fri 22:00-07:00\",\n"
         "                          \"in allow icmp limit 5/s\", \"in deny tcp to any port 22 log\".\n"
@@ -177,11 +178,14 @@ static void usage(const char* prog) {
         "                          LAN networks (--lan-routing). net: a LAN network by its name; via: the\n"
         "                          uplink of the flow; time: only then (local time; a rule that begins or\n"
         "                          ends to apply also ends the flows it now refuses); limit: the rule\n"
-        "                          matches that often at most, per worker; log: say each packet it decides\n"
+        "                          matches that often across all workers; log: say each packet it decides\n"
         "  --fw-log-rate N         lines per second and per worker for the rules with \"log\", 1 to 10000\n"
         "                          (default 20); what is over is counted, not said\n"
         "  --control-socket PATH   Unix socket on which rules, forwards and the DMZ host are changed while\n"
         "                          the router runs: natrouter ctl [-s PATH] help\n"
+        "  --control-group GROUP   also grant this Unix group control access (mode 0660)\n"
+        "  --control-state PATH    restore the rules, forwards and DMZ written by ctl save\n"
+        "  --tcp-closed-timeout S  idle timeout of closed TCP flows (default 10)\n"
         "  --udp-timeout S         idle time after which a UDP flow is forgotten (default 120)\n"
         "  --udp-unanswered-timeout S\n"
         "                          the same for a UDP flow seen in one direction only (default 30)\n"
@@ -662,7 +666,7 @@ static bool parse_lan_dhcp(const char* v, Config& c, std::string& err) {
 }
 
 // --lan-dhcp-host "MAC ADDR [NAME]": on the LAN network that has the address.
-static bool parse_dhcp_host(const char* v, Config& c, std::string& err) {
+bool parse_dhcp_host(const char* v, Config& c, std::string& err) {
     const std::vector<std::string> t = words(v);
     DhcpHost h;
     if (t.size() < 2 || t.size() > 3 || !parse_mac(t[0].c_str(), h.mac) || !parse_ip(t[1].c_str(), h.ip)) {
@@ -683,7 +687,7 @@ enum { LANP = 256, WANP, LANIP, WANIP, GW, NATIP, NATPORTS, FILT, UDPT, UDPU, UD
        MAXS, UP, DOWN, HOST, OVH, STATS, IDLE, IDLEINTR, LANIP6, WANIP6, GW6, FW6, RA, RAINT, RADNS, WORKERS, FORWARD, DMZ, FWRULE,
        LANVLAN, WANVLAN, LANNET, TPID, VLANSTRIP, LANMTU, MBUFS, OTLPEP, OTLPINT, OTLPATTR, PORTMAP, UPLINK, UPRULE, FAILBACK,
        WANMAC, DHCPOPT, DHCP6, DHCP6OPT, PDHINT, DHCPPRIO, NDPRIO, DHCPREL, LEASEFILE,
-       LANROUTE, FWLOGRATE, CTLSOCK, HOSTSHARE, LANDHCP, LANDHCPHOST, LANDHCPLEASES,
+       LANROUTE, FWLOGRATE, CTLSOCK, CTLGROUP, CTLSTATE, TCPCLOSED, HOSTSHARE, LANDHCP, LANDHCPHOST, LANDHCPLEASES,
        CONFIG, HELP };
 
 // The settings. On the command line each is an option; in a configuration
@@ -720,6 +724,8 @@ static const option opts[] = {
     {"wan-nd-prio", required_argument, nullptr, NDPRIO}, {"wan-dhcp-release", required_argument, nullptr, DHCPREL},
     {"lease-file", required_argument, nullptr, LEASEFILE},
     {"lan-routing", required_argument, nullptr, LANROUTE}, {"fw-log-rate", required_argument, nullptr, FWLOGRATE},
+    {"control-group", required_argument, nullptr, CTLGROUP}, {"control-state", required_argument, nullptr, CTLSTATE},
+    {"tcp-closed-timeout", required_argument, nullptr, TCPCLOSED},
     {"control-socket", required_argument, nullptr, CTLSOCK},
     {"lan-dhcp", required_argument, nullptr, LANDHCP}, {"lan-dhcp-host", required_argument, nullptr, LANDHCPHOST},
     {"lan-dhcp-leases", required_argument, nullptr, LANDHCPLEASES},
@@ -1003,6 +1009,9 @@ static bool apply(int id, const char* v, Config& c, const Origin& at) {
     }
     case LANROUTE: if (!parse_onoff(v, c.lan_routing)) return bad(); break;
     case FWLOGRATE: if (!parse_u32(v, c.fw_log_rate) || c.fw_log_rate < 1 || c.fw_log_rate > 10000) return bad("1 to 10000"); break;
+    case CTLGROUP: if (!*v) return bad(); c.control_group = v; break;
+    case CTLSTATE: if (!*v) return bad(); c.control_state = v; break;
+    case TCPCLOSED: if (!parse_u32(v, c.tcp_closed_timeout_s)) return bad(); break;
     case CTLSOCK:
         // sockaddr_un holds 108 bytes, the final zero among them.
         if (!*v || std::strlen(v) > 107) return bad("a path of 107 characters at most");
@@ -1046,6 +1055,7 @@ static bool read_file(const char* path, std::vector<Line>& out) {
     std::string s;
     const char* ws = " \t\r";
     for (unsigned no = 1; std::getline(in, s); no++) {
+        if (s.find('\0') != std::string::npos) return false;
         for (size_t i = 0; i < s.size(); i++)
             if (s[i] == '#' && (i == 0 || std::strchr(ws, s[i - 1]))) {
                 s.resize(i);
@@ -1064,13 +1074,92 @@ static bool read_file(const char* path, std::vector<Line>& out) {
     return true;
 }
 
-static bool apply_file(const char* path, Config& c) {
+static int setting_id(const std::string& key) {
+    for (const option* o = opts; o->name; o++) if (key == o->name) return o->val;
+    return -1;
+}
+
+static bool tunable(int id) {
+    switch (id) {
+    case UDPT: case UDPU: case UDPD: case TCPE: case TCPT: case TCPCLOSED: case ICMPT:
+    case UP: case DOWN: case PORTMAP: return true;
+    default: return false;
+    }
+}
+
+static bool check_portmap(Config& c) {
+    for (const Prefix4& r : c.portmap) {
+        int i = c.lan_of(r.ip);
+        if (i < 0 || (r.mask & c.lan[i].mask) != c.lan[i].mask) return false;
+    }
+    if (c.portmap_all) {
+        c.portmap.clear();
+        for (unsigned i = 0; i < c.nlan; i++) c.portmap.push_back({c.lan[i].ip & c.lan[i].mask, c.lan[i].mask});
+    }
+    return true;
+}
+
+bool live_setting(Config& next, const std::string& key, const std::string& value, std::string& err) {
+    const int id = setting_id(key);
+    if (!tunable(id)) { err = "unknown runtime setting"; return false; }
+    if (id == UP || id == DOWN) {
+        std::string rate = value;
+        unsigned up;
+        if (!split_uplink(next, rate, up, err)) return false;
+        if (parse_mbit(rate.c_str(), next.wan[up].shape_bps[id == UP ? WAN : LAN])) return true;
+    } else {
+        if (id == PORTMAP) next.portmap.clear();
+        if (apply(id, value.c_str(), next, {}) && (id != PORTMAP || check_portmap(next))) return true;
+    }
+    err = "invalid value for " + key;
+    return false;
+}
+
+// Only the three policy settings may appear in a saved snapshot. Require
+// the trailer even for an intentionally empty firewall.
+bool restore_policy(Config& c, const std::string& text, std::string& err) {
+    std::istringstream input(text);
+    std::string line;
+    err = "invalid or incomplete control state";
+    if (text.find('\0') != std::string::npos || !std::getline(input, line) || line != "natrouter-policy 1") return false;
+    Config next;
+    next.nlan = c.nlan;
+    next.nwan = c.nwan;
+    for (unsigned i = 0; i < c.nlan; i++) next.lan[i].name = c.lan[i].name;
+    for (unsigned i = 0; i < c.nwan; i++) {
+        next.wan[i].name = c.wan[i].name;
+        next.wan[i].set = c.wan[i].set;
+    }
+    while (std::getline(input, line)) {
+        if (line == "end") {
+            if (input.peek() != EOF || !check_static(c, next.snat, err)) return false;
+            c.fold_rule_nets(next.fw);
+            c.fw = std::move(next.fw);
+            c.snat = std::move(next.snat);
+            return true;
+        }
+        const size_t gap = line.find(' ');
+        if (gap == std::string::npos) return false;
+        const int id = setting_id(line.substr(0, gap));
+        if ((id != FWRULE && id != FORWARD && id != DMZ) || !apply(id, line.c_str() + gap + 1, next, {})) return false;
+    }
+    return false;
+}
+
+static bool apply_file(const char* path, Config& c, const Config* running) {
     std::vector<Line> lines;
     if (!read_file(path, lines)) return false;
     for (const Line& l : lines) {
-        if (l.key == "eal") continue;  // taken by eal_args_from_config before the EAL started
-        int id = -1;
-        for (const option* o = opts; o->name; o++) if (l.key == o->name) id = o->val;
+        const int id = setting_id(l.key);
+        if (!tunable(id) && id != FWRULE && id != FORWARD && id != DMZ && id != LANDHCPHOST) {
+            const size_t n = c.fixed_settings.size();
+            c.fixed_settings.emplace_back(l.key, l.value);
+            if (running && (n >= running->fixed_settings.size() || running->fixed_settings[n] != c.fixed_settings[n])) {
+                std::fprintf(stderr, "%s:%u: change requires a restart\n", path, l.no);
+                return false;
+            }
+        }
+        if (l.key == "eal") continue;
         if (id < 0 || id == CONFIG || id == HELP) {
             std::fprintf(stderr, "%s:%u: unknown setting: %s\n", path, l.no, l.key.c_str());
             return false;
@@ -1119,16 +1208,16 @@ void hide_secret_args() {
     g_secret_args.clear();
 }
 
-bool check_dhcp_servers(Config& c, std::string& err);
-
-bool parse_args(int argc, char** argv, Config& c) {
+bool parse_args(int argc, char** argv, Config& c, const Config* running) {
     optind = 1;
     int o;
     g_secret_args.clear();
+    std::vector<std::string> files;
     while ((o = getopt_long(argc, argv, "", opts, nullptr)) != -1) {
         if (o == DHCPOPT || o == DHCP6OPT || o == UPLINK) g_secret_args.emplace_back(o, optarg);
         if (o == CONFIG) {
-            if (!apply_file(optarg, c)) return false;
+            files.emplace_back(optarg);
+            if (!apply_file(optarg, c, running)) return false;
         } else if (o == HELP || o == '?') {
             usage(argv[0]);
             return false;
@@ -1138,6 +1227,13 @@ bool parse_args(int argc, char** argv, Config& c) {
     }
     if (optind < argc) {
         std::fprintf(stderr, "unexpected argument: %s\n", argv[optind]);
+        return false;
+    }
+    if (running && c.fixed_settings != running->fixed_settings) return false;
+    if (!c.control_state.empty() && (c.control_state == c.control_socket || c.control_state == c.lease_file ||
+                                     c.control_state == c.dhcpd_leases ||
+                                     std::find(files.begin(), files.end(), c.control_state) != files.end())) {
+        std::fprintf(stderr, "control-state needs its own path\n");
         return false;
     }
     // The ports. A LAN network without a port of its own is on the LAN port.
@@ -1380,17 +1476,9 @@ bool parse_args(int argc, char** argv, Config& c) {
     if (c.lan_routing && c.lan_segs() < 2)
         std::fprintf(stderr, "warning: --lan-routing on with one LAN %s: there is nothing to route\n",
                      c.nlan < 2 ? "network" : "subnet");
-    // Who may ask for port mappings: hosts of the LAN, never a wider range.
-    for (const Prefix4& r : c.portmap) {
-        int i = c.lan_of(r.ip);
-        if (i < 0 || (r.mask & c.lan[i].mask) != c.lan[i].mask) {
-            std::fprintf(stderr, "--portmap: the range must be inside a LAN subnet\n");
-            return false;
-        }
-    }
-    if (c.portmap_all) {
-        c.portmap.clear();
-        for (unsigned i = 0; i < c.nlan; i++) c.portmap.push_back({c.lan[i].ip & c.lan[i].mask, c.lan[i].mask});
+    if (!check_portmap(c)) {
+        std::fprintf(stderr, "--portmap: the range must be inside a LAN subnet\n");
+        return false;
     }
     if (c.v6 && !c.fw6 && c.fw.has6())
         std::fprintf(stderr, "warning: --ip6-firewall off: the out and in rules of --fw do not apply to IPv6\n");

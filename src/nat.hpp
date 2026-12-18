@@ -261,6 +261,10 @@ public:
     // mappings whose public or inside endpoint is claimed end with their
     // sessions. A port no longer published comes back to the pool.
     void sync_reserved();
+    void sync_portmap() {
+        for (unsigned i = npins_; i-- > 0;)
+            if (!cfg_.portmap_ok(pins_[i].host)) drop_pin(i);
+    }
     // The rules changed, or a rule with hours began or ended to apply: every
     // session is looked at again, a share of the table at each call, and the
     // ones `denied` says so of are ended (Worker::review). denied gets the

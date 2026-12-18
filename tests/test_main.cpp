@@ -899,6 +899,19 @@ static void test_shaper() {
         CHECK(s.q.drops_codel > 0);
         CHECK(s.q.backlog_pkts <= 10240);    // a flood that ignores drops is bounded by the hard limit
     }
+    {   // Retune a nonempty shaper without flushing it or minting a second burst.
+        Shaper s(10000000, 0);
+        rte_mbuf* out[BURST];
+        for (int i = 0; i < 20; i++) s.enqueue(shaper_pkt(1, 1000), 1);
+        unsigned n = s.dequeue_burst(out, BURST, 1);
+        CHECK(n == 5);
+        rte_pktmbuf_free_bulk(out, n);
+        s.set_rate(8000000);
+        CHECK(s.dequeue_burst(out, BURST, 1) == 0 && s.q.backlog_pkts == 15);
+        n = s.dequeue_burst(out, BURST, 2000001);
+        CHECK(n == 2);
+        rte_pktmbuf_free_bulk(out, n);
+    }
     {   // Tiny time steps must not lose tokens (the refill bug in the first draft).
         Shaper s(1000000, 0);
         uint64_t now = 7000000000ull, bytes = 0;
@@ -8883,9 +8896,8 @@ static void test_fw_conditions() {
         Firewall f;
         std::string e;
         CHECK(f.add("in allow icmp limit 2/s burst 3", e) && f.add("in deny icmp", e) && f.add("in allow udp limit 60/m", e));
-        FwBucket lim[FW_MAX_LIMITS];
         FwCtx x;
-        x.lim = lim;
+        x.count = true;
         x.now_ms = 5000;
         unsigned allowed = 0;
         for (int i = 0; i < 10; i++) allowed += f.judge(FW_IN, P_ICMP, R1, 0, WAN_IP, 0, x) == V_ALLOW;
@@ -9514,6 +9526,64 @@ static bool ends_ok(const std::string& reply) { return reply.size() >= 3 && repl
 static bool is_error(const std::string& reply) { return reply.compare(0, 7, "error: ") == 0; }
 
 static void test_control_rules() {
+    {   // Source quotas cross workers and ports. An unseen source has its own budget.
+        Harness h(4);
+        CHECK(ends_ok(h.ctl("fw add out allow udp limit 1/m per-source")));
+        CHECK(ends_ok(h.ctl("fw add out deny udp")));
+        for (auto ip : {A, B})
+            for (unsigned port = 5000; port < 5064; port++)
+                nic_rx(h, LAN, mk_udp(h, LAN, ip == A ? 0x25 : 0x26, ip, port, R1, 53));
+        CHECK(h.sessions() == 2 && h.out.size() == 2);
+        CHECK(h.total().rss_mismatch == 0);
+        FwCtx x;
+        x.count = true;
+        x.now_ms = h.now;
+        auto& fw = h.sh.cfg.fw;
+        CHECK(fw.judge6(FW_OUT, P_UDP, A6, 1, R6a, 53, x) == V_ALLOW);
+        x.now_ms--;
+        CHECK(fw.judge6(FW_OUT, P_UDP, A6, 2, R6a, 53, x) == V_DENY);
+        x.now_ms += 60001;
+        CHECK(fw.judge6(FW_OUT, P_UDP, A6, 2, R6a, 53, x) == V_ALLOW);
+        CHECK(is_error(h.ctl("fw add out allow udp per-source")));
+        CHECK(is_error(h.ctl("fw add out allow udp limit 1/s per-source per-source")));
+    }
+    {   // A full source table falls through without evicting an active bucket.
+        Firewall f;
+        std::string err;
+        CHECK(f.add("in allow udp limit 1/s per-source", err));
+        FwCtx x;
+        x.count = true;
+        auto allow = [&](unsigned i) { return f.judge(FW_IN, P_UDP, i, 1, A, 2, x) == V_ALLOW; };
+        unsigned n = 0, refused = 0;
+        for (unsigned i = 1; i <= 8192; i++) {
+            if (allow(i)) n++;
+            else refused = i;
+        }
+        CHECK(n <= 1024 && n >= 900 && refused && !allow(1));
+        x.now_ms = 60000;
+        CHECK(allow(refused));
+    }
+    {
+        Harness h(1, false, 1024, 65535, true, [](Config& c) { c.wan[0].set = true; c.wan[0].shape_bps[WAN] = 10000000; });
+        auto& c = h.sh.cfg;
+        CHECK(ends_ok(h.ctl("set udp-timeout 17")) && c.udp_timeout_s == 17);
+        CHECK(is_error(h.ctl("set udp-timeout -1")) && c.udp_timeout_s == 17);
+        CHECK(ends_ok(h.ctl("set tcp-closed-timeout 5")) && c.tcp_closed_timeout_s == 5);
+        CHECK(ends_ok(h.ctl("set shape-up 2.5@wan")) && c.wan[0].shape_bps[WAN] == 2500000);
+        CHECK(is_error(h.ctl("set shape-down 30")) && is_error(h.ctl("set shape-up 0")));
+        CHECK(ends_ok(h.ctl("set portmap on")) && c.portmap_ok(A) && c.portmap_ok(B));
+        uint16_t pub = 0;
+        auto& nat = h.w[0]->nat;
+        CHECK(nat.pin(P_UDP, A, RTE_BE16(6100), 0, nullptr, h.now + 600000, pub, 0) == PinResult::OK);
+        CHECK(ends_ok(h.ctl("set portmap 192.168.10.26")) && !c.portmap_ok(A) && c.portmap_ok(B));
+        CHECK(nat.pins_in_use() == 0);
+        CHECK(is_error(h.ctl("set portmap 0.0.0.0/1")) && c.portmap_ok(B));
+        CHECK(ends_ok(h.ctl("set portmap off")) && c.portmap.empty());
+        CHECK(is_error(h.ctl("save")));
+        std::string err;
+        CHECK(!restore_policy(c, "natrouter-policy 1\nfw out deny udp\n", err) && c.fw.empty());
+        CHECK(!restore_policy(c, "natrouter-policy 1\nworkers 1\nend\n", err));
+    }
     {   // Rules come and go; the sessions they now refuse end, the others stay.
         Harness h(4, true);
         CHECK(h.ctl("fw list") == "ok\n" && ends_ok(h.ctl("help")) && h.ctl("stats") == "the statistics\nok\n");
@@ -11857,6 +11927,31 @@ static void test_dhcp_server() {
               same_mac(off[0].dmac, BROADCAST) && same_mac(off[0].chaddr, MAC(0x41)));
         h.clear();
         CHECK(ends_ok(h.ctl("leases")) && h.ctl("leases").find("02:00:00:00:aa:40  laptop  ") != std::string::npos);
+        const std::string addr = "192.168.10." + std::to_string(host_byte(asked));
+        CHECK(is_error(h.ctl("reservation add 02:00:00:00:aa:45 " + addr)));
+        // A conflict detected on worker 0 rejects every part of a reload.
+        ControlHooks hooks;
+        hooks.apply = [&](RuleSet& r) { return h.take(r); };
+        hooks.reload = [&](Config& next) {
+            next = h.sh.cfg;
+            next.udp_timeout_s = 9;
+            std::string err;
+            return next.fw.add("out deny udp", err) &&
+                   parse_dhcp_host(("02:00:00:00:aa:45 " + addr).c_str(), next, err);
+        };
+        CHECK(control_exec(h.sh, "reload", hooks).find("reservation conflicts") != std::string::npos);
+        CHECK(c.udp_timeout_s == 120 && c.fw.empty() && c.dhcp_srv[0].hosts.empty());
+        CHECK(ends_ok(h.ctl("reservation add 02:00:00:00:aa:45 192.168.10.5 printer")));
+        CHECK(h.ctl("reservation list").find("192.168.10.5 printer") != std::string::npos);
+        CHECK(is_error(h.ctl("reservation add 02:00:00:00:aa:45 192.168.10.6")));
+        CHECK(h.ctl("leases").find("laptop") != std::string::npos);
+        CHECK(ends_ok(h.ctl("lease revoke " + addr)) && h.ctl("leases") == "ok\n");
+        CHECK(is_error(h.ctl("lease revoke " + addr)));
+        CHECK(ends_ok(h.ctl("reservation del 192.168.10.5")));
+        CHECK(ends_ok(h.ctl("reservation add 02:00:00:00:aa:45 " + addr)));
+        CHECK(h.w[0]->dhcpd()->pool[0].range[host_byte(asked) - 128].fixed);
+        CHECK(ends_ok(h.ctl("reservation del " + addr)));
+        CHECK(!h.w[0]->dhcpd()->pool[0].range[host_byte(asked) - 128].fixed);
     }
     {   // Without the question by ARP (probe=0) the offer comes at once; the address a host names is its own when free.
         Harness h(1, false, 1024, 65535, true, srv_now);

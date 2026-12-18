@@ -1,6 +1,6 @@
 // What the administrator configures on top of plain NAT: port forwards, a DMZ
-// host and firewall rules. All of it is read-only for the workers, which is
-// what lets every one of them use it without sharing any state. It changes
+// host and firewall rules. Only the token buckets of limited rules
+// are updated as workers judge packets. The policy changes
 // only through the control socket (control.hpp), and then as every setting
 // that changes while the router runs does: written by worker 0 while the
 // others wait between two rounds of their loops (Shared::change).
@@ -13,6 +13,7 @@
 // cores for every packet. A fixed rule needs no session: both workers read it
 // here and translate their own direction.
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,7 @@ private:
 // (`net`), the uplink the flow leaves or comes in by (`via`), the hours of the
 // week it applies in (`time`), and a rate above which it stops matching
 // (`limit`). `log` has every packet the rule decides reported.
+struct FwLimit;
 struct FwRule {
     bool allow = false;
     bool ports = false;        // has a port condition: matches TCP and UDP only
@@ -119,7 +121,8 @@ struct FwRule {
     uint8_t len[2] = {0, 0};   // prefix lengths, [0] = from, [1] = to; 0 = any
     int8_t net[2] = {-1, -1};  // the LAN network (index in Config::lan) that end must be on; -1 = any
     int8_t up = -1;            // the uplink (index in Config::wan); -1 = any
-    int8_t lim = -1;           // index of its token bucket (FwBucket), -1 = no limit
+    bool per_source = false;
+    std::shared_ptr<FwLimit> limit;  // shared across families and workers
     uint8_t days = 0;          // time: bit d = day d of the week, Monday 0; 0 = at any time
     uint16_t t0 = 0, t1 = 1440;  // time: from minute t0 of the day to minute t1; t0 > t1 goes over midnight
     uint16_t no = 0;           // its number in the list of rules, from 1
@@ -150,24 +153,16 @@ struct FwNames {
     std::vector<std::string> lan, up;
 };
 
-// The token bucket of a rule with a limit. Each worker has its own set, like
-// everything else it counts with: a limit is a limit per worker.
-struct FwBucket {
-    double tokens = 0;
-    uint64_t last_ms = 0;
-    bool primed = false;
-};
-
 // What a rule is judged with besides the packet: where its two ends are, the
-// time, and the buckets of the worker. `hit` comes back: the rule that decided.
+// time, and whether limits count. `hit` comes back: the rule that decided.
 struct FwCtx {
     int8_t net[2] = {-1, -1};   // LAN network of the source and of the destination; -1 = not on the LAN
     int8_t up = -1;             // the uplink of the flow
     uint16_t tow = 0;           // minute of the week
     uint64_t now_ms = 0;
-    // Null = a look that must change nothing (the review of the sessions,
+    // False = a look that must change nothing (the review of the sessions,
     // Worker::review): a rule with a limit then matches as if under it.
-    FwBucket* lim = nullptr;
+    bool count = false;
     const FwRule* hit = nullptr;
 };
 
@@ -182,7 +177,7 @@ public:
     // Parses
     //   out|in|lan allow|deny [tcp|udp|icmp|esp|all]
     //     [from [ADDR[/LEN] | any | net NAME] [port N[-M]]] [to [ADDR[/LEN] | any | net NAME] [port N[-M]]]
-    //     [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B]] [log]
+    //     [via UPLINK] [time [DAYS] [HH:MM-HH:MM]] [limit N/s|m|h [burst B] [per-source]] [log]
     // and puts the rule at the end of the list, or before the rule number
     // `before` (from 1). names: what `net` and `via` may name; without them
     // neither can be used.
@@ -213,7 +208,7 @@ public:
         for (const FwRule& r : rules4_[d]) {
             if (!match_l4(r, p, sport, dport)) continue;
             if (((src ^ r.ip4[0]) & r.mask4[0]) || ((dst ^ r.ip4[1]) & r.mask4[1])) continue;
-            if (unlikely(r.extra) && !match_extra(r, x)) continue;
+            if (unlikely(r.extra) && !match_extra(r, x, &src, sizeof src)) continue;
             x.hit = &r;
             return r.allow ? V_ALLOW : V_DENY;
         }
@@ -223,7 +218,7 @@ public:
         for (const FwRule& r : rules6_[d]) {
             if (!match_l4(r, p, sport, dport)) continue;
             if (!in6_match(src, r.ip6[0], r.len[0]) || !in6_match(dst, r.ip6[1], r.len[1])) continue;
-            if (unlikely(r.extra) && !match_extra(r, x)) continue;
+            if (unlikely(r.extra) && !match_extra(r, x, &src, sizeof src)) continue;
             x.hit = &r;
             return r.allow ? V_ALLOW : V_DENY;
         }
@@ -247,7 +242,7 @@ private:
         return p <= P_UDP && sport >= r.port_lo[0] && sport <= r.port_hi[0] && dport >= r.port_lo[1] &&
                dport <= r.port_hi[1];
     }
-    static bool match_extra(const FwRule& r, FwCtx& x);
+    static bool match_extra(const FwRule& r, FwCtx& x, const void* src, size_t len);
     bool parse(const char* text, Item& it, std::string& err, const FwNames* names) const;
     void rebuild();
     std::vector<Item> all_;                             // in the order they are judged in

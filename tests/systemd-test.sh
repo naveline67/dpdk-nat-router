@@ -11,11 +11,14 @@ export LC_ALL=C
 BIN=$(readlink -f "${1:-$(dirname "$0")/../build/natrouter}")
 UNITFILE=$(readlink -f "${2:-$(dirname "$0")/../build/natrouter.service}")
 U=natrouter-test-$$
+TMP=$(mktemp -d) || exit 1
+CTL="$TMP/control"
+ctl() { "$BIN" ctl -s "$CTL" "$@"; }
 FAILS=0
 ok()   { echo "  ok    $*"; }
 fail() { echo "  FAIL  $*"; FAILS=$((FAILS + 1)); }
 prop() { systemctl --user show "$U" -p "$1" --value; }
-cleanup() { systemctl --user stop "$U" 2>/dev/null; systemctl --user reset-failed "$U" 2>/dev/null; }
+cleanup() { systemctl --user stop "$U" 2>/dev/null; systemctl --user reset-failed "$U" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 systemctl --user is-system-running >/dev/null 2>&1 || systemctl --user show-environment >/dev/null 2>&1 ||
@@ -53,6 +56,7 @@ run() {  # starts the router as a transient service; returns when it said READY,
         -p TimeoutStartSec=30 "$@" \
         unshare -Urn "${WRAP[@]}" "$BIN" "${MEM[@]}" --no-pci --in-memory --no-telemetry -l 0-4 --log-level 5 \
         --vdev net_tap0,iface=nrtap-lan --vdev net_tap1,iface=nrtap-wan -- \
+        --control-socket "$CTL" --control-group root --control-state "$TMP/policy" \
         --lan-ip 192.168.77.1/24 --wan-ip 198.51.100.2/24 --wan-gw 198.51.100.1 --stats-interval 0
 }
 
@@ -119,6 +123,12 @@ if ! command -v setpriv >/dev/null; then
     echo "  skip  no setpriv on this machine"
 elif run "${PROPS[@]}"; then
     ok "READY with the unit's restrictions ($HOW)"
+    if [ "$(stat -c %a "$CTL")" = 660 ] && ctl fw add out deny udp to any port 9 &&
+       ctl save && [ -s "$TMP/policy" ] && ctl reload && [ -z "$(ctl fw list)" ]; then
+        ok "group control socket, policy save and reload under the service restrictions"
+    else
+        fail "live configuration under the service restrictions"
+    fi
     P=$(prop MainPID)
     HAVE=$(for b in $(seq 0 63); do
                [ $(( 0x$(awk '/^CapEff/ {print $2}' /proc/"$P"/status) >> b & 1 )) = 1 ] && capsh --decode=$(printf '%x' $((1 << b))) | cut -d= -f2

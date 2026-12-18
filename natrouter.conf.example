@@ -169,7 +169,8 @@ fw in deny tcp to any port 22
 # let through no more than so many new flows (limit, on allow rules), and
 # have what it decides written to the log (log):
 #fw out deny from net guests to any time mon-fri 22:00-07:00
-#fw in allow tcp to any port 22 limit 6/m log
+# All workers share the limit. Add per-source to give each source its own allowance.
+#fw in allow tcp to any port 22 limit 6/m per-source log
 #fw in deny tcp to any port 22 log
 #fw out deny udp to any port 53 via lte
 # Between LAN networks (with lan-routing on): the guests open nothing
@@ -178,12 +179,14 @@ fw in deny tcp to any port 22
 # No more than this many log lines a second from each worker (default 20).
 #fw-log-rate 20
 
-# A socket to change forwards, the DMZ host and the rules while the router
-# runs: natrouter ctl fw list, natrouter ctl forward add tcp:8080:192.168.10.5:80
-# (natrouter ctl help). For root only. A change lasts until the router
-# stops: this file is not written. The service has the directory
-# /run/natrouter for it.
+# Live changes with natrouter ctl. Access defaults to the socket owner.
+# control-group grants every command to the named Unix group.
+# ctl save writes rules, forwards and DMZ to control-state. At startup
+# that snapshot replaces the policy in this file. ctl reload reads this
+# file again. Run ctl save after reload to keep the new policy at restart.
 #control-socket /run/natrouter/control
+#control-group netadmin
+#control-state /var/lib/natrouter/policy
 
 # Metrics for OpenTelemetry (OTLP over HTTP, JSON), here straight into a
 # Prometheus server started with --web.enable-otlp-receiver. A collector

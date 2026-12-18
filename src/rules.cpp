@@ -1,4 +1,6 @@
 #include "rules.hpp"
+#include "hash.hpp"
+#include <mutex>
 
 #include <arpa/inet.h>
 #include <algorithm>
@@ -212,6 +214,10 @@ bool Firewall::parse(const char* text, Item& it, std::string& err, const FwNames
                 r.burst = static_cast<double>(b);
                 i += 2;
             }
+            if (i < t.size() && t[i] == "per-source") {
+                r.per_source = true;
+                i++;
+            }
         } else if (w == "log") {
             if (r.log) { err = "log is given twice"; return false; }
             r.log = true;
@@ -264,20 +270,62 @@ void Firewall::fold_nets(const uint8_t* seg, unsigned n) {
     rebuild();
 }
 
-// What judge reads, made again from the list: the rules of each direction and
-// family in their order, each with its number and, when it has a limit, the
-// index of its bucket.
+// A limited rule alone pays for synchronization. Each source hashes to
+// four slots under one lock. Never evict a partially depleted bucket to
+// admit another address, even when the table is under pressure.
+struct FwLimit {
+    struct Bucket {
+        In6 addr{};
+        size_t len = 0;
+        double tokens = 0;
+        uint64_t last = 0;
+    };
+    struct Set {
+        std::mutex lock;
+        Bucket slots[4];
+    };
+    explicit FwLimit(bool sources) : sets(sources ? 256 : 1) {}
+    std::vector<Set> sets;
+
+    bool take(const FwRule& r, uint64_t now, const void* src, size_t len) {
+        In6 key{};
+        if (r.per_source) std::memcpy(key.b, src, len);
+        else len = 1;
+        Set& set = sets[r.per_source ? keyed_hash(hash_detail::w64(key.b), hash_detail::w64(key.b + 8)) % sets.size() : 0];
+        std::lock_guard guard(set.lock);
+        Bucket* free = nullptr;
+        for (Bucket& b : set.slots) {
+            const double refill = static_cast<double>(now > b.last ? now - b.last : 0) * r.rate;
+            if (b.len == len && b.addr == key) {
+                b.tokens = std::min(r.burst, b.tokens + refill);
+                b.last = std::max(now, b.last);  // worker clocks can arrive out of order
+                if (b.tokens < 1) return false;
+                b.tokens -= 1;
+                return true;
+            }
+            if (!b.len || (now >= b.last && now - b.last >= 60000 && b.tokens + refill >= r.burst)) free = &b;
+        }
+        if (!free) return false;
+        *free = {key, len, r.burst - 1, now};
+        return true;
+    }
+};
+
+// Both family lists get the same limiter for a rule.
 void Firewall::rebuild() {
     for (unsigned d = 0; d < FW_DIRS; d++) {
         rules4_[d].clear();
         rules6_[d].clear();
     }
     nets_ = timed_ = false;
-    int8_t lim = 0;
+
     for (size_t i = 0; i < all_.size(); i++) {
         FwRule& r = all_[i].r;
         r.no = static_cast<uint16_t>(i + 1);
-        r.lim = r.rate > 0 ? lim++ : static_cast<int8_t>(-1);
+        // While parsing a file the previous family lists have just
+        // released their references. A live edit instead has another
+        // owner (the running policy) and must start with fresh buckets.
+        if (r.rate > 0 && r.limit.use_count() != 1) r.limit = std::make_shared<FwLimit>(r.per_source);
         nets_ = nets_ || r.net[0] >= 0 || r.net[1] >= 0;
         timed_ = timed_ || r.days;
         if (r.family != 6) rules4_[all_[i].dir].push_back(r);
@@ -287,22 +335,11 @@ void Firewall::rebuild() {
 
 // The conditions of a rule that are not in the packet. The limit comes last:
 // it counts the packets the rule would otherwise decide.
-bool Firewall::match_extra(const FwRule& r, FwCtx& x) {
+bool Firewall::match_extra(const FwRule& r, FwCtx& x, const void* src, size_t len) {
     if ((r.net[0] >= 0 && r.net[0] != x.net[0]) || (r.net[1] >= 0 && r.net[1] != x.net[1])) return false;
     if (r.up >= 0 && r.up != x.up) return false;
     if (r.days && !r.at(x.tow)) return false;
-    if (r.lim < 0 || !x.lim) return true;
-    FwBucket& b = x.lim[r.lim];
-    if (!b.primed) {
-        b.tokens = r.burst;
-        b.primed = true;
-    } else {
-        b.tokens = std::min(r.burst, b.tokens + static_cast<double>(x.now_ms - b.last_ms) * r.rate);
-    }
-    b.last_ms = x.now_ms;
-    if (b.tokens < 1) return false;
-    b.tokens -= 1;
-    return true;
+    return !r.limit || !x.count || r.limit->take(r, x.now_ms, src, len);
 }
 
 uint64_t Firewall::time_state(unsigned tow) const {

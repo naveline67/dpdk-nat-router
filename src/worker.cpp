@@ -105,7 +105,6 @@ Worker::Worker(unsigned id_, Shared& sh, int socket)
                 sh.up_mask.fetch_and(~(1u << u), std::memory_order_relaxed);
             }
     for (unsigned u = 0; u < MAX_WAN; u++) addr_seen_[u] = sh.addr_gen[u];
-    rules_seen_ = sh.rules_gen;
     snat_seen_ = sh.snat_gen;
     review_seen_ = sh.review_gen;
     gen_ = sh.gen.load() - 1;
@@ -149,14 +148,14 @@ void Worker::resync() {
         }
     // Other rules and forwards (Worker::rules_apply): the public ports of the
     // forwards leave this worker's pools and those of the forwards that are
-    // gone come back, and the limits count from nothing.
+    // gone come back.
+    if (portmap_seen_ != sh_.portmap_gen) {
+        portmap_seen_ = sh_.portmap_gen;
+        nat.sync_portmap();
+    }
     if (snat_seen_ != sh_.snat_gen) {
         snat_seen_ = sh_.snat_gen;
         nat.sync_reserved();
-    }
-    if (rules_seen_ != sh_.rules_gen) {
-        rules_seen_ = sh_.rules_gen;
-        for (FwBucket& b : lim_) b = FwBucket{};
     }
     // The rules decide otherwise than they did: every session is looked at again (Worker::review).
     if (review_seen_ != sh_.review_gen) {

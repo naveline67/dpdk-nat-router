@@ -347,6 +347,13 @@ said "a router that starts again reads them" "DHCP server: leases kept in $TMP/l
 kill -USR1 "$(cat "$TMP/h3.pid")"
 check "the host of the VLAN renews with it" wait_event h3 renew 2
 is "and keeps its address" "$(field h3 renew ip)" "$IP3"
+check "add a reservation on iot" ctl reservation add 02:00:00:77:00:88 192.168.20.8 radio
+is "new reservation listed" "$(ctl reservation list | grep -c '192.168.20.8 radio')" 1
+if ctl reservation del 192.168.20.7 >/dev/null 2>&1; then fail "active reservation removed"; else ok "active reservation protected"; fi
+check "revoke the camera lease" ctl lease revoke 192.168.20.7
+is "revocation visible immediately" "$(ctl leases | grep -c '^iot  ')" 1
+check "delete the camera reservation" ctl reservation del 192.168.20.7
+check "delete the radio reservation" ctl reservation del 192.168.20.8
 is "nothing dropped, nobody refused" "$(counter dhcpd_drop) $(grep -o 'refusals [0-9]*' "$TMP/router.log" | tail -1)" "0 refusals 0"
 is "rss_mismatch" "$(counter rss_mismatch)" 0
 stop_router
