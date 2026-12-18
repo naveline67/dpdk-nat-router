@@ -13,6 +13,12 @@ project('dpdk-nat-router', 'cpp',
 # -Dmarch=native (the default) builds for the processor of this machine. A
 # build meant for another machine names a level every target has, e.g.
 # -Dmarch=x86-64-v2, and needs a DPDK built the same way (packaging/).
+add_project_arguments('-fstack-protector-strong', '-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3', '-fPIE', language : 'cpp')
+add_project_link_arguments('-Wl,-z,relro,-z,now', language : 'cpp')
+if not get_option('cpp_link_args').contains('-static-pie')
+  add_project_link_arguments('-pie', language : 'cpp')
+endif
+
 march = get_option('march')
 if march != ''
   add_project_arguments('-march=' + march, language : 'cpp')

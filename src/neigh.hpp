@@ -15,14 +15,14 @@
 
 #include <rte_seqlock.h>
 
+#include "hash.hpp"
 #include "net.hpp"
 
 namespace nr {
 
-static inline unsigned neigh_hash(rte_be32_t ip) { return (ip * 0x9E3779B1u) >> 22; }
+static inline unsigned neigh_hash(rte_be32_t ip) { return keyed_hash(ip, 4); }
 static inline unsigned neigh_hash(const In6& a) {
-    uint32_t h = ld32(a.b) ^ ld32(a.b + 4) * 0x85EBCA6Bu ^ ld32(a.b + 8) * 0xC2B2AE35u ^ ld32(a.b + 12);
-    return (h * 0x9E3779B1u) >> 22;
+    return keyed_hash(hash_detail::w64(a.b), hash_detail::w64(a.b + 8));
 }
 
 template <class Addr> class NeighTableT {
@@ -96,7 +96,7 @@ public:
         Entry* w = find(s, ip);
         if (!w && create) { bool fresh; w = &slot(s, ip, fresh); }
         if (w && w->state == VALID && !rte_is_same_ether_addr(&w->mac, &mac) &&
-            static_cast<int64_t>(now - w->confirmed) < MAX_AGE_MS && !claim(s, ip, mac, now, w->confirmed)) {
+            static_cast<int64_t>(now - w->confirmed) < MAX_AGE_MS && !claim(s, ip, mac, now, w->confirmed, net)) {
             if (ask) *ask = w->mac;
             taken = false;
         } else if (w) {
@@ -106,6 +106,27 @@ public:
         }
         rte_seqlock_write_unlock(&lock_);
         return taken;
+    }
+
+    // Worker 0 asks each claimant once after the holder had time to answer.
+    // Copy under the lock, then transmit without holding the table lock.
+    template<class Send> void retry_claims(uint64_t now, Send send) {
+        Claim due[CLAIMS];
+        unsigned n = 0;
+        rte_seqlock_write_lock(&lock_);
+        for (auto& c : claims_) {
+            if (!c.used || c.asked || now < c.at + CLAIM_MS) continue;
+            c.asked = true;
+            const Entry* holder = find(c.link, c.ip);
+            if (holder && holder->confirmed < c.at && now < c.at + CLAIM_KEPT_MS)
+                due[n++] = c;
+        }
+        rte_seqlock_write_unlock(&lock_);
+        for (unsigned i = 0; i < n; ++i) {
+            const Claim& c = due[i];
+            if (c.link) send(WAN, c.link - 1, c.ip, &c.mac);
+            else if (c.net != NO_NET) send(LAN, c.net, c.ip, &c.mac);
+        }
     }
 
     // When the neighbour last confirmed its address (the `now` of that
@@ -187,14 +208,14 @@ private:
     struct Claim {
         Addr ip;
         rte_ether_addr mac;
-        uint8_t link;
-        bool used;
+        uint8_t link, net;
+        bool used, asked;
         uint64_t at;  // when it was first made, or made again after the holder answered
     };
     // True when the claim is to be taken: made before, CLAIM_MS ago or more,
     // and the holder has not confirmed its address since (`held`: when it
     // last did). Otherwise it is noted, from now. Write lock held.
-    bool claim(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, uint64_t held) {
+    bool claim(unsigned s, const Addr& ip, const rte_ether_addr& mac, uint64_t now, uint64_t held, uint8_t net) {
         Claim* c = nullptr;
         for (Claim& k : claims_)
             if (k.used && k.link == s && k.ip == ip && rte_is_same_ether_addr(&k.mac, &mac)) { c = &k; break; }
@@ -203,6 +224,7 @@ private:
             if (held < c->at) { c->used = false; return true; }
         }
         if (!c) c = &claims_[claim_next_++ % CLAIMS];
+        c->net = net; c->asked = false;
         c->ip = ip; c->mac = mac; c->link = static_cast<uint8_t>(s); c->used = true; c->at = now;
         return false;
     }

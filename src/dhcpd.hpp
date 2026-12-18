@@ -78,6 +78,9 @@ struct DhcpdPool {
     // Where the lease of a host is: an index in `range`, or FIXED plus an index in `fixed`.
     static constexpr uint32_t FIXED = 1u << 31;
     std::unordered_map<std::string, uint32_t, DhcpdIdHash> by_id;
+    std::unordered_map<std::string, uint32_t, DhcpdIdHash> by_mac;
+    // One outstanding decline per station. The entry expires with the quarantined address.
+    std::unordered_map<std::string, uint32_t, DhcpdIdHash> declined;
     uint64_t full_until = 0;           // nothing was free: not searched again before
     uint64_t full_said = 0;            // "no address left" is not said again before
     DhcpdLease& at(uint32_t ref) { return ref & FIXED ? fixed[ref & ~FIXED] : range[ref]; }

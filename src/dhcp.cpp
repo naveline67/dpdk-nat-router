@@ -164,6 +164,15 @@ uint32_t Worker::new_xid() { return static_cast<uint32_t>(dyn_->ids.next() >> 32
 // A packet for the clients, from whichever worker has it, to worker 0. Worker
 // 0 itself queues what it receives too: the clients run between two bursts.
 void Worker::ctl_pass(rte_mbuf* m) {
+    // Bound WAN traffic before it can crowd LAN requests out of the shared ring.
+    if (now_ - wan_ctl_window_ >= 1000) {
+        wan_ctl_window_ = now_;
+        for (auto& count : wan_ctl_count_) count = 0;
+    }
+    auto& count = wan_ctl_count_[m->vlan_tci];
+    if (count >= 32 || (sh_.cfg.dhcpd && sh_.ctl && rte_ring_free_count(sh_.ctl) < rte_ring_get_capacity(sh_.ctl) / 2))
+        return drop(m, st.dhcp_stray);
+    ++count;
     if (id != 0) {
         st.handoff++;
         st.handoff_wan++;
@@ -183,7 +192,8 @@ bool Worker::dhcp4_for_us(rte_mbuf* m, Side side) {
     if (!parse(m, p) || p.ip[IPH_PROTO] != IPPROTO_UDP || (ld16(p.ip + IPH_FRAG) & RTE_BE16(0x3fff)) || p.l4_len < 8 ||
         ld16(p.l4 + 2) != RTE_BE16(DHCP_CLIENT_PORT))
         return false;
-    ctl_pass(m);
+    if (ld16(p.l4) != RTE_BE16(DHCP_SERVER_PORT)) drop(m, st.dhcp_stray);
+    else ctl_pass(m);
     return true;
 }
 
@@ -738,14 +748,39 @@ void Worker::ra_in(rte_mbuf* m) {
     const Uplink& u = c.wan[up];
     const In6 src = ld6(p.ip + V6_SRC);
     if (!src.link_local()) return;
+    const auto& sender = rte_pktmbuf_mtod(m, const rte_ether_hdr*)->src_addr;
+    if (!rte_is_valid_assigned_ether_addr(&sender)) return;
+    bool have_mac = false;
+    for (unsigned o = 16; o < p.l4_len;) {
+        if (o + 2 > p.l4_len) return;
+        const unsigned len = p.l4[o + 1] * 8u;
+        if (!len || o + len > p.l4_len) return;
+        if (p.l4[o] == 1) {
+            if (len != 8 || std::memcmp(sender.addr_bytes, p.l4 + o + 2, RTE_ETHER_ADDR_LEN)) return;
+            have_mac = true;
+        }
+        o += len;
+    }
+    if (u.gw6_auto && !u.gw6.zero() && !(u.gw6 == src)) return;
+    if (!u.gw6_auto && u.gw6.link_local() && !(u.gw6 == src)) return;
+    const uint16_t life = be16(p.l4 + 6);
+    if (u.gw6_auto && !life && u.gw6.zero()) return;
+    // A withdrawal must come from the station that advertised this gateway,
+    // even if its neighbour entry has expired or been displaced.
+    if (u.gw6_auto && !life && !rte_is_same_ether_addr(&sender, &dyn_->gateway_mac)) return;
+    rte_ether_addr holder;
+    if (!sh_.neigh6.learn(link_of(WAN, up), src, sender, now_, have_mac, NO_NET, &holder)) {
+        st.neigh_claim++;
+        send_ns(WAN, up, src, &holder);
+        return;
+    }
     if (!u.gw6_auto) {
         // The gateway is given: only the address is to be made, from what
         // that router advertises (any router of the link when the gateway
         // was given by a global address, which no advertisement comes from).
-        if (!u.gw6.link_local() || u.gw6 == src) ra_prefix(p);
+        ra_prefix(p);
         return;
     }
-    const uint16_t life = be16(p.l4 + 6);
     if (!life) {
         if (u.gw6 == src) {
             sh_.events.say("uplink %s: the IPv6 gateway %s says it is going away", u.name.c_str(), Ip6Text(src).s);
@@ -753,18 +788,8 @@ void Worker::ra_in(rte_mbuf* m) {
         }
         return;
     }
-    if (!u.gw6.zero() && !(u.gw6 == src)) return;  // another router of the link: the one in use stays
     if (u.ip6_auto) ra_prefix(p);
-    for (unsigned o = 16; o + 8 <= p.l4_len;) {  // its link-layer address, when it gives it
-        const unsigned len = p.l4[o + 1] * 8u;
-        if (!len || o + len > p.l4_len) break;
-        if (p.l4[o] == 1 && len == 8) {
-            rte_ether_addr mac;
-            std::memcpy(mac.addr_bytes, p.l4 + o + 2, RTE_ETHER_ADDR_LEN);
-            sh_.neigh6.learn(link_of(WAN, up), src, mac, now_, true);
-        }
-        o += len;
-    }
+    dyn_->gateway_mac = sender;
     dyn_->gw6_until = now_ + life * 1000ull;
     if (u.gw6.zero()) {
         sh_.events.say("uplink %s: IPv6 gateway %s, from its router advertisement", u.name.c_str(), Ip6Text(src).s);

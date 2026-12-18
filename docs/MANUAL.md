@@ -473,17 +473,18 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   hardware address (an IPv6 host has as many addresses as it likes).
 - The first packets to a neighbour whose address is not resolved yet wait
   for the ARP or neighbour discovery answer, up to 8 per worker and
-  neighbour, for 3 s at most. `neigh_wait` counts the packets that waited,
+  neighbour, for 3 s at most. When all 64 slots on a worker are full,
+  a new neighbour can displace the oldest packet.
+  `neigh_wait` counts the packets that waited,
   `neigh_miss` those dropped because no answer came or there was no room
   (SPEC, section 5).
 - `neigh_claim` (in the `arp` line of the statistics) counts ARP and
   neighbour discovery frames that named another hardware address for an
   address the router already knows. They are not believed at once: the
   router asks the station it knows, and takes the new address only when
-  that one stays silent for a second and the claim is made again. After
-  a device was replaced a few are normal, and its address is reached
-  again within some tens of seconds; many mean someone on the link is
-  trying to take an address.
+  that one stays silent for a second and the claimant confirms its
+  address. The router asks the claimant directly after that second.
+  A few claims are normal when a device is replaced.
 - `--lan-port` and `--wan-port` take a port number or a device name
   (`0000:04:00.1`, `net_tap0`): any two ports of a card with more. Ports
   the router is not given are left alone. The router prints each link change
@@ -644,7 +645,8 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
     or outside it, on a network that has a server. The name is for the
     list and the log.
   - `--lan-dhcp-leases PATH`: the leases are kept in this file, written
-    when one changes and when the router stops, and read at start
+    at most once every ten seconds as leases change, again at shutdown,
+    and read at start
     (`DHCP server: leases kept in ...: 14 of the last run`). Without it
     a router that starts again has forgotten who has which address; the
     hosts mostly get theirs again all the same (a host that names its
@@ -656,6 +658,11 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   - **Turn off the DHCP server the network had before** (the provider's
     box, when it stays in the house as a modem): two servers that both
     think they are the only one give the hosts two sets of answers.
+  - Use the same Ethernet source and DHCP hardware address. Changing
+    the client identifier reuses the station's dynamic address on that
+    network. A client can decline one active lease every ten minutes.
+    Each worker accepts up to 200 LAN requests per second, with a limit
+    of 16 per bucket of source MAC and network.
   - Which address a host gets: its own from `lan-dhcp-host`; else the
     one it has or had, as long as nobody else needed it; else the one it
     asks for, when free; else a free one of the range; else the one
@@ -1035,6 +1042,9 @@ dist/natrouter-hugepages status natrouter.conf   # the pools, and what the servi
   them for a port. A mapping also counts in its host's share of the
   public ports (`--host-share`).
 
+  Creating, renewing or removing a mapping requires the source MAC
+  to match the router's ARP entry. If the entry is missing, the router
+  asks for the address and the client must retry.
   A mapping request needs a public address. While DHCP is pending the
   client gets an error and can retry. NAT-PMP learns the address and port
   separately, so a renewal follows the same uplink as an address query,
@@ -1211,7 +1221,8 @@ sudo systemctl kill -s USR1 natrouter   # the statistics, once, into the journal
   frames, more workers or more buffers take more). It counts the pages of
   every size, used or free, and when they hold less it adds 2 MB pages for
   the difference; it never takes pages away, at start or at stop. The
-  pools are the machine's: where other programs use hugepages, add their
+  helper accepts up to 16384 MB. For larger pools reserve them at boot
+  and set `NATROUTER_HUGEPAGES_MB=0`. Where other programs use hugepages, add their
   share to the number. It does nothing with `eal --no-huge` or with
   `NATROUTER_HUGEPAGES_MB=0`. On a machine that has been up for long the
   kernel may not find the memory: the start then fails with the line to
@@ -1319,7 +1330,8 @@ packaging/build-package.sh --march x86-64-v3  # targets with AVX2: faster router
   DPDK for the chosen instruction set with a short list of drivers (i40e,
   ice, ixgbe, e1000 with igb and igc, virtio, vmxnet3, tap, af_packet;
   `--drivers` changes it), and the router against it. The result is one
-  static binary with no library dependency at all.
+  position-independent static binary with strong stack protection,
+  fortified library calls and full RELRO.
 - It runs the unit tests with that binary, then once more on an emulated
   processor of the lowest kind the level allows (qemu-user, a Nehalem for
   x86-64-v2), which fails on any instruction above the level.

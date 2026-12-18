@@ -239,8 +239,14 @@ struct Harness {
             if (sh.cfg.wan[u].gw) sh.neigh.learn(1 + u, sh.cfg.wan[u].gw, gw_mac(u), now, false);
         sh.neigh.learn(LAN, A, MAC(0x25), now, false);
         sh.neigh.learn(LAN, B, MAC(0x26), now, false);
-        if (!sh.cfg.wan[sh.cfg.up6].gw6.zero())
-            sh.neigh6.learn(1 + sh.cfg.up6, sh.cfg.wan[sh.cfg.up6].gw6, gw_mac(sh.cfg.up6), now, false);
+        const auto up = sh.cfg.up6;
+        const auto& gateway = sh.cfg.wan[up];
+        if (!gateway.gw6.zero()) {
+            rte_ether_addr mac;
+            bool request;
+            if (sh.neigh6.lookup(1 + up, gateway.gw6, mac, now - ms, request))
+                sh.neigh6.learn(1 + up, gateway.gw6, mac, now, false);
+        }
         sh.neigh6.learn(LAN, A6, MAC(0x25), now, false);
         sh.neigh6.learn(LAN, B6, MAC(0x26), now, false);
     }
@@ -447,25 +453,25 @@ static void test_unresolved_gateway() {
         CHECK(h.out.empty());
     }
     {   // Limits: WAIT_PER_HOP packets for one neighbour, WAIT_SLOTS in all;
-        // the packets over the limit are dropped, the earlier ones stay.
+        // keep the first packets per hop, evict the oldest at global capacity.
         Harness h(1);
         for (unsigned i = 0; i < WAIT_PER_HOP + 2; i++) h.in(0, mk_udp(h, LAN, 0x25, A, 5000, wan_host(50), 1 + i));
         CHECK(h.total().neigh_wait == WAIT_PER_HOP && h.total().neigh_miss == 2);
         for (unsigned n = 100; n < 100 + WAIT_SLOTS; n++) h.in(0, mk_udp(h, LAN, 0x25, A, 5000, wan_host(n), 9));
-        CHECK(h.total().neigh_wait == WAIT_SLOTS && h.total().neigh_miss == 2 + WAIT_PER_HOP);
+        CHECK(h.total().neigh_wait == WAIT_SLOTS + WAIT_PER_HOP && h.total().neigh_miss == 2 + WAIT_PER_HOP);
         h.clear();
-        // The neighbour that was flooded did not take the place of the others,
-        // and its own first packets are the ones kept.
+        // The first and last new neighbours both have a place.
         h.in(0, mk_arp_reply(h, wan_host(100), 0x64));
         CHECK(h.out.size() == 1 && dst(h.out[0].m) == wan_host(100) && to_mac(h.out[0].m, 0x64));
         h.clear();
         h.in(0, mk_arp_reply(h, wan_host(50), 0x50));
-        CHECK(h.out.size() == WAIT_PER_HOP);
-        for (unsigned i = 0; i < h.out.size(); i++) CHECK(dport(h.out[i].m) == 1 + i && to_mac(h.out[i].m, 0x50));
+        CHECK(h.out.empty());
+        h.in(0, mk_arp_reply(h, wan_host(99 + WAIT_SLOTS), 0x51));
+        CHECK(h.out.size() == 1 && dst(h.out[0].m) == wan_host(99 + WAIT_SLOTS));
         h.clear();
         // The places they left can be taken again.
         h.in(0, mk_udp(h, LAN, 0x25, A, 5000, wan_host(99), 9));
-        CHECK(h.total().neigh_wait == WAIT_SLOTS + 1);
+        CHECK(h.total().neigh_wait == WAIT_SLOTS + WAIT_PER_HOP + 1);
     }   // the packets still held are freed with the worker (the leak check at the end of main)
     {   // Order: the cache learns the address (on another core, in the router)
         // and the next packet of the flow arrives before the worker has looked
@@ -1258,6 +1264,8 @@ static void test_fw6() {
     h.clear();
     h.in(0, mk_err6(h, WAN, 0x99, HOP, A6, I6_UNREACH, mk_udp6(h, LAN, 0x25, A6, 5999, R6a, 53)));
     CHECK(h.out.empty() && h.total().filtered == 5);
+    h.in(0, mk_err6(h, LAN, 0x26, B6, R6a, I6_UNREACH, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5000)));
+    CHECK(h.out.empty());
     h.in(0, mk_err6(h, LAN, 0x25, A6, R6a, I6_UNREACH, mk_udp6(h, WAN, 0x99, R6a, 53, A6, 5000)));
     CHECK(h.out.size() == 1 && h.out[0].port == WANP && h.total().icmp_err == 2 && h.sessions6() == 1);
     h.clear();
@@ -2520,6 +2528,9 @@ static void test_forward() {
     CHECK(h.out[0].port == LANP && dst(o) == A && src(o) == R1 && csums_ok(o));
     CHECK(ld32(q + IPH_SRC) == A && rte_be_to_cpu_16(ld16(q + 20)) == 80 && rte_raw_cksum(q, 20) == 0xffff);
     h.clear();
+    h.in(0, mk_err(h, LAN, 0x26, B, R1, mk_tcp(h, LAN, 0x25, R1, 40000, A, 80, TCP_SYN)));
+    h.in(0, mk_err(h, LAN, 0x25, A, R2, mk_tcp(h, LAN, 0x25, R1, 40000, A, 80, TCP_SYN)));
+    CHECK(h.out.empty());
     h.in(0, mk_err(h, LAN, 0x25, A, R1, mk_tcp(h, LAN, 0x25, R1, 40000, A, 80, TCP_SYN)));
     CHECK(h.out.size() == 1);
     if (h.out.size() != 1) return;
@@ -4064,6 +4075,13 @@ static void test_fragments() {
         std::vector<uint8_t> r = reassemble(h, h.sh.cfg.ports[WAN].id, 900, 1500, &pieces);
         CHECK(pieces == 16 && h.out.size() == 16 && datagram_ok(r) && dsrc(r) == WAN_IP && same_data(r, d));
         CHECK(h.total().frag_fwd == 3 && h.total().frag_out == 3);
+        h.clear();
+        auto* invalid = mk_big(h, 0x25, A, 5000, R1, 53, 3000, false);
+        put<uint16_t>(iph(invalid) + IPH_FRAG, RTE_BE16(8100));
+        put<uint16_t>(iph(invalid) + IPH_CSUM, 0);
+        put<uint16_t>(iph(invalid) + IPH_CSUM, static_cast<uint16_t>(~rte_raw_cksum(iph(invalid), 20)));
+        h.in(0, invalid);
+        CHECK(h.out.empty() && h.total().unsupported == 1 && !h.total().frag_wait);
     }
     {
         // Four workers and the NIC: every fragment of a datagram arrives on the
@@ -4816,6 +4834,13 @@ static void test_portmap() {
     l4h(bad)[8 + 5] ^= 1;
     nic_rx(h, LAN, bad);
     CHECK(h.out.empty() && handled(&WorkerStats::portmap_drop) == 3 && pins(h) == before);
+
+    nic_rx(h, LAN, mk_pm(h, 0x26, A, 4008, pmp_map(1, 7300, 0, 600)));
+    nic_rx(h, LAN, mk_pm(h, 0x26, A, 4008, pcp_map(A, 7, 17, 7301, 0, 600)));
+    CHECK(h.out.empty() && handled(&WorkerStats::portmap_drop) == 5 && pins(h) == before);
+    nic_rx(h, LAN, mk_pm(h, 0x30, IP4(192,168,10,30), 4008, pmp_map(1, 7300, 0, 600)));
+    CHECK(h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP && pins(h) == before);
+    h.clear();
 
     // NAT-PMP, no port and no time: every mapping of the host in that
     // protocol, on whichever worker it is. One answer.
@@ -7099,6 +7124,11 @@ static void test_dhcp6_pd() {
         h.in(1, mk_wan_ra(h, 0x78, IP6("fe80::2"), 1800));
         h.step();
         CHECK(c.wan[0].gw6 == PGW && h.events().empty());
+        for (bool option : {false, true}) {
+            h.in(1, mk_wan_ra(h, 0x78, PGW, 0, option));
+            h.step();
+            CHECK(c.wan[0].gw6 == PGW && h.events().empty());
+        }
         // It says it is going away: forgotten, the hosts are told, and the link is asked who is there.
         h.advance(200);
         h.in(1, mk_wan_ra(h, 0x77, PGW, 0));
@@ -8055,7 +8085,11 @@ static void test_lease_file() {
         std::string got, err;
         bool missing = false;
         CHECK(!leases_read(path, got, missing) && missing);
+        const std::string trap = path + ".tmp";
+        CHECK(symlink("victim", trap.c_str()) == 0);
         CHECK(leases_write(path, text, err) && err.empty());
+        CHECK(access((std::string(dir) + "/victim").c_str(), F_OK) != 0);
+        CHECK(unlink(trap.c_str()) == 0);
         CHECK(leases_read(path, got, missing) && !missing && got == text);
         CHECK(leases_write(path, "written 1\n", err) && leases_read(path, got, missing) && got == "written 1\n");
         CHECK(access((path + ".tmp").c_str(), F_OK) != 0);  // nothing left beside it
@@ -8171,7 +8205,7 @@ static void test_wan_ip6_auto() {
         h.in(1, mk_wan_ra_pfx(h, 0x78, IP6("fe80::2"), 1800, Q, 0xc0, 86400, 14400));
         h.step();
         CHECK(c.wan[0].plen6 == 0);
-        h.in(1, mk_wan_ra_pfx(h, 0x77, PGW, 0, P, 0xc0, 86400, 14400));  // (no default router: nobody asked that of it)
+        h.in(1, mk_wan_ra_pfx(h, 0x99, PGW, 0, P, 0xc0, 86400, 14400));  // (no default router: nobody asked that of it)
         h.step();
         CHECK(c.wan[0].plen6 == 64 && c.wan[0].ip6 == made(h, P) && c.wan[0].gw6 == PGW);
     }
@@ -8923,6 +8957,8 @@ static void test_lan_routing() {
         // ... and only to the sender of what it quotes.
         h.in(0, from_lan(h, 1, mk_err(h, LAN, 0x35, C, B, mk_udp(h, LAN, 0x25, A, 5000, C, 53))));
         CHECK(h.out.empty() && h.total().unsupported == t0.unsupported + 1);
+        h.in(0, from_lan(h, 1, mk_err(h, LAN, 0x36, IP4(192,168,20,36), A, mk_udp(h, LAN, 0x25, A, 5000, C, 53))));
+        CHECK(h.out.empty() && h.total().unsupported == t0.unsupported + 2);
         // A host nobody has heard of yet: asked for on its own VLAN, and the packet waits for the answer.
         const rte_be32_t E = IP4(192, 168, 20, 99);
         h.in(0, mk_udp(h, LAN, 0x25, A, 5003, E, 53));
@@ -10227,6 +10263,16 @@ static void pd_fixed(Config& c) {
          "pd_fixed");
 }
 static void test_dhcp_answers() {
+    {
+        Harness h(1, false, 1024, 65535, true, dhcp_wan);
+        auto offer = [&] { to_worker(h, 0, 0, mk_dhcp(h, 0, OFFER, 1, LEASED, SRV, {}, true), true); };
+        for (unsigned i = 0; i < 40; ++i) offer();
+        CHECK(h.total().dhcp_stray == 8 && rte_ring_count(h.sh.ctl) == 32);
+        h.advance(1000);
+        offer();
+        CHECK(rte_ring_count(h.sh.ctl) == 33);
+        h.step();
+    }
     const rte_be32_t OTHER = IP4(100, 64, 0, 2), ELSE = IP4(100, 64, 3, 8);
     {
         Harness h(1, false, 1024, 65535, true, dhcp_wan);
@@ -10494,6 +10540,20 @@ static void test_neigh_claim() {
     auto is_arp = [](const Out& o, uint16_t op, uint8_t to) {
         return etype(o.m) == RTE_ETHER_TYPE_ARP && arph(o.m)->arp_opcode == rte_cpu_to_be_16(op) && same_mac(edst(o.m), MAC(to));
     };
+    {
+        Harness retry(1);
+        retry.sh.cfg.ra = false;
+        retry.now++;
+        retry.in(0, mk_arp(A, LAN_IP, 0x77));
+        retry.clear();
+        retry.now += 1000;
+        retry.step();
+        CHECK(retry.out.size() == 1 && is_arp(retry.out[0], RTE_ARP_OP_REQUEST, 0x77));
+        retry.clear();
+        retry.now += 1000;
+        retry.step();
+        CHECK(retry.out.empty());
+    }
     // Someone says A is at another hardware address, in a request for the router. The router
     // answers the request, keeps A where it was, and asks the station it knows, alone.
     h.in(0, mk_arp(A, LAN_IP, 0x77));
@@ -10606,8 +10666,14 @@ static void test_keyed_hash() {
     CHECK(std::memcmp(&k1, &k2, sizeof k1) != 0 && std::memcmp(&k1, &of_tests, sizeof k1) != 0);
     // Keys that fall together under one key (the same 10 low bits, a group of a table) do not under another.
     auto low = [](uint32_t h) { return h & 1023; };
-    for (unsigned form = 0; form < 3; form++) {
+    for (unsigned form = 0; form < 5; form++) {
         auto hash = [form](uint64_t i) {
+            if (form == 3) return neigh_hash(static_cast<rte_be32_t>(i));
+            if (form == 4) {
+                In6 addr{};
+                std::memcpy(addr.b, &i, sizeof i);
+                return neigh_hash(addr);
+            }
             if (form == 0) return keyed_hash(i, 4);
             uint8_t b[40] = {};
             std::memcpy(b + (form == 1 ? 4 : 30), &i, 8);
@@ -11759,6 +11825,24 @@ static void test_dhcp_server() {
         CHECK(h.out.size() == 1 && etype(h.out[0].m) == RTE_ETHER_TYPE_ARP &&
               ld32(&rte_pktmbuf_mtod_offset(h.out[0].m, rte_arp_hdr*, 14)->arp_data.arp_tip) == first);
     }
+    {   // Client IDs cannot multiply leases or move them between stations.
+        Harness h(1, false, 1024, 65535, true, srv_now);
+        const auto ip = join(h, 0x40);
+        Ask a;
+        a.opt = {{61, {1, 7}}};
+        ask(h, a);
+        auto off = served(h);
+        CHECK(off.size() == 1 && off[0].yi == ip);
+        h.clear();
+        a.mac = 0x41;
+        ask(h, a);
+        CHECK(h.out.empty());
+        auto* wrong = mk_ask(h, Ask{});
+        rte_pktmbuf_mtod(wrong, rte_ether_hdr*)->src_addr = MAC(0x41);
+        nic_rx(h, LAN, wrong);
+        h.step();
+        CHECK(h.out.empty() && srv_stats(h).dhcpd_drop == 2);
+    }
     {   // DECLINE, RELEASE, and a lease that runs out.
         Harness h(1, false, 1024, 65535, true, srv_now);
         const rte_be32_t one = join(h, 0x40);
@@ -11771,6 +11855,9 @@ static void test_dhcp_server() {
         CHECK(served(h).empty() && srv_stats(h).dhcpd_conflict == 1 && has_event(h.events(), "declines"));
         const rte_be32_t two = join(h, 0x40);
         CHECK(two && two != one);
+        d.opt = {{54, ip_bytes(LAN_IP)}, {50, ip_bytes(two)}};
+        ask(h, d);
+        CHECK(srv_stats(h).dhcpd_conflict == 1 && srv_stats(h).dhcpd_drop == 1);
         // Nobody else gets the declined one for ten minutes, even by name.
         Ask x;
         x.mac = 0x41;
@@ -12294,6 +12381,11 @@ static void test_dhcp_server() {
         group.group = true;
         ask(h, group);
         CHECK(served(h).empty() && h.out.empty() && srv_stats(h).dhcpd_drop == 7 && srv_stats(h).dhcpd_rx == 1);
+        h.advance(1000);
+        for (unsigned i = 0; i < 20; ++i) h.in(1, mk_ask(h, Ask{}));
+        h.step();
+        CHECK(srv_stats(h).dhcpd_drop == 7 + 4 && srv_stats(h).dhcpd_rx == 1 + 16);
+        h.clear();
         // Two hundred requests of a worker in a second reach the server, the rest of that second do not.
         h.advance(5000);
         for (unsigned i = 0; i < 260; i++) {
@@ -12305,7 +12397,7 @@ static void test_dhcp_server() {
         }
         h.step();
         WorkerStats t = srv_stats(h);
-        CHECK(t.dhcpd_drop == 7 + 60 && t.dhcpd_rx == 1 + 200 && h.total().handoff_drop == 0);
+        CHECK(t.dhcpd_drop == 7 + 4 + 60 && t.dhcpd_rx == 1 + 16 + 200 && h.total().handoff_drop == 0);
         h.advance(1000);
         h.clear();
         ask(h, Ask{});

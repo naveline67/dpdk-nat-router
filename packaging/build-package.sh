@@ -155,10 +155,16 @@ step "natrouter $VERSION for $MARCH, static"
 B=$W/router-$MARCH
 export PKG_CONFIG_LIBDIR=$DPDK_PREFIX/lib/pkgconfig
 unset PKG_CONFIG_PATH
-if [ ! -e "$B/build.ninja" ]; then
+# DPDK exports symbols for dynamically loaded drivers. All drivers here are
+# built in. Exporting TLS symbols leaves relocations glibc cannot resolve
+# during static PIE startup, before it has initialized thread-local storage.
+sed -i 's/-Wl,--export-dynamic//g' "$PKG_CONFIG_LIBDIR/libdpdk.pc"
+if [ ! -e "$B/build.ninja" ] || [ ! -e "$B/.static-pie-local" ]; then
+    [ ! -e "$B" ] || clean "$B"
     meson setup "$B" "$SRC" --prefix /usr/local --sysconfdir /etc --buildtype release \
-        -Dmarch="$MARCH" -Dcpp_link_args=-static -Db_pie=false >"$W/router-setup.log" 2>&1 || { tail -30 "$W/router-setup.log"; exit 1; }
+        -Dmarch="$MARCH" -Dcpp_link_args=-static-pie -Db_pie=false >"$W/router-setup.log" 2>&1 || { tail -30 "$W/router-setup.log"; exit 1; }
     echo "$TOOLCHAIN" >"$B/.toolchain"
+    touch "$B/.static-pie-local"
 fi
 ninja -C "$B" -j "$JOBS" >"$W/router-build.log" 2>&1 || { tail -40 "$W/router-build.log"; exit 1; }
 if readelf -d "$B/natrouter" | grep -q NEEDED || readelf -l "$B/natrouter" | grep -q INTERP; then
@@ -166,7 +172,9 @@ if readelf -d "$B/natrouter" | grep -q NEEDED || readelf -l "$B/natrouter" | gre
     readelf -d "$B/natrouter" | grep NEEDED >&2
     exit 1
 fi
-echo "static binary, $(stat -c %s "$B/natrouter") bytes"
+readelf -h "$B/natrouter" | grep 'Type:.*DYN' >/dev/null || { echo "expected static PIE" >&2; exit 1; }
+"$B/natrouter" --version  # exercise static relocation even with --skip-tests
+echo "static PIE, $(stat -c %s "$B/natrouter") bytes"
 
 # ---- 3. tests --------------------------------------------------------------
 if [ $TESTS = 1 ]; then

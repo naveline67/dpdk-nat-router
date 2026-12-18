@@ -175,6 +175,20 @@ void Worker::portmap_in(rte_mbuf* m, const Pkt& p, bool from_nic) {
         map = false;
     }
 
+    // Only the station with a confirmed ARP entry may change its mappings.
+    // Transfers between workers carry the request already checked at ingress.
+    if (map && from_nic) {
+        rte_ether_addr owner;
+        bool request;
+        if (!sh_.neigh.lookup(LAN, host, owner, now_, request)) {
+            if (request && portmap_allowed()) send_arp_req(LAN, m->vlan_tci, host);
+            return drop(m, st.portmap_drop);
+        }
+        if (!rte_is_same_ether_addr(&owner, &rte_pktmbuf_mtod(m, const rte_ether_hdr*)->src_addr))
+            return drop(m, st.portmap_drop);
+        if (request && portmap_allowed()) send_arp_req(LAN, m->vlan_tci, host, &owner);
+    }
+
     // NAT-PMP: no port and no time means every mapping of the host in that protocol.
     const bool all = map && !pcp && !life && !iport;
     if (all && !from_nic) {  // the copy another worker made for this one: it answers

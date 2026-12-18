@@ -103,6 +103,7 @@ void Worker::lan4(rte_mbuf* m, const Pkt& p, unsigned to, bool from_nic) {
             return drop(m, st.unsupported);
         const uint8_t* il4 = in + iihl;
         own_ip = ld32(in + IPH_DST);
+        if (own_ip != src || (ld16(in + IPH_FRAG) & RTE_BE16(0x1fff))) return drop(m, st.unsupported);
         k.inside = mapped(own_ip);
         if (in[IPH_PROTO] == IPPROTO_TCP || in[IPH_PROTO] == IPPROTO_UDP) {
             k.proto = in[IPH_PROTO] == IPPROTO_TCP ? P_TCP : P_UDP;

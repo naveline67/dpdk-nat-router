@@ -11,7 +11,7 @@
 # set (for the service: in /etc/natrouter/environment), else the "-m" of the
 # "eal" lines of the configuration, else 512. Four workers and the shaper
 # with the default buffers take about 250 MB; jumbo frames, more workers or
-# more buffers ("mbufs") take more.
+# more buffers ("mbufs") take more. The automatic limit is 16384 MB.
 #
 # "ensure" counts the hugepages of every size, used or free. When they hold
 # less than that amount, it raises the pool of 2 MB pages by the difference.
@@ -70,6 +70,10 @@ fi
 case $want in
     ''|*[!0-9]*|????????*) die "$why: not a number of megabytes: $want" ;;
 esac
+
+# Limit automatic reservations. Larger pools can be provisioned at boot.
+while [ "${want#0}" != "$want" ] && [ "$want" != 0 ]; do want=${want#0}; done
+[ "$nohuge" = 1 ] || [ "$want" -le 16384 ] || die "$why: automatic reservation limited to 16384 MB"
 
 # One line for each page size: its size in kB, the pages of the pool, the free ones.
 pools() {

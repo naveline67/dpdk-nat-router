@@ -80,6 +80,8 @@ else
 fi
 expect "an amount that is not a number" 1 "NATROUTER_HUGEPAGES_MB: not a number of megabytes: lots" -- runmb lots ensure "$T/plain.conf"
 expect "a -m that is not a number" 1 "the -m of the eal lines: not a number of megabytes: 1G" -- run ensure <(printf 'eal -m 1G\n')
+expect "oversized reservation" 1 "limited to 16384 MB" -- runmb 16385 ensure "$T/plain.conf"
+expect "oversized configuration" 1 "limited to 16384 MB" -- run ensure <(printf 'eal -m 9999999\n')
 is "and nothing was written for them" 10
 rm -r "$P/hugepages-2048kB"
 expect "no pool of 2 MB pages" 1 "no pool of 2 MB pages" -- run ensure "$T/plain.conf"

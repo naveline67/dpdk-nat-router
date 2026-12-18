@@ -324,7 +324,8 @@ bool Worker::flow_of(const Pkt& p, Side side, unsigned net, Flow& f) const {
         else return false;
         f.err = true;
         if (side == LAN) {  // quoted packet is one we delivered: its destination is the inside endpoint
-            f.key_ip = ld32(in + IPH_DST);
+            if (ld32(in + IPH_DST) != f.key_ip || ld32(in + IPH_SRC) != ld32(p.ip + IPH_DST) ||
+                (ld16(in + IPH_FRAG) & RTE_BE16(0x1fff))) return false;
             f.key_port = f.proto == P_ICMP ? ld16(il4 + ICMP_ID) : ld16(il4 + 2);
         } else {            // quoted packet is one we sent: its source is the public endpoint
             if (ld32(in + IPH_SRC) != sh_.cfg.wan[net].nat_ip) return false;
@@ -789,6 +790,9 @@ void Worker::fragment_out(rte_mbuf* m, const Pkt& p, unsigned up, rte_be32_t nex
 // the first fragment goes to the worker that keeps the flow (lan4), the later
 // ones after it.
 void Worker::frag_in(rte_mbuf* m, const Pkt& p, Side side, bool from_nic, int to) {
+    // A reassembled IPv4 packet must fit the 16-bit total length, including its header.
+    const unsigned offset = (rte_be_to_cpu_16(ld16(p.ip + IPH_FRAG)) & 0x1fff) * 8u;
+    if (offset + rte_be_to_cpu_16(ld16(p.ip + IPH_TOTLEN)) > 65535) return drop(m, st.unsupported);
     const FragKey k{ld32(p.ip + IPH_SRC), ld32(p.ip + IPH_DST), ld16(p.ip + 4), p.ip[IPH_PROTO],
                     static_cast<uint8_t>(link_of(side, m->vlan_tci))};
     if (from_nic) {
@@ -1237,14 +1241,18 @@ void Worker::finish(rte_mbuf* m, Side side, const rte_ether_addr& mac, bool v6, 
 // Keeps a packet whose next hop has no usable neighbour entry; the request
 // for it has just been sent. The packets stay with the worker that owns their
 // flow, which sends them itself: nothing crosses to another core. When there
-// is no room, in all or for that neighbour, the new packet is the one
-// dropped, so the first packets of an exchange are the ones kept and a
-// stream to an address that never answers cannot take the place of others.
+// is no room for that neighbour, keep its first packets. At the global
+// limit retire the oldest packet so new neighbours can still be resolved.
 void Worker::hold(rte_mbuf* m, Side side, const In6& hop, bool v6, bool shape, unsigned up) {
     unsigned same = 0;
     for (unsigned i = 0; i < nwait_ && same < WAIT_PER_HOP; i++)
         same += wait_[i].v6 == v6 && wait_[i].side == side && wait_[i].m->vlan_tci == m->vlan_tci && wait_[i].hop == hop;
-    if (nwait_ == WAIT_SLOTS || same == WAIT_PER_HOP) return drop(m, st.neigh_miss);
+    if (same == WAIT_PER_HOP) return drop(m, st.neigh_miss);
+    if (nwait_ == WAIT_SLOTS) {
+        drop(wait_[0].m, st.neigh_miss);
+        std::move(wait_ + 1, wait_ + nwait_, wait_);
+        --nwait_;
+    }
     // wait_seen_ is left as it is: it is older than the lookup that just
     // failed, so an answer that arrives from now on cannot be missed.
     if (!nwait_) wait_next_ = now_ + WAIT_CHECK_MS;

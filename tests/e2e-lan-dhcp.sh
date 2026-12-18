@@ -228,8 +228,17 @@ LIST=$(ctl leases)
 is "ctl leases lists the three" "$(echo "$LIST" | grep -c ' s left')" 3
 is "h1 by its name" "$(echo "$LIST" | grep -c "^lan  $IP1  02:00:00:77:00:11  laptop  [0-9]* s left\$")" 1
 is "the reserved host marked as such" "$(echo "$LIST" | grep -c "^lan  192.168.77.5  02:00:00:77:00:22  printer  [0-9]* s left  (lan-dhcp-host)\$")" 1
+# The control socket is updated each second. Disk writes can be ten seconds apart.
+for _ in $(seq 120); do
+    [ "$(grep -c '^host lan address ' "$TMP/leases")" = 3 ] && break
+    sleep 0.1
+done
 is "the leases are in the file" "$(grep -c '^host lan address ' "$TMP/leases")" 3
 is "h1's with its name" "$(grep -c "^host lan address $IP1 mac 02:00:00:77:00:11 id 0102000077001[1] until [0-9]* name laptop\$" "$TMP/leases")" 1
+
+# The control socket should reflect the release before the next disk write.
+saved=$(stat -c %y "$TMP/leases")
+is "lease file is private" "$(stat -c %a "$TMP/leases")" 600
 
 # A renewal: the client asks the router itself, from its address.
 kill -USR1 "$(cat "$TMP/h1.pid")"
@@ -242,6 +251,7 @@ kill -USR2 "$(cat "$TMP/h1.pid")"
 for _ in $(seq 30); do grep -q "gives $IP1 back" "$TMP/router.log" && break; sleep 0.1; done
 said "a host gives its address back" "DHCP server, lan: 02:00:00:77:00:11 gives $IP1 back" 1
 sleep 2.3
+is "renewal and release are batched" "$(stat -c %y "$TMP/leases")" "$saved"
 is "ctl leases shows the lease as run out" "$(ctl leases | grep -c "^lan  $IP1  .* ran out [0-9]* s ago\$")" 1
 kill -USR1 "$(cat "$TMP/h1.pid")"
 check "it asks again" wait_event h1 bound 2

@@ -621,6 +621,10 @@ private:
     std::unique_ptr<Dhcpd> dhcpd_;       // worker 0 of a router with Config::dhcpd: the DHCP server of the LAN
     uint64_t ds_window_ = 0;             // rate limit of the requests passed to the server (dhcpd_pass)
     unsigned ds_count_ = 0;
+    uint8_t ds_station_[256]{};
+    uint64_t claim_check_ = 0;
+    uint64_t wan_ctl_window_ = 0;
+    unsigned wan_ctl_count_[MAX_WAN]{};
 };
 
 inline void Worker::tx(Side side, rte_mbuf* m) {

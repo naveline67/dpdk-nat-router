@@ -60,6 +60,7 @@ bool Worker::flow6_of(const Pkt6& p, Side side, Flow6& f, bool between_lans) con
             if (p.l4_len < 8 + V6_HDR + 8) return false;
             ip = l4 + 8;
             if ((ip[0] >> 4) != 6) return false;
+            if (side == LAN && !(ld6(ip + V6_DST) == ld6(p.ip + V6_SRC))) return false;
             l4 = ip + V6_HDR;
             nh = ip[V6_NH];
             from_inside = !from_inside;
@@ -400,7 +401,7 @@ void Worker::nd_in(rte_mbuf* m, const Pkt6& p, Side side) {
     // address keeps it, its holder is asked, and the message is a claim.
     auto learn6 = [&](const In6& a, const rte_ether_addr& mac, bool create) {
         rte_ether_addr holder;
-        if (sh_.neigh6.learn(link, a, mac, now_, create, NO_NET, &holder)) return;
+        if (sh_.neigh6.learn(link, a, mac, now_, create, static_cast<uint8_t>(ni), &holder)) return;
         st.neigh_claim++;
         send_ns(side, ni, a, &holder);
     };
@@ -642,6 +643,15 @@ void Worker::emit6(rte_mbuf* m, Side side, const In6& next_hop, bool local) {
 void Worker::tick(uint64_t now) {
     const Config& c = sh_.cfg;
     if (id != 0) return;
+    if (unlikely(now >= claim_check_)) {
+        claim_check_ = now + 100;
+        sh_.neigh.retry_claims(now, [this](Side side, unsigned net, rte_be32_t ip, const rte_ether_addr* mac) {
+            send_arp_req(side, net, ip, mac);
+        });
+        sh_.neigh6.retry_claims(now, [this](Side side, unsigned net, const In6& ip, const rte_ether_addr* mac) {
+            send_ns(side, net, ip, mac);
+        });
+    }
     if (unlikely(sh_.ctl_ask.load(std::memory_order_relaxed))) rules_apply();
     if (unlikely(pm_ann_left_) && now >= pm_ann_next_) portmap_announce(now);
     if (unlikely(c.nwan > 1) && now >= watch_next_) watch_uplinks(now);

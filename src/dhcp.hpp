@@ -117,6 +117,7 @@ struct Dyn {
     // Router solicitations, while the IPv6 gateway is to be learnt and is not known.
     uint64_t rs_next = 0;
     unsigned rs_sent = 0;
+    rte_ether_addr gateway_mac{};
     uint64_t gw6_until = 0;       // the gateway learnt is good until then: the lifetime its advertisement gave
     uint64_t ip6_until = 0;       // the address made from the advertised prefix (Uplink::ip6_auto) is valid until then; 0 = none
     uint64_t next = 0;            // when the timers are looked at again

@@ -170,8 +170,19 @@ bool Worker::dhcpd_unicast(rte_mbuf* m, const Pkt& p) {
 // A request for the server, from whichever worker has it, to worker 0, which
 // queues its own too: the server runs between two bursts.
 void Worker::dhcpd_pass(rte_mbuf* m) {
-    if (now_ - ds_window_ >= 1000) { ds_window_ = now_; ds_count_ = 0; }
-    if (ds_count_++ >= PASS_PER_S) return drop(m, st.dhcpd_drop);
+    if (now_ - ds_window_ >= 1000) {
+        ds_window_ = now_;
+        ds_count_ = 0;
+        std::memset(ds_station_, 0, sizeof ds_station_);
+    }
+    // Keyed buckets bound memory even when source addresses keep changing.
+    const auto& src = rte_pktmbuf_mtod(m, const rte_ether_hdr*)->src_addr;
+    uint64_t mac = 0;
+    std::memcpy(&mac, src.addr_bytes, RTE_ETHER_ADDR_LEN);
+    auto& count = ds_station_[keyed_hash(mac, m->vlan_tci) % RTE_DIM(ds_station_)];
+    if (count >= 16 || ds_count_ >= PASS_PER_S) return drop(m, st.dhcpd_drop);
+    ++count;
+    ++ds_count_;
     if (id != 0) st.handoff++;
     if (!sh_.ctl || rte_ring_mp_enqueue(sh_.ctl, m) != 0) return drop(m, st.handoff_drop);
     if (id != 0) sh_.wake(0);
@@ -181,6 +192,10 @@ void Worker::dhcpd_pass(rte_mbuf* m) {
 static rte_be32_t lease_ip(const Config& c, const DhcpdPool& p, uint32_t ref) {
     if (ref & DhcpdPool::FIXED) return c.dhcp_srv[p.net].hosts[ref & ~DhcpdPool::FIXED].ip;
     return rte_cpu_to_be_32(p.first + ref);
+}
+
+static std::string station(const rte_ether_addr& mac) {
+    return std::string(reinterpret_cast<const char*>(mac.addr_bytes), RTE_ETHER_ADDR_LEN);
 }
 
 // Nobody's again. (A host of the configuration keeps its place and its name.)
@@ -193,6 +208,9 @@ void Worker::dhcpd_free(DhcpdPool& p, uint32_t ref) {
     if (l.state == DhcpdLease::BOUND) dhcpd_->dirty = true;
     if (!(ref & DhcpdPool::FIXED)) {
         if (auto it = p.by_id.find(l.id); it != p.by_id.end() && it->second == ref) p.by_id.erase(it);
+        const auto key = station(l.mac);
+        if (auto it = p.by_mac.find(key); it != p.by_mac.end() && it->second == ref) p.by_mac.erase(it);
+        if (auto it = p.declined.find(key); it != p.declined.end() && it->second == ref) p.declined.erase(it);
         l.mac = rte_ether_addr{};
         l.name.clear();
     }
@@ -264,6 +282,7 @@ uint32_t Worker::dhcpd_choose(DhcpdPool& p, const DhcpdReq& r) {
     l.mac = r.mac;
     l.name = r.name;
     p.by_id[r.id] = got;
+    p.by_mac[station(r.mac)] = got;
     return got;
 }
 
@@ -293,6 +312,7 @@ void Worker::dhcpd_in(rte_mbuf* m) {
     std::memcpy(r.chaddr, b + 28, 16);
     if (!rte_is_unicast_ether_addr(&r.mac) || rte_is_zero_ether_addr(&r.mac)) return bad();
     r.from = rte_pktmbuf_mtod(m, const rte_ether_hdr*)->src_addr;
+    if (!rte_is_same_ether_addr(&r.from, &r.mac)) return bad();
     r.xid = be32(b + 4);
     r.bcast = b[10] & 0x80;
     r.ciaddr = ld32(b + 12);
@@ -319,6 +339,18 @@ void Worker::dhcpd_in(rte_mbuf* m) {
     st.dhcpd_rx++;
     DhcpdPool& pool = dhcpd_->pool[dhcpd_->of_net[net]];
     const DhcpServer& s = c.dhcp_srv[net];
+    const auto key = station(r.mac);
+    if (auto it = pool.by_id.find(r.id); it != pool.by_id.end() && !rte_is_same_ether_addr(&pool.at(it->second).mac, &r.mac))
+        return bad();
+    // Changing option 61 cannot allocate another address for the same station.
+    if (auto it = pool.by_mac.find(key); it != pool.by_mac.end() && !pool.by_id.contains(r.id)) {
+        auto& lease = pool.at(it->second);
+        if (r.type != DISCOVER && r.type != REQUEST) return bad();
+        pool.by_id.erase(lease.id);
+        lease.id = r.id;
+        pool.by_id[r.id] = it->second;
+        if (lease.state == DhcpdLease::BOUND) dhcpd_->dirty = true;
+    }
     switch (r.type) {
     case DISCOVER:
         return dhcpd_discover(pool, r);
@@ -351,6 +383,7 @@ void Worker::dhcpd_in(rte_mbuf* m) {
                 l.id = r.id;
                 l.mac = r.mac;
                 pool.by_id[r.id] = ref;
+                pool.by_mac[station(r.mac)] = ref;
                 return dhcpd_bind(pool, ref, r);
             }
         }
@@ -361,9 +394,13 @@ void Worker::dhcpd_in(rte_mbuf* m) {
         // The host found someone else with the address it was given.
         const uint32_t ref = dhcpd_find(pool, r);
         if (ref == DHCPD_NONE || !r.requested || lease_ip(c, pool, ref) != r.requested) return;
+        if (!pool.at(ref).active(now_) || !r.has_server || r.server != n.ip) return bad();
+        if (auto it = pool.declined.find(key); it != pool.declined.end() && pool.at(it->second).end > now_) return bad();
         sh_.events.say("DHCP server, %s: %s declines %s, someone else uses it: not given for %lu s", n.name.c_str(),
                        MacText(r.mac).s, Ip4Text(r.requested).s, CONFLICT_MS / 1000);
         dhcpd_conflict(pool, ref);
+        pool.at(ref).mac = r.mac;
+        pool.declined[key] = ref;
         return;
     }
     case RELEASE: {
@@ -704,6 +741,7 @@ unsigned Worker::dhcpd_restore(const DhcpdRows& rows, uint64_t now_ms) {
         if (!(ref & DhcpdPool::FIXED)) {
             l.name = r.name;
             p.by_id[r.id] = ref;
+            p.by_mac[station(r.mac)] = ref;
         }
         l.end = r.end;
         taken++;

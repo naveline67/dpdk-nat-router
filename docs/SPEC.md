@@ -67,6 +67,7 @@ service, and the build for another machine.
 | 27 | An lcore without packets sleeps between two rounds of its loop, by the clock. Receive interrupts were refused in amendment 18: "a sleeping worker must also wake for the hand-off rings and its timers, and the shaper has no receive queue, so interrupts would need a wake-up signal between cores, which is state shared between workers". | Where every port can raise an interrupt for a received frame, an lcore that has had nothing to do for `idle-sleep` microseconds waits until something comes: a frame on one of its queues, work another lcore left it (the lcores wake each other, each through an eventfd of its own), or 10 ms for its timers. The router finds out at start whether its ports can (`idle-interrupt auto`, the default) and sleeps by the clock as before where one cannot; under traffic an lcore polls as before (section 3, "Waiting for an interrupt"). | The user's wish, 2026-12-15: idling by interrupts, chosen by the router itself. The sleep by the clock wakes each lcore 9 500 times a second, which costs little processor time but keeps its core out of the deep idle states (C1E at best, measured); an lcore that waits comes back 100 times a second and its core is in C6 for 90 to 97 % of the time. The shared state amendment 18 would not have is one word per lcore, "about to wait": its owner writes it twice per wait, the others read it after they left it work, once per buffer of packets handed over and never per packet. Nothing of a NAT table is shared, the steering is not concerned, and the packet path costs what it did (`bench 3 instr`). The price is the wake-up of a core from a deeper sleep in front of the first packet after a quiet moment, and of one core after another where a packet crosses several lcores: measured, section 3. |
 | 28 | The NAT tables, the IPv6 firewall's and the one of the flows between LAN networks were DPDK's `rte_hash`, there since the first version and never compared with anything. An uplink's watch believed any echo reply under the probe address; an ICMPv6 error that quoted a known flow went wherever its sender said; a neighbour entry took the hardware address of the last frame that named it. | A table of the router's own for the packet path (`src/tagtable.hpp`): it keeps no keys, the entries do. One fold per checksum, IPv6 prefixes compared as two words, the owner of an IPv6 flow taken from its session (section 3, "The packet path of a burst"). The echo request of the watch carries a number of 64 bits that its answer must bring back; an ICMPv6 error passes only to the host of the flow it quotes; an address that has a neighbour entry changes hands only when its holder, asked alone, stays silent for a second (section 5). The service can no longer write the kernel's settings nor open a device other than VFIO's (section 9). | A review of 2026-12-15, for speed and for security. A quarter of the instructions of a packet were inside `rte_hash`, most of them for a store of keys the router has no use for: each session and mapping holds its own key and the packet path compares there anyway. The three faults let someone outside end a healthy uplink with one packet a second, write to any LAN address through the IPv6 firewall, and take the gateway's traffic with one ARP frame. |
 | 29 | The IPv6 firewall knows TCP, UDP and the echo of a LAN host, and drops the rest on purpose: packets with extension headers, fragments, other protocols, echo requests from outside. The uplink has an IPv6 address only when one is written in the configuration. A host's share (amendment 23) is for the NAT tables alone. A fragment that comes when the 128 places are full is the one dropped. | The firewall reads past extension headers to the protocol behind them, follows fragments as the IPv4 path does (the first one judged, the others behind it, nothing reassembled), keeps ESP and any other protocol as a flow of two addresses, and lets a rule open echo requests from outside (section 4, "IPv6: forwarding and firewall"). With `wan-ip6 auto` the uplink makes its address from the prefix its router advertises (section 3, "Addresses from the provider"). A LAN station has a share of the IPv6 table and of the table of flows between LAN networks; the oldest held fragment makes room for a new one. | What was left of items 3 and 11 of section 8 (2026-12-16). A router in the place of a provider's box meets all four: DNS answers in fragments, a VPN in ESP, hosts that are to answer a ping, and an uplink whose address is not known in advance. None of it is on the path of a packet without extension headers: such a packet is sorted out by one test of its next header, which was there already. |
+| 30 | The December 15 review identified gaps in source validation, resource limits and packaging. | Check LAN errors and mapping requests against their endpoints, validate gateway advertisements, bound DHCP work and lease writes, key neighbour hashes, rotate the waiting queue and harden both builds. | Keep one station from acting for another or monopolising shared resources. See section 8, item 17. |
 
 ## 3. Threads and ownership
 
@@ -1452,9 +1453,13 @@ provider take. The frames of that ring are told apart by the port they
 came in by. This is one more exception to the rule that only ICMP,
 hairpins and fragments cross cores: a host sends two frames to get an
 address and one every half lease, they are counted in `handoff`, and a
-worker passes on at most 200 of them a second (the rest are dropped and
-counted in `dhcpd_drop`), so a host that floods the server takes nothing
-from the traffic and little from worker 0.
+worker passes on at most 200 requests a second. Each of 256 keyed
+buckets of source MAC and network gets up to 16 of those. Stations that
+share a bucket share its limit. Excess requests count in `dhcpd_drop`.
+Each worker also limits incoming WAN DHCP, DHCPv6 and router advertisements
+to 32 combined per uplink per second. With the LAN server enabled, WAN
+traffic stops entering the ring when less than half its capacity is free.
+The WAN drops count in `dhcp_stray`. IPv4 replies must come from UDP 67.
 
 Nothing of it is shared with the packet path. The leases are worker 0's
 own data. What must leave it (the list for `natrouter ctl leases` and
@@ -1587,8 +1592,9 @@ overload. They are counted in `dhcpd_drop`, with every malformed one.
 a file of their own (not the one of the uplinks: its lines are many and
 change often): one line per lease with the network, the address, the MAC
 address, the identifier, the name the host gave and the date it runs out,
-written by the main lcore when a lease changes and when the router
-stops, in a new file that takes the place of the old one. At start it is
+written by the main lcore at most every ten seconds during operation
+and again at shutdown. Both lease files use exclusive, randomly named
+temporary files with mode 0600, synced before atomic replacement. At start it is
 read before the workers run; a lease whose network has no server any
 more, whose address is out of the range now, or whose host has an
 address of its own now is left out, and the start says how many. As for
@@ -1599,14 +1605,13 @@ say. Without the file a router that starts again knows nothing, and the
 rules above make that mild: a host that names its address gets it, and
 the others tend to be offered what they had.
 
-**What it does not defend against.** DHCP has no way for a server to
-know who asks. A host of the LAN can ask under as many made-up
-identities as it likes and take the whole range (at 200 requests a
-second per worker: within a second or two), decline addresses it never
-had, or give back the lease of another host whose identifier and address
-it knows. The same host can answer as a DHCP server itself, which is
-worse and which the router cannot see at all. What the rate limit does
-protect is the router: the traffic and the other work of worker 0.
+**Station identity.** The Ethernet source must match the hardware
+address in the request. Each station gets one dynamic address per pool
+even if its client identifier changes. Another station cannot use that
+identifier to manage the lease. A DECLINE must name this server and
+the station's active lease. Each station can quarantine one address at
+a time for ten minutes. A station able to spoof Ethernet addresses can
+still present multiple identities. DHCP provides no proof of identity.
 
 **Verified.**
 
@@ -2451,6 +2456,9 @@ Verified:
   `udp-unanswered-timeout 120`; the usual ones (STUN, ICE, QUIC, DNS)
   repeat within seconds.
 - ICMP errors never create or refresh state and must match an existing session.
+  For errors originating on a LAN, both outer addresses must reverse
+  the quoted addresses, including between LANs and for ICMPv6. IPv4
+  quotes of non-initial fragments cannot identify ports and are dropped.
 - The public port of a new mapping is chosen at random among the older
   half of its worker's queue of free ports, and a freed port goes to the
   tail of that queue ("What the outside may not do", below).
@@ -2864,6 +2872,8 @@ Which core:
 
 Limits:
 
+- IPv4 fragments whose offset in bytes plus total length exceeds
+  65535 are dropped before lookup or further fragmentation.
 - Followed: fragments of TCP, UDP and echo. An ICMP error that arrives in
   fragments is dropped.
 - The router reassembles nothing for itself: a ping to one of its own
@@ -2996,7 +3006,9 @@ configure a forward.
   hairpinning, ICMP errors, fragments, and the `in` rules of the firewall,
   which judge each new flow from outside.
 - A host asks for itself only: the inside address is the source address of
-  the request. In PCP the address written in the request must be that
+  the request. A change requires a usable ARP entry for that address
+  matching the Ethernet source. On a miss the router requests ARP and
+  drops the request so the client can retry. In PCP the address written in the request must be that
   source (ADDRESS_MISMATCH otherwise), and the THIRD_PARTY option is
   refused.
 - The router chooses the public port, in the pool of the worker that owns
@@ -3455,14 +3467,14 @@ networks on any port").
   time it is made. The holder says nothing: the claim is taken when it
   is made again a second or more after the first time. Sixteen claims
   are remembered per table, each for a minute.
-  - What it costs an honest change (a card replaced, a virtual machine
-    moved): the new station is reached once it has spoken twice, a
-    second apart or more. A host asks for its gateway again by itself
-    within some tens of seconds, and answers the request the router
-    sends for an entry older than 30 s that is in use; until then its
-    packets go to the old address. Not built: the router asking the
-    claimant again by itself after the second, which would bring this
-    down to one second (section 8, item 17).
+  - Worker 0 checks the pending claims every 100 ms. After a second
+    of silence from the holder it sends one unicast ARP request or
+    neighbour solicitation to the claimant. The reply confirms the move.
+  - The IPv4 and IPv6 tables use the process hash key. A router
+    advertisement must pass the neighbour claim check before changing
+    any prefix or gateway. Any source link-layer option must match the
+    Ethernet source. A withdrawal must also match the MAC of the last
+    accepted advertisement for the current gateway.
   - What it does not stop: someone on the link who answers in the
     holder's place when the holder is truly gone, or who sends frames
     with the holder's own hardware address. ARP has no answer to that;
@@ -3480,10 +3492,9 @@ Packets waiting for a neighbour (IPv4 and IPv6 alike):
   its Ethernet addresses (translated, TTL decremented, LAN network chosen),
   and that worker sends it on its own TX queue, through the shaper when its
   direction is shaped. Nothing is passed to another core.
-- A worker holds at most 64 packets, and at most 8 for one neighbour. Over
-  either limit the new packet is dropped: the first packets of an exchange
-  are the ones kept, and traffic to an address that never answers cannot
-  take the places of the others.
+- A worker holds at most 64 packets, and at most 8 for one neighbour.
+  At the per-neighbour limit it keeps the first eight. At the global
+  limit it drops the oldest packet to make room for a new arrival.
 - A packet is held for 3 s at most. Meanwhile the request is repeated once
   per second; then the packet is dropped.
 - The answer usually arrives on another worker (the NIC gives ARP to queue
@@ -4330,42 +4341,19 @@ Not built yet, in the order I would do them:
     `neigh_claim` was 2 and 0 in the two-port one: not looked into; the
     workstation had three interfaces in the uplink's subnet then, and a
     Linux host answers ARP for an address by any of them, which is one
-    address under several hardware addresses. First, what was not done:
-    - the speed on the card: the link of 1 Gbit/s is the limit, so the
-      gain is known from the benchmark alone;
-    - the router asking a claimant again by itself one second after a
-      claim, so that a station that truly changed its card is reached
-      after a second and not at its next request;
-    - a router advertisement with lifetime 0 under the gateway's
-      link-local address still makes the router forget its IPv6 gateway
-      (`ra_in`, `src/dhcp.cpp`): the claim rule is not applied there.
+    address under several hardware addresses.
 
-    Found by the review and not fixed, strongest first:
-    - a NAT-PMP request under another host's address opens that host's
-      port to the outside, and sixteen forged addresses take every pin
-      of a worker (`src/portmap.cpp`: the host is the IP source; compare
-      the frame's hardware address with the neighbour entry);
-    - an ICMP error from a LAN host is matched on the quoted destination
-      alone (`flow_of`, `icmp_err`): a host of one network can forge
-      errors on another network's flows;
-    - the packaged binary is static at fixed addresses and nearly
-      without stack protector, and `meson.build` sets no hardening flag:
-      `-static-pie`, `-Wl,-z,relro,-z,now`, and the stack protector and
-      `_FORTIFY_SOURCE` set explicitly, each measured with `bench`;
-    - `fragment_out`: the offset of a jumbo fragment cut again is not
-      kept to 13 bits;
-    - the DHCP server: one host can empty a range with DISCOVER and
-      DECLINE (the limit of 200 a second is per worker, not per host),
-      and a host that asks and releases in turn has the lease file
-      written once a second;
-    - the neighbour tables hash without the key of amendment 23, and
-      the 64 places for waiting packets of a worker can be held by
-      addresses that never answer;
-    - UDP from outside to port 68 of a DHCP uplink reaches worker 0
-      without a limit, over the ring of the LAN hosts' DHCP requests;
-    - the lease files' temporary copy is opened without `O_NOFOLLOW`;
-      `natrouter-hugepages` takes any amount under 10^7 MB; the build
-      container is named by tag, not by digest.
+    **2026-12-18, amendment 30.** The remaining software findings are
+    addressed in sections 3 to 5 and 9. The hugepage helper limits
+    automatic reservations to 16384 MB. The build container uses a pinned
+    Debian image digest. The router uses strong stack protection,
+    `_FORTIFY_SOURCE=3`, PIE, RELRO and immediate binding. The package
+    runs as a static PIE on the host and under Nehalem emulation.
+
+    Synthetic UDP benchmark, instructions per packet at 1000 flows
+    (IPv4 out/in and IPv6 out/in), before and after the combined changes:
+    945.8 / 783.9 / 938.2 / 945.2 and 986.8 / 822.1 / 966.3 / 981.4.
+    Physical NIC validation and throughput above 1 Gbit/s remain open.
 
 ## 9. Operation
 
@@ -4664,8 +4652,9 @@ pages and changed nothing).
 - **Its own DPDK**, built from the released sources for a named
   instruction set (`cpu_instruction_set`), static, with a short list of
   drivers and no optional library except libnuma. The router is built for
-  the same level (`-Dmarch`) and linked with `-static`: no interpreter, no
-  shared library, any distribution.
+  the same level (`-Dmarch`) and linked with `-static-pie`. The package
+  omits DPDK's `--export-dynamic` flag because exporting thread-local
+  symbols prevents static PIE relocation at startup.
 - **In a Debian container.** The first attempt linked the static libraries
   of this workstation and stopped with "illegal instruction" at the first
   instruction of the C library on an emulated Nehalem: CachyOS compiles

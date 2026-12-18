@@ -686,13 +686,15 @@ static void save_dhcpd(const Config& cfg, bool now) {
     static uint32_t seen = 0;
     static bool failed = false;
     const uint32_t gen = g_sh.dhcpd_gen.load(std::memory_order_acquire);
-    if (gen == seen && !now) return;
-    seen = gen;
+    static uint64_t next_write = 0;
+    if (!now && (gen == seen || clock_ms() < next_write)) return;
+    if (!now) next_write = clock_ms() + 10000;
     rte_spinlock_lock(&g_sh.status_lock);
     const std::shared_ptr<const DhcpdRows> rows = g_sh.dhcpd_rows;
     rte_spinlock_unlock(&g_sh.status_lock);
     std::string err;
     const bool ok = leases_write(cfg.dhcpd_leases, dhcpd_text(cfg, rows ? *rows : DhcpdRows{}, clock_ms(), time(nullptr)), err);
+    if (ok) seen = gen;
     if (!ok && !failed)
         std::printf("DHCP server: the file of its leases cannot be written (%s): they are not kept for the next start\n", err.c_str());
     if (ok && failed) std::printf("DHCP server: %s is written again\n", cfg.dhcpd_leases.c_str());
@@ -1235,7 +1237,7 @@ int main(int argc, char** argv) {
     print_fw_log(workers);
     control.close();
     if (!cfg.lease_file.empty()) save_leases(cfg, false);
-    if (!cfg.dhcpd_leases.empty()) save_dhcpd(cfg, false);
+    if (!cfg.dhcpd_leases.empty()) save_dhcpd(cfg, true);
     print_stats(workers, shapers);
     if (exporting) exporter.run(workers, shapers, link_up, link_mbps);  // the final values
     for (unsigned p = 0; p < cfg.nports; p++) rte_eth_dev_stop(cfg.ports[p].id);

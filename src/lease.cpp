@@ -336,7 +336,7 @@ bool leases_read(const std::string& path, std::string& text, bool& missing, size
 }
 
 bool leases_write(const std::string& path, const std::string& text, std::string& err) {
-    const std::string tmp = path + ".tmp";
+    std::string tmp = path + ".tmp.XXXXXX";
     auto fail = [&](const char* what, int fd) {
         err = std::string(what) + ": " + std::strerror(errno);
         if (fd >= 0) {
@@ -345,7 +345,7 @@ bool leases_write(const std::string& path, const std::string& text, std::string&
         }
         return false;
     };
-    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = mkostemp(tmp.data(), O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return fail(tmp.c_str(), -1);
     for (size_t done = 0; done < text.size();) {
         const ssize_t n = write(fd, text.data() + done, text.size() - done);
@@ -356,7 +356,11 @@ bool leases_write(const std::string& path, const std::string& text, std::string&
     // On the disk before it takes the place of the old one: after a power
     // cut the file is the old text or the new one, never an empty one.
     if (fsync(fd) != 0) return fail(tmp.c_str(), fd);
-    if (close(fd) != 0) return fail(tmp.c_str(), -1);
+    if (close(fd) != 0) {
+        fail(tmp.c_str(), -1);
+        unlink(tmp.c_str());
+        return false;
+    }
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         err = path + ": " + std::strerror(errno);
         unlink(tmp.c_str());
